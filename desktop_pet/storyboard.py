@@ -1,0 +1,160 @@
+"""Read actual sampled frames from Bilibili's public player storyboard."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from http.client import HTTPException
+from io import BytesIO
+import json
+import re
+import struct
+import time
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, build_opener
+
+from PIL import Image, ImageDraw, ImageOps
+
+from .connectors import _NoRedirect
+
+
+_STORYBOARD_API = "https://api.bilibili.com/x/player/videoshot"
+_ARCHIVE_ID = re.compile(r"BV[A-Za-z0-9]{10}")
+_IMAGE_HOSTS = {"bimp.hdslb.com", "i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"}
+_INDEX_HOSTS = {"boss.hdslb.com", "i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"}
+_CDN_PATH = r"/(?:bfs/videoshot|videoshotpvhdboss)/"
+_METADATA_LIMIT = 256 * 1024
+_INDEX_LIMIT = 64 * 1024
+_IMAGE_LIMIT = 3 * 1024 * 1024
+_PIXEL_LIMIT = 16_000_000
+_FRAME_SIZE = (384, 216)
+_LABEL_HEIGHT = 21
+_HTTP_TIMEOUT = 7
+_TOTAL_TIMEOUT = 17
+
+
+def _resource_url(value: object, hosts: set[str], cid: int, extension: str) -> str | None:
+    if not isinstance(value, str) or len(value) > 512 or not value.isascii() or any(
+        ord(char) <= 32 or ord(char) == 127 for char in value
+    ):
+        return None
+    absolute = f"https:{value}" if value.startswith("//") else value
+    url = urlsplit(absolute)
+    if url.scheme != "https" or url.netloc not in hosts or url.query or url.fragment:
+        return None
+    if not re.fullmatch(rf"{_CDN_PATH}{cid}(?:[A-Za-z_-][A-Za-z0-9_-]*)?\.{extension}", url.path):
+        return None
+    return absolute
+
+
+def _download(url: str, limit: int, deadline: float) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Storyboard deadline exceeded")
+    request = Request(url, headers={"Referer": "https://www.bilibili.com/", "User-Agent": "Mozilla/5.0"})
+    opener = build_opener(_NoRedirect())
+    with opener.open(request, timeout=min(remaining, _HTTP_TIMEOUT)) as response:
+        if response.status != 200:
+            raise ValueError("Unexpected storyboard response status")
+        chunks = bytearray()
+        while block := response.read1(min(64 * 1024, limit + 1 - len(chunks))):
+            chunks.extend(block)
+            if len(chunks) > limit or time.monotonic() >= deadline:
+                raise ValueError("Storyboard transfer exceeded its bounds")
+    return bytes(chunks)
+
+
+def _time_index(story: dict, cid: int, deadline: float) -> Sequence[int]:
+    index = story.get("index")
+    if isinstance(index, list) and index:
+        return index
+    binary = _resource_url(story.get("pvdata"), _INDEX_HOSTS, cid, "bin")
+    if binary is None:
+        return ()
+    payload = _download(binary, _INDEX_LIMIT, deadline)
+    # Bilibili's player uses big-endian uint16 seconds, one per storyboard tile.
+    return tuple(item[0] for item in struct.iter_unpack(">H", payload)) if len(payload) % 2 == 0 else ()
+
+
+def _sample_positions(index: Sequence[int], tile_count: int, duration: int) -> list[tuple[int, int]]:
+    if not index or len(index) > tile_count or any(type(second) is not int or second < 0 for second in index):
+        return []
+    if any(earlier > later for earlier, later in zip(index, index[1:])):
+        return []
+    by_time: dict[int, int] = {}
+    for tile, second in enumerate(index):
+        if second <= duration:
+            by_time[second] = tile
+    picks = []
+    for fraction in (0.09, 0.35, 0.63, 0.89):
+        if not by_time:
+            break
+        second = min(by_time, key=lambda item: abs(item - duration * fraction))
+        picks.append((second, by_time.pop(second)))
+    return sorted(picks)
+
+
+def _render(story: dict, cid: int, duration: int, deadline: float) -> tuple[bytes, tuple[int, ...]] | None:
+    gx, gy, tile_w, tile_h = (story.get(key) for key in ("img_x_len", "img_y_len", "img_x_size", "img_y_size"))
+    if any(type(number) is not int or not 1 <= number <= 1024 for number in (gx, gy, tile_w, tile_h)):
+        return None
+    sheet_w, sheet_h = gx * tile_w, gy * tile_h
+    if gx > 32 or gy > 32 or sheet_w * sheet_h > _PIXEL_LIMIT:
+        return None
+    resources = story.get("image")
+    if not isinstance(resources, list) or not 1 <= len(resources) <= 128:
+        return None
+    tiles_per_sheet = gx * gy
+    picks = _sample_positions(_time_index(story, cid, deadline), len(resources) * tiles_per_sheet, duration)
+    if not picks:
+        return None
+
+    fw, fh = _FRAME_SIZE
+    cell_h = fh + _LABEL_HEIGHT
+    columns = min(len(picks), 2)
+    contact = Image.new("RGB", (fw * columns, cell_h * ((len(picks) + columns - 1) // columns)), "#171717")
+    draw = ImageDraw.Draw(contact)
+    sheet_number = -1
+    sheet: Image.Image | None = None
+    for slot, (second, tile) in enumerate(picks):
+        number, offset = divmod(tile, tiles_per_sheet)
+        if number != sheet_number:
+            source = _resource_url(resources[number], _IMAGE_HOSTS, cid, "jpg")
+            if source is None:
+                return None
+            with Image.open(BytesIO(_download(source, _IMAGE_LIMIT, deadline)), formats=("JPEG",)) as original:
+                if not tile_w <= original.width <= sheet_w or not tile_h <= original.height <= sheet_h:
+                    return None
+                sheet = original.convert("RGB")
+            sheet_number = number
+        if sheet is None:
+            return None
+        row, col = divmod(offset, gx)
+        left, top = col * tile_w, row * tile_h
+        if left + tile_w > sheet.width or top + tile_h > sheet.height:
+            return None
+        crop = sheet.crop((left, top, left + tile_w, top + tile_h))
+        frame = ImageOps.contain(crop, _FRAME_SIZE, Image.Resampling.LANCZOS)
+        x, y = slot % columns * fw, slot // columns * cell_h
+        contact.paste(frame, (x + (fw - frame.width) // 2, y + (fh - frame.height) // 2))
+        draw.text((x + 8, y + fh + 4), f"{second // 60:02}:{second % 60:02}", fill="white")
+    output = BytesIO()
+    contact.save(output, "JPEG", quality=84, optimize=True)
+    return output.getvalue(), tuple(second for second, _ in picks)
+
+
+def fetch_frame_sheet(bvid: str, cid: int, duration_seconds: int) -> tuple[bytes, tuple[int, ...]] | None:
+    """Return a small JPEG of actual public storyboard frames and their offsets in seconds."""
+    if not isinstance(bvid, str) or not _ARCHIVE_ID.fullmatch(bvid):
+        return None
+    if (type(cid) is not int or not 0 < cid < 2**63
+            or type(duration_seconds) is not int or not 0 < duration_seconds < 2**31):
+        return None
+    try:
+        deadline = time.monotonic() + _TOTAL_TIMEOUT
+        query = urlencode({"bvid": bvid, "cid": cid, "index": 1})
+        result = json.loads(_download(f"{_STORYBOARD_API}?{query}", _METADATA_LIMIT, deadline))
+        if not isinstance(result, dict) or result.get("code") != 0 or not isinstance(result.get("data"), dict):
+            return None
+        return _render(result["data"], cid, duration_seconds, deadline)
+    except (OSError, HTTPException, ValueError, TypeError, RecursionError, struct.error, Image.DecompressionBombError):
+        return None

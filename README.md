@@ -1,0 +1,72 @@
+# Virtual Assistant - Desktop Pet Version
+
+在 Windows 桌面上养一个会和你聊 QQ、逛 B 站、整理新闻的助手。Codex 默认是白龙娘，DeepSeek Harness 默认是大肥鱼。两个宿主共享一套插件源码，各自保存人格、偏好、账号和会话。
+
+## 安装
+
+需要 Windows 10/11、Python 3.11 或更新版本。Codex 和 DeepSeek Harness 可分别安装。QQ 私聊需要已登录并启用本机正向 WebSocket 的 NapCatQQ 或兼容 OneBot 11 服务。DeepSeek Harness 端使用官方 DSH CLI。
+
+进入仓库根目录后运行对应的 PowerShell 命令。
+
+~~~powershell
+.\scripts\install.ps1 -Target codex
+.\scripts\install.ps1 -Target deepseekharness
+~~~
+
+同时安装可用 <code>-Target both</code>。安装脚本会创建 Python 环境、安装运行时并注册对应宿主入口。Codex 可从本地插件目录加载该插件。DeepSeek Harness 桌面版在退出后注册插件，再打开即可使用 <code>desktop_pet</code> 工具。
+
+## 本机登录和账号配置
+
+~~~powershell
+$petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.exe"
+& $petPython -m desktop_pet --host deepseekharness configure
+& $petPython -m desktop_pet --host deepseekharness bilibili-login
+& $petPython -m desktop_pet --host deepseekharness doctor --probe-api
+& $petPython -m desktop_pet --host deepseekharness start
+~~~
+
+- 将命令的宿主参数改成 <code>codex</code>，即可配置白龙娘。Codex 用 OpenAI API Key，DeepSeek Harness 用 DeepSeek API Key。两者都可指定所用模型。
+- 在 NapCatQQ 的 WebUI 登录机器人 QQ，开启 OneBot 11 正向 WebSocket，并设置访问令牌。插件配置中填本机 WebSocket 地址、机器人 QQ 和你用来跟她私聊的另一个 QQ。只有已配对的好友私聊进入助手。
+- B 站扫码由手机 App 确认。浏览支持公开视频。要允许机器人主动发公开评论，请在本机配置中开启。要允许她 @ 自己的 B 站账号，填该账号的数字 UID。
+- <code>start</code> 同时启动后台和桌宠。桌宠可拖动，点击查看当前状态、正在看的作品标题和链接，右键关闭浮窗。<code>stop</code> 结束后台服务。
+- <code>demo</code> 打开桌宠预览。<code>status</code> 查看当前状态。后台写入的活动来自实际 QQ 回复、查资料、浏览、分享、评论和新闻整理。
+
+## QQ 里可以怎么说
+
+- 「以后说话轻松点，偶尔吐槽一下。」
+- 「以后也多分享点科技相关的。」
+- 「现在找一条 MMD 给我，带链接。」
+- 「这条视频主要讲了什么？」
+- 「每天上午 8:30 整理最新大新闻，发个表给我。」
+- 「先关掉主动分享」或「取消每天的新闻。」
+
+分享偏好会保存并参与之后的自主选择。空闲时后台随机浏览，并根据作品内容决定是否分享。公开评论和 @ 由本机权限控制，允许 @ 的对象是预先填写的账号。模型拟稿使用公开视频资料。
+
+新闻任务按配置时区从公开 RSS 抓取近期新闻，去掉重复条目后将标题、媒体、发布时间、链接和简介整理成 CSV，再通过已配对的 QQ 私聊发送。默认时区是 <code>Asia/Shanghai</code>。发送文件依赖 OneBot 的 <code>upload_private_file</code>，后台需要保持运行。
+
+视频可读取公开资料、分 P 和可取得的字幕。有可用的 OpenAI API Key 时，也可分析公开播放器的抽样分镜并标出时间点。DeepSeek 可以通过运行环境中的可选 <code>OPENAI_API_KEY</code> 使用分镜能力。API 或分镜不可用时，使用已取得的标题、简介和字幕。
+
+## 数据和目录
+
+配置与状态在 <code>%LOCALAPPDATA%\VirtualAssistantDesktopPet\&lt;宿主&gt;</code>。Windows 使用当前用户凭据保护保存 API Key、OneBot token 和 B 站会话。私人配置、私聊记录与登录态都保存在本机。
+
+| 目录 | 用途 |
+| --- | --- |
+| <code>desktop_pet</code> | 模型、桌宠、QQ/B 站连接器、后台分享和新闻 |
+| <code>.codex-plugin</code> 和 <code>skills</code> | Codex 插件、说明和本地 MCP 控制 |
+| <code>dsh-plugin</code> | DeepSeek Harness 原生插件入口 |
+| <code>scripts</code> | Windows 安装和启动 |
+| <code>tests</code> | QQ、B 站、后台任务和桌宠的隔离测试 |
+
+## 开发验证
+
+~~~powershell
+python -m pip install -e .
+python -m unittest discover -s tests -v
+~~~
+
+## 参考
+
+- 透明 PNG 采用重新绘制的 Q 版比例。大肥鱼保留蓝色长发、白色围裙和鲸尾，白龙娘保留银白长发、浅紫龙翼和白色层叠裙。[角色演示](https://www.bilibili.com/video/BV1pjnp6pEqG/) · [大肥鱼三视图参考](https://www.bilibili.com/opus/1263546388902313984) · [Codex 龙娘桌宠](https://www.bilibili.com/video/BV1bhHe6iEdW/)
+- 悬浮窗、状态气泡和拖拽的交互参考社区桌宠项目。[Desktop Sprite](https://github.com/Sids15/desktop-sprite) · [Desktop Pet Studio](https://github.com/PhantatP/desktop-pet-studio)
+- 宿主和 QQ 接口资料。[OpenAI 插件打包](https://developers.openai.com/plugins/build/plugins) · [DeepSeek Harness 桌面版](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.zh.md) · [NapCatQQ OneBot](https://napcat.napneko.icu/develop/)

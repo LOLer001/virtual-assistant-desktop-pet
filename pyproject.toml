@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "virtual-assistant-desktop-pet"
+version = "0.1.0"
+description = "Virtual Assistant - Desktop Pet Version"
+requires-python = ">=3.11"
+dependencies = [
+    "Pillow>=11,<14",
+    "websockets>=15,<17",
+    "qrcode[pil]>=8,<9",
+    "pywin32>=308; platform_system == 'Windows'",
+    "tzdata>=2025.2",
+]
+
+[project.scripts]
+virtual-assistant-desktop-pet = "desktop_pet.__main__:main"
+
+[tool.setuptools]
+packages = ["desktop_pet"]
+
+[tool.setuptools.package-data]
+desktop_pet = ["assets/*.png"]

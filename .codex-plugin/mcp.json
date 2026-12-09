@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "virtual-assistant-desktop-pet": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["${PLUGIN_ROOT}/skills/desktop-pet/mcp_server.py"],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

@@ -1,0 +1,191 @@
+import asyncio
+from contextlib import suppress
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from websockets.asyncio.server import serve
+
+from desktop_pet import connectors
+
+
+def _success(request: dict, data=None) -> str:
+    return json.dumps({"status": "ok", "retcode": 0, "echo": request["echo"], "data": data})
+
+
+def _private_message(message_id, *, sender=200, bot=100, kind="private", sub_type="friend") -> str:
+    return json.dumps({
+        "post_type": "message", "message_type": kind, "sub_type": sub_type,
+        "user_id": sender, "self_id": bot, "message_id": message_id,
+        "message": [{"type": "text", "data": {"text": "test message"}}],
+    })
+
+
+class QQConnectorTests(unittest.IsolatedAsyncioTestCase):
+    def test_rejects_off_host_urls(self):
+        for url in ("ws://example.com:6667", "http://127.0.0.1/", "ws://127.0.0.1/?token=any", "ws://user:pwd@127.0.0.1:7777"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                connectors.QQClient(url, "test-token", 100, 200)
+
+    async def test_account_pair_and_send_ack(self):
+        calls = []
+        received = []
+        complete = asyncio.Event()
+
+        async def server(connection):
+            self.assertEqual(connection.request.headers["Authorization"], "Bearer test-token")
+            login = json.loads(await connection.recv())
+            self.assertEqual(login["action"], "get_login_info")
+            await connection.send(_success(login, {"user_id": 100}))
+            for message in (
+                _private_message(1, sender=201), _private_message(2, bot=101),
+                _private_message(3, kind="group"), _private_message(4, sub_type="group"),
+                _private_message(5), _private_message(5),
+            ):
+                await connection.send(message)
+            async for raw in connection:
+                request = json.loads(raw)
+                calls.append(request)
+                data = {"message_id": 63} if request["action"] == "send_private_msg" else None
+                await connection.send(_success(request, data))
+
+        with TemporaryDirectory() as temporary:
+            report = Path(temporary) / "test.csv"
+            report.write_text("col1,col2\none,two\n")
+            async with serve(server, "127.0.0.1", 0) as local:
+                port = local.sockets[0].getsockname()[1]
+                qq = connectors.QQClient(f"ws://127.0.0.1:{port}", "test-token", 100, 200)
+
+                async def on_message(text):
+                    received.append(text)
+                    await qq.send("nice reply [CQ:at,qq=999]")
+                    await qq.send_file(report)
+                    complete.set()
+
+                run = asyncio.create_task(qq.run(on_message))
+                try:
+                    await asyncio.wait_for(complete.wait(), timeout=3)
+                finally:
+                    run.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await run
+
+        self.assertEqual(received, ["test message"])
+        self.assertEqual([call["action"] for call in calls], ["send_private_msg", "upload_private_file"])
+        self.assertTrue(all(call["params"]["user_id"] == 200 for call in calls))
+        self.assertEqual(calls[0]["params"]["message"][0]["type"], "text")
+        self.assertEqual(calls[1]["params"]["name"], "test.csv")
+        self.assertFalse(qq.connected)
+
+    async def test_does_not_replay_an_unacknowledged_write(self):
+        writes = []
+        result = asyncio.Event()
+
+        async def server(connection):
+            login = json.loads(await connection.recv())
+            await connection.send(_success(login, {"user_id": 100}))
+            await connection.send(_private_message(1))
+            try:
+                writes.append(json.loads(await connection.recv())["action"])
+                await connection.close()
+            except connectors.WebSocketException:
+                pass
+
+        async with serve(server, "127.0.0.1", 0) as local:
+            port = local.sockets[0].getsockname()[1]
+            qq = connectors.QQClient(f"ws://127.0.0.1:{port}", "test-token", 100, 200)
+
+            async def on_message(text):
+                with self.assertRaises(connectors.DeliveryUncertain):
+                    await qq.send(text)
+                result.set()
+
+            run = asyncio.create_task(qq.run(on_message))
+            try:
+                await asyncio.wait_for(result.wait(), timeout=3)
+                await asyncio.sleep(1.15)
+            finally:
+                run.cancel()
+                with suppress(asyncio.CancelledError):
+                    await run
+        self.assertEqual(writes, ["send_private_msg"])
+
+
+class BilibiliConnectorTests(unittest.TestCase):
+    def test_discovers_only_verified_topic_match(self):
+        good_id, bad_id = "BV12345678AB", "BV12345678CD"
+
+        def response(origin, path, **kwargs):
+            self.assertEqual(origin, connectors._API)
+            if path == connectors._NAV:
+                return {"code": -101, "data": {}}
+            if path == connectors._SEARCH:
+                return {"code": 0, "data": {"result": [{"bvid": good_id}, {"bvid": bad_id}]}}
+            bvid = kwargs["params"]["bvid"]
+            return {"code": 0, "data": {
+                "bvid": bvid, "title": "芯片原理" if bvid == good_id else "科技股涨停盘点",
+                "desc": "public video introduction",
+            }}
+
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat")
+            with patch.object(connectors, "_http", side_effect=response), patch.object(connectors, "_signed", return_value={}):
+                items = client.discover(("科技",))
+        self.assertEqual([item["id"] for item in items], [good_id])
+        self.assertEqual(items[0]["url"], f"https://www.bilibili.com/video/{good_id}")
+
+    def test_describe_rejects_other_origins(self):
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat")
+            with patch.object(connectors, "_http") as http:
+                self.assertIsNone(client.describe("https://www.bilibili.com.example/video/BV12345678AB"))
+                http.assert_not_called()
+
+    def test_describe_uses_requested_public_subtitles_when_available(self):
+        bvid = "BV12345678AB"
+        url = f"https://www.bilibili.com/video/{bvid}?p=2"
+        meta = {"bvid": bvid, "title": "two parts", "pages": [
+            {"page": 1, "cid": 12}, {"page": 2, "cid": 18},
+        ]}
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat")
+            with (patch.object(connectors, "_http", return_value={"code": 0, "data": meta}),
+                  patch.object(connectors, "_subtitle_excerpt", return_value="public caption") as caption):
+                video = client.describe(url)
+                self.assertEqual(video["url"], url)
+                self.assertEqual(video["caption_excerpt"], "public caption")
+                caption.assert_called_once_with(bvid, 18, {})
+
+    def test_comment_uses_only_the_configured_mention_and_never_repeats(self):
+        bvid = "BV12345678AB"
+        video = {"id": bvid, "url": f"https://www.bilibili.com/video/{bvid}"}
+        requests = []
+
+        def response(origin, path, **kwargs):
+            requests.append((path, kwargs))
+            if path == connectors._VIDEO:
+                return {"code": 0, "data": {"aid": 77, "bvid": bvid}}
+            if path == connectors._CARD:
+                self.assertEqual(kwargs["params"], {"mid": 44})
+                return {"code": 0, "data": {"card": {"mid": 44, "name": "user_test"}}}
+            return {"code": 0, "data": {"rpid": 42}}
+
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat", 44)
+            cookies = {"DedeUserID": "22", "SESSDATA": "simulated-session", "bili_jct": "local-fixture"}
+            with (patch.object(client, "_cookies", return_value=cookies),
+                  patch.object(connectors, "_verified_login", return_value={"mid": 22}),
+                  patch.object(connectors, "_signed", return_value={}),
+                  patch.object(connectors, "_http", side_effect=response)):
+                with self.assertRaises(ValueError):
+                    client.comment(video, "Pretend text @other", mention=True)
+                client.comment(video, "Interesting explanation.", mention=True)
+                with self.assertRaises(connectors.BilibiliError):
+                    client.comment(video, "Interesting explanation.", mention=True)
+
+        posts = [params["form"] for path, params in requests if path == connectors._COMMENT]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["message"], "Interesting explanation. @user_test ")
+        self.assertEqual(json.loads(posts[0]["at_name_to_mid"]), {"user_test": 44})

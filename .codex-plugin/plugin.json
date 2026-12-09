@@ -1,0 +1,14 @@
+{
+  "name": "virtual-assistant-desktop-pet",
+  "version": "0.1.0",
+  "description": "在 Windows 上使用白龙娘桌宠，查看 QQ 和 B 站助手的实时活动。",
+  "skills": "./skills/",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "Virtual Assistant - Desktop Pet Version",
+    "shortDescription": "带实时活动提示的桌宠助手",
+    "longDescription": "以白龙娘为默认人格。可查看本机桌宠状态，管理 QQ 私聊、B 站浏览分享和新闻任务。",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"]
+  }
+}

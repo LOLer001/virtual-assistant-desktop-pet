@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from desktop_pet.core import ActivityDisplay, CHARACTERS, Service, Store
+from desktop_pet.provider import Model, ProviderError
+from desktop_pet.workflows import daily_time, mentioned_time, parse_headlines
+
+
+_WORK = {
+    "id": "BV1or4y1L7aP",
+    "title": "音频合成软件入门",
+    "url": "https://www.bilibili.com/video/BV1or4y1L7aP",
+    "summary": "用音高与声库让软件生成一段歌声。",
+    "kind": "video",
+}
+
+
+class _Model:
+    def __init__(self):
+        self.responses = []
+        self.calls = []
+
+    async def json(self, instruction, messages):
+        self.calls.append((instruction, messages))
+        return self.responses.pop(0)
+
+
+class _QQ:
+    connected = True
+
+    def __init__(self):
+        self.sent = []
+        self.files = []
+        self.drop_receipt = False
+
+    async def send(self, text):
+        self.sent.append(text)
+        if self.drop_receipt:
+            raise TimeoutError
+
+    async def send_file(self, path):
+        self.files.append(path.read_text(encoding="utf-8-sig"))
+
+
+class _Bili:
+    def __init__(self):
+        self.queries = []
+        self.comments = []
+        self.items = [_WORK]
+        self.caption = ""
+
+    def discover(self, topics):
+        self.queries.append(topics)
+        return self.items
+
+    def describe(self, url):
+        item = next((entry for entry in self.items if entry["url"] == url), None)
+        return {**item, "subtitle_excerpt": self.caption} if item and self.caption else item
+
+    def comment(self, item, text, *, mention):
+        self.comments.append((item, text, mention))
+
+
+class CoreTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.store = Store(self.home / "core.sqlite3")
+        self.addCleanup(self.store.close)
+        self.model, self.qq, self.bili = _Model(), _QQ(), _Bili()
+        self.settings = {"host": "codex", "sharing": {"quiet_after_chat": 0}, "news": {"timezone": "UTC"},
+                         "bilibili": {"allow_comments": True, "allow_mentions": True, "mention_uid": "1"}}
+        self.display = ActivityDisplay(self.home, "codex")
+        self.service = Service(self.home, self.settings, self.store, self.display, self.model, self.qq, self.bili)
+
+    async def test_qq_change_commits_additively_and_replies_afterward(self):
+        self.store.set("topics", ["二次元"])
+        self.model.responses = [
+            {"reply": "记住了。", "changes": [{"kind": "topic_add", "value": "科技", "evidence": "以后也多分享点科技相关的"}]},
+            {"reply": "正好闲着呢", "changes": [], "lookup": None},
+        ]
+        await self.service.on_message("以后也多分享点科技相关的")
+        await self.service.on_message("现在忙啥呢？")
+        reopened = Store(self.home / "core.sqlite3")
+        try:
+            self.assertEqual(reopened.get("topics"), ["二次元", "科技"])
+        finally:
+            reopened.close()
+        self.assertIn("二次元、科技", self.qq.sent[0])
+        self.assertEqual(self.qq.sent[1], "正好闲着呢")
+        self.assertEqual(self.bili.queries, [])
+        self.assertEqual(len(self.store.history()), 4)
+
+    def test_changes_need_current_evidence_and_local_permission(self):
+        cases = [
+            ({"kind": "topic_add", "value": "科技", "evidence": "以后多分享科技"}, "你在忙啥？"),
+            ({"kind": "topic_add", "value": "科技", "evidence": "以后不要发科技"}, "以后不要发科技"),
+            ({"kind": "topic_add", "value": "我的密码", "evidence": "以后分享我的密码"}, "以后分享我的密码"),
+            ({"kind": "personality", "value": "真温柔", "evidence": "你性格真温柔"}, "你性格真温柔"),
+        ]
+        for proposal, current in cases:
+            with self.subTest(proposal=proposal):
+                self.assertEqual(self.service.apply_change(proposal, current), "")
+        self.service.bilibili["allow_comments"] = False
+        result = self.service.apply_change({"kind": "comments_on", "evidence": "开启评论"}, "开启评论")
+        self.assertIn("本机", result)
+        self.assertFalse(self.service._enabled("comments"))
+
+    async def test_requested_video_is_confirmed_then_usable_in_followup(self):
+        self.model.responses = [
+            {"lookup": {"kind": "find", "value": "科技", "evidence": "推荐个科技视频"}},
+            {"reply": "这条说的是声音合成。"},
+            {"lookup": {"kind": "read", "value": _WORK["url"], "evidence": "这条视频讲啥？"}},
+            {"reply": "从输入音高、选声库开始讲。"},
+        ]
+        await self.service.on_message("推荐个科技视频")
+        await self.service.on_message("这条视频讲啥？")
+        self.assertEqual(self.store.get("last_work"), _WORK)
+        self.assertEqual(self.bili.queries, [("科技",)])
+        self.assertTrue(self.qq.sent[1].startswith("从输入音高"))
+
+    async def test_requested_another_video_inherits_topic_and_skips_previous_link(self):
+        new_work = {**_WORK, "id": "BV1r2yPYwEwV", "title": "计算机生成语音",
+                    "url": "https://www.bilibili.com/video/BV1r2yPYwEwV"}
+        self.bili.items = [_WORK, new_work]
+        self.store.set("last_work", _WORK)
+        self.store.record_turn("推荐个科技视频", _WORK["url"])
+        self.model.responses = [
+            {"lookup": {"kind": "find", "value": "科技", "evidence": "再来条类似的"}},
+            {"reply": "这回换条语音生成的。"},
+        ]
+        await self.service.on_message("再来条类似的")
+        self.assertEqual(self.bili.queries, [("科技",)])
+        self.assertIn(new_work["url"], self.qq.sent[0])
+        self.assertNotIn(_WORK["url"], self.qq.sent[0])
+
+    async def test_background_public_decision_has_no_private_data_and_deduplicates(self):
+        self.store.set("topics", ["二次元", "科技"])
+        self.store.set("tone", "private-tone")
+        self.store.record_turn("private user turn", "private assistant turn")
+        self.bili.caption = "先给合成器输入音高。"
+        self.model.responses = [{"share": True, "share_note": "这段把音高说得挺直观。",
+                                 "comment": "声库切换会不会影响尾音？", "mention": True}]
+        await self.service.browse()
+        state = json.loads((self.home / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual((state["activity"], state["url"]), ("sharing", _WORK["url"]))
+        await self.service.browse()
+        self.assertEqual(self.bili.queries, [("二次元",), ("科技",)])
+        self.assertEqual(len(self.bili.comments), 1)
+        self.assertTrue(self.bili.comments[0][-1])
+        self.assertEqual(len(self.qq.sent), 1)
+        self.assertNotIn("private", repr(self.model.calls))
+        self.assertIn(self.bili.caption, repr(self.model.calls))
+
+    async def test_background_uses_verified_frame_samples_separately_from_subtitles(self):
+        self.bili.items = [{**_WORK, "cid": 451, "part": 2, "duration_seconds": 47}]
+        self.bili.caption = "先输入音高。"
+        vision = AsyncMock()
+        vision.observe_frames.return_value = "8 秒的画面显示软件音轨。"
+        self.service.vision = vision
+        self.model.responses = [{"share": False}]
+        with patch("desktop_pet.storyboard.fetch_frame_sheet", return_value=(b"sheet", (8, 33))) as fetch:
+            await self.service.browse()
+        fetch.assert_called_once_with(_WORK["id"], 451, 47)
+        vision.observe_frames.assert_awaited_once_with(b"sheet", (8, 33))
+        evidence = json.loads(self.model.calls[-1][1][-1]["content"])
+        self.assertEqual(evidence["subtitle_excerpt"], "先输入音高。")
+        self.assertEqual(evidence["visual_sample"],
+                         {"part": 2, "seconds": [8, 33], "observation": "8 秒的画面显示软件音轨。"})
+        self.assertEqual(self.qq.sent, [])
+
+    async def test_video_followup_uses_subtitles_when_vision_quota_is_exhausted(self):
+        self.bili.items = [{**_WORK, "cid": 451, "part": 1, "duration_seconds": 47}]
+        self.bili.caption = "先输入音高。"
+        vision = AsyncMock()
+        vision.observe_frames.side_effect = ProviderError("HTTP 429")
+        self.service.vision = vision
+        self.model.responses = [
+            {"lookup": {"kind": "read", "value": _WORK["url"], "evidence": "看看这条视频讲啥"}},
+            {"reply": "从字幕来看，先给合成器选音高。"},
+        ]
+        text = "看看这条视频讲啥 " + _WORK["url"]
+        with patch("desktop_pet.storyboard.fetch_frame_sheet", return_value=(b"sheet", (8, 33))) as fetch:
+            await self.service.on_message(text)
+        fetch.assert_called_once_with(_WORK["id"], 451, 47)
+        self.assertIn("从字幕来看", self.qq.sent[0])
+        evidence = json.loads(self.model.calls[-1][1][-1]["content"])
+        self.assertIsNone(evidence["visual_sample"])
+        self.assertEqual(evidence["subtitle_excerpt"], "先输入音高。")
+
+    async def test_frame_sheet_payload_is_bounded_openai_image_input(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "example", "DEEPSEEK_API_KEY": "example"}):
+            openai = Model("codex")
+            deepseek = Model("deepseekharness")
+        image = bytes.fromhex("ffd8ffd9")
+        with patch.object(openai, "json", new=AsyncMock(return_value={"observations": "显示音轨。"})) as model:
+            self.assertEqual(await openai.observe_frames(image, (8, 33)), "显示音轨。")
+            payload = model.await_args.args[1][0]["content"]
+            self.assertTrue(payload[1]["image_url"].startswith("data:image/jpeg;base64,"))
+            self.assertIn("33 秒", payload[0]["text"])
+            self.assertEqual(await openai.observe_frames(b"not jpeg", (8, 33)), "")
+            self.assertEqual(model.await_count, 1)
+        self.assertEqual(await deepseek.observe_frames(image, (8, 33)), "")
+
+    async def test_uncertain_qq_write_is_not_repeated_after_receipt_timeout(self):
+        self.settings["bilibili"]["allow_comments"] = False
+        self.qq.drop_receipt = True
+        self.model.responses = [{"share": True, "share_note": "这段把合成原理说得挺直观。"}]
+        with self.assertRaises(TimeoutError):
+            await self.service.browse()
+        await self.service.browse()
+        self.assertEqual(len(self.qq.sent), 1)
+        self.assertTrue(self.store.has_attempt("share", _WORK["id"]))
+
+    async def test_news_schedule_is_grounded_and_delivers_one_safe_table(self):
+        self.assertEqual(daily_time("八点半"), "08:30")
+        self.assertTrue(mentioned_time("每天晚上八点半发新闻表", "20:30"))
+        self.assertFalse(mentioned_time("每天晚上八点半发新闻表", "08:30"))
+        confirmation = self.service.apply_change(
+            {"kind": "news_daily", "value": "20:30", "evidence": "每天晚上八点半发新闻表"},
+            "每天晚上八点半发新闻表",
+        )
+        self.assertIn("20:30", confirmation)
+        self.store.set("news", {"first": "2000-01-01", "time": "00:00"})
+        rows = [{"title": "=malicious spreadsheet text", "source": "Test News",
+                 "link": "https://example.com/news", "posted": datetime.now(timezone.utc)}]
+        with patch("desktop_pet.core.collect_headlines", return_value=rows) as collect:
+            self.assertTrue(await self.service.send_news())
+            self.assertFalse(await self.service.send_news())
+        self.assertEqual(collect.call_count, 1)
+        self.assertIn("'=malicious spreadsheet text", self.qq.files[0])
+        self.assertIn("https://example.com/news", self.qq.files[0])
+
+    async def test_news_ranking_cannot_invent_or_repeat_source_rows(self):
+        rows = [{"title": f"真实新闻 {number}", "source": "Test News",
+                 "link": f"https://example.com/news/{number}", "posted": datetime.now(timezone.utc)}
+                for number in range(1, 11)]
+        self.model.responses = [{"selected": [3, 3, 0, 2, 10, 6, 11]}]
+        with patch("desktop_pet.core.collect_headlines", return_value=rows):
+            self.assertTrue(await self.service.send_news(on_request=True))
+        csv = self.qq.files[0]
+        self.assertEqual(csv.count("https://example.com/news/3"), 1)
+        self.assertIn("https://example.com/news/10", csv)
+        self.assertNotIn("https://example.com/news/11", csv)
+        self.assertEqual(len(csv.splitlines()), 5)
+
+    def test_rss_omits_old_and_http_links(self):
+        xml = b"""<rss><channel><title>News Desk</title>
+            <item><title>Today's headline</title><link>https://example.com/news</link>
+            <pubDate>Wed, 09 Dec 2026 09:00:00 GMT</pubDate></item>
+            <item><title>Old</title><link>https://example.com/old</link>
+            <pubDate>Wed, 02 Dec 2026 09:00:00 GMT</pubDate></item>
+            <item><title>Wrong scheme</title><link>http://example.com/news</link>
+            <pubDate>Wed, 09 Dec 2026 09:00:00 GMT</pubDate></item>
+            </channel></rss>"""
+        headlines = parse_headlines(xml, datetime(2026, 12, 9, 10, tzinfo=timezone.utc), "example.com")
+        self.assertEqual([(item["title"], item["source"]) for item in headlines],
+                         [("Today's headline", "News Desk")])
+
+    def test_provider_modes_and_personas(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "example", "DEEPSEEK_API_KEY": "example"}):
+            openai = Model("codex")
+            deepseek = Model("deepseekharness")
+        self.assertEqual(CHARACTERS["codex"][:2], ("bailong", "白龙娘"))
+        self.assertEqual(CHARACTERS["deepseekharness"][:2], ("dafeiyu", "大肥鱼"))
+        self.assertEqual(openai._payload("Return JSON", [])["text"]["format"]["type"], "json_object")
+        self.assertEqual(deepseek._payload("Return JSON", [])["response_format"]["type"], "json_object")

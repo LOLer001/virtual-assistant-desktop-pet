@@ -1,0 +1,681 @@
+"""Local NapCat/OneBot private chat and scoped Bilibili actions."""
+
+import asyncio
+from collections import deque
+from collections.abc import Awaitable, Callable
+from contextlib import closing, suppress
+from hashlib import md5, sha256
+from html import unescape
+from http.cookiejar import CookieJar
+from ipaddress import ip_address
+import json
+import logging
+import os
+from pathlib import Path
+import random
+import re
+import sqlite3
+import tempfile
+import time
+from unicodedata import normalize
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
+import webbrowser
+
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+from websockets.uri import parse_uri
+
+
+logger = logging.getLogger(__name__)
+_WIRE_LOGGER = logging.Logger("virtual_assistant.onebot", level=logging.CRITICAL + 1)
+_QQ_QUEUE = 64
+_BV = re.compile(r"BV[A-Za-z0-9]{10}")
+_PUBLIC_BASE = "https://www.bilibili.com"
+_API = "https://api.bilibili.com"
+_PASSPORT = "https://passport.bilibili.com"
+_NAV = "/x/web-interface/nav"
+_VIDEO = "/x/web-interface/view"
+_SEARCH = "/x/web-interface/wbi/search/type"
+_POPULAR = "/x/web-interface/popular"
+_FEED = "/x/web-interface/wbi/index/top/feed/rcmd"
+_PLAYER = "/x/player/wbi/v2"
+_CARD = "/x/web-interface/card"
+_COMMENT = "/x/v2/reply/add"
+_QR_GENERATE = "/x/passport-login/web/qrcode/generate"
+_QR_POLL = "/x/passport-login/web/qrcode/poll"
+_PUBLIC_PATHS = {_NAV, _VIDEO, _SEARCH, _POPULAR, _FEED, _PLAYER, _CARD, _COMMENT}
+_SUBTITLE_HOSTS = {"aisubtitle.hdslb.com", "subtitle.hdslb.com", "aisubtitle.bilibili.com"}
+_COOKIE_NAMES = {"SESSDATA", "bili_jct", "DedeUserID"}
+_OPTIONAL_COOKIES = {"DedeUserID__ckMd5", "buvid3", "buvid4"}
+_COMMENT_BLOCKED = {-352, -412, -509, -799, 412, 429, 12015, 12035}
+_MIXIN_ORDER = (
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61,
+    26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36,
+    20, 34, 44, 52,
+)
+_SEARCH_TOPICS = {
+    "二次元": ("二次元", "番剧剪辑", "手书", "MMD", "VOCALOID", "国产动画"),
+    "科技": ("数码评测", "芯片原理", "人工智能", "消费电子", "机器人技术"),
+}
+_TOPIC_SIGNAL = {
+    "二次元": re.compile(r"二次元|动画|动漫|番剧|国漫|日漫|国创|手书|漫展|宅舞|mmd|mad·amv|vocaloid|cosplay", re.I),
+    "科技": re.compile(r"科技科普|科技综合|数码|计算机技术|人工智能|大模型|机器人|半导体|芯片|光刻|智能家居|硬件|编程|操作系统|\b(?:ai|gpu|cpu|fpga)\b", re.I),
+}
+_MARKET = re.compile(r"财经|基金|股市|股票|科技股|美股|港股|沪指|涨停|跌停|炒股|\bETF\b", re.I)
+_PRIVATE_VALUE = re.compile(
+    r"[@＠<>]|https?[:：]|www\.|(?:[A-Za-z0-9-]+\.)+(?:com|net|cn|org|io)\b"
+    r"|(?:\d[\s()+.-]*){5,}|QQ|微信|验证码|密钥|密码|口令|住址|手机号|邮箱|身份证"
+    r"|\b(?:secret|token|password|api[\s_-]*key|sessdata|bearer|sk[-_a-z0-9]+)\b",
+    re.I,
+)
+
+
+class ConnectorError(RuntimeError):
+    """A connector could not complete the action."""
+
+
+class DeliveryUncertain(ConnectorError):
+    """A write might have been delivered. The caller must avoid retries."""
+
+
+class BilibiliError(ConnectorError):
+    def __init__(self, message: str, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class _LocalSocket(connect):
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _account(value: object) -> int | None:
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        value = int(value)
+    return value if type(value) is int and 0 < value < 2**63 else None
+
+
+class QQClient:
+    """A forward OneBot v11 WebSocket, restricted to a stated pair of QQ accounts."""
+
+    def __init__(self, url: str, token: str, bot_id: int | str, peer_id: int | str) -> None:
+        try:
+            parsed = parse_uri(url)
+            loopback = ip_address(parsed.host).is_loopback
+        except (ValueError, WebSocketException):
+            loopback = False
+        if not loopback or "?" in url or "#" in url or parsed.username is not None:
+            raise ValueError("QQ WebSocket requires a numeric loopback address and no URL credentials or query.")
+        if not isinstance(token, str) or not token or not all(33 <= ord(char) <= 126 for char in token):
+            raise ValueError("QQ WebSocket requires a valid access token.")
+        self.bot_id, self.peer_id = _account(bot_id), _account(peer_id)
+        if self.bot_id is None or self.peer_id is None or self.bot_id == self.peer_id:
+            raise ValueError("Set distinct numeric QQ bot and private recipient IDs.")
+        self._url = url
+        self._token = token
+        self._socket = None
+        self._receiver = None
+        self._pending: dict[str, asyncio.Future] = {}
+        self._ready = False
+        self._running = False
+        self._events: asyncio.Queue[str | None]
+        self._recent_ids: deque[str] = deque(maxlen=256)
+
+    @property
+    def connected(self) -> bool:
+        return bool(self._ready and self._receiver and not self._receiver.done())
+
+    async def run(self, on_message: Callable[[str], Awaitable[None]]) -> None:
+        if self._running:
+            raise ConnectorError("The QQ connector is already running.")
+        self._running = True
+        delay = 1
+        try:
+            while True:
+                try:
+                    async with _LocalSocket(
+                        self._url, additional_headers={"Authorization": "Bearer " + self._token},
+                        proxy=None, logger=_WIRE_LOGGER, open_timeout=5, close_timeout=2,
+                        max_size=256 * 1024,
+                    ) as socket:
+                        self._socket = socket
+                        self._events = asyncio.Queue(maxsize=_QQ_QUEUE + 1)
+                        self._receiver = asyncio.create_task(self._listen())
+                        try:
+                            identity = await self._action("get_login_info", {})
+                            if not isinstance(identity, dict) or _account(identity.get("user_id")) != self.bot_id:
+                                raise ConnectorError("OneBot is logged in as a different QQ account.")
+                            self._ready = True
+                            delay = 1
+                            while (message := await self._events.get()) is not None:
+                                try:
+                                    await on_message(message)
+                                except Exception:
+                                    logger.warning("Unable to handle a QQ private message.")
+                        finally:
+                            self._ready = False
+                            self._receiver.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await self._receiver
+                            self._receiver = None
+                            self._socket = None
+                except (ConnectorError, OSError, TimeoutError, WebSocketException) as exc:
+                    logger.debug("QQ reconnecting after %s.", type(exc).__name__)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+        finally:
+            self._running = False
+
+    async def _listen(self) -> None:
+        try:
+            async for frame in self._socket:
+                try:
+                    packet = json.loads(frame)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(packet, dict):
+                    continue
+                echo = packet.get("echo")
+                if isinstance(echo, str) and (pending := self._pending.get(echo)) is not None:
+                    if not pending.done():
+                        pending.set_result(packet)
+                    continue
+                if (packet.get("post_type") == "meta_event" and _account(packet.get("self_id")) == self.bot_id
+                        and isinstance(packet.get("status"), dict) and packet["status"].get("online") is False):
+                    break
+                message = self._private_text(packet)
+                if message:
+                    if self._events.qsize() >= _QQ_QUEUE:
+                        logger.warning("QQ private message queue reached capacity.")
+                        break
+                    self._events.put_nowait(message)
+        except (OSError, WebSocketException):
+            pass
+        finally:
+            self._ready = False
+            for pending in self._pending.values():
+                if not pending.done():
+                    pending.set_exception(ConnectorError("QQ connection closed."))
+            self._events.put_nowait(None)
+
+    def _private_text(self, packet: dict) -> str:
+        if (packet.get("post_type"), packet.get("message_type"), packet.get("sub_type")) != (
+            "message", "private", "friend"
+        ) or _account(packet.get("self_id")) != self.bot_id or _account(packet.get("user_id")) != self.peer_id:
+            return ""
+        segments = packet.get("message")
+        if isinstance(segments, str) and "[CQ:" not in segments:
+            parts = [unescape(segments)]
+        elif isinstance(segments, list):
+            parts = [
+                segment["data"]["text"] for segment in segments
+                if isinstance(segment, dict) and segment.get("type") == "text"
+                and isinstance(segment.get("data"), dict) and isinstance(segment["data"].get("text"), str)
+            ]
+        else:
+            return ""
+        joined = "".join(parts).strip()[:4000]
+        message_id = packet.get("message_id")
+        if not joined or type(message_id) not in (str, int) or len(str(message_id)) > 32:
+            return ""
+        key = str(message_id)
+        if key in self._recent_ids:
+            return ""
+        self._recent_ids.append(key)
+        return joined
+
+    async def _action(self, action: str, params: dict, *, write: bool = False):
+        if self._socket is None or (write and not self.connected):
+            raise ConnectorError("QQ is not connected.")
+        echo = uuid4().hex
+        pending = asyncio.get_running_loop().create_future()
+        self._pending[echo] = pending
+        unclear = DeliveryUncertain if write else ConnectorError
+        try:
+            async with asyncio.timeout(30 if action == "upload_private_file" else 10):
+                await self._socket.send(json.dumps({"action": action, "params": params, "echo": echo}, ensure_ascii=False))
+                response = await pending
+        except (ConnectorError, OSError, TimeoutError, WebSocketException):
+            raise unclear("No definitive OneBot response.") from None
+        finally:
+            self._pending.pop(echo, None)
+            if pending.done() and not pending.cancelled():
+                pending.exception()
+            else:
+                pending.cancel()
+        if response.get("status") == "failed" and type(response.get("retcode")) is int:
+            raise ConnectorError(f"OneBot rejected {action}.")
+        if response.get("status") != "ok" or type(response.get("retcode")) is not int or response["retcode"] != 0:
+            raise unclear("OneBot returned an unrecognized response.")
+        return response.get("data")
+
+    async def send(self, text: str) -> None:
+        if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+            raise ValueError("QQ text must be between 1 and 4000 characters.")
+        result = await self._action(
+            "send_private_msg",
+            {"user_id": self.peer_id, "message": [{"type": "text", "data": {"text": text}}]},
+            write=True,
+        )
+        if not isinstance(result, dict) or type(result.get("message_id")) is not int:
+            raise DeliveryUncertain("OneBot did not confirm the QQ message ID.")
+
+    async def send_file(self, path: str | Path) -> None:
+        target = Path(path).resolve(strict=True)
+        if target.suffix.lower() != ".csv" or not target.is_file() or target.stat().st_size > 5 * 1024 * 1024:
+            raise ValueError("Only a local CSV report of at most 5 MiB can be sent.")
+        await self._action(
+            "upload_private_file", {"user_id": self.peer_id, "file": str(target), "name": target.name}, write=True,
+        )
+
+
+def _checked_cookies(value: object) -> dict[str, str]:
+    if not isinstance(value, dict) or not _COOKIE_NAMES <= value.keys() <= (_COOKIE_NAMES | _OPTIONAL_COOKIES):
+        raise BilibiliError("Bilibili QR login is required.")
+    if _account(value["DedeUserID"]) is None or any(
+        not isinstance(item, str) or not 0 < len(item) <= 2048
+        or not re.fullmatch(r"[\x21-\x3a\x3c-\x7e]+", item) for item in value.values()
+    ):
+        raise BilibiliError("The Bilibili session is invalid.")
+    return value
+
+
+def _save_session(path: Path, cookies: dict[str, str]) -> None:
+    raw = json.dumps(_checked_cookies(cookies)).encode()
+    if os.name == "nt":
+        import win32crypt
+
+        raw = win32crypt.CryptProtectData(raw, "Virtual Assistant Bilibili", None, None, None, 1)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(raw)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _load_session(path: Path) -> dict[str, str]:
+    raw = path.read_bytes()
+    if len(raw) > 24 * 1024:
+        raise BilibiliError("The Bilibili session is invalid.")
+    if os.name == "nt":
+        import win32crypt
+
+        try:
+            _, raw = win32crypt.CryptUnprotectData(raw, None, None, None, 1)
+        except OSError:
+            raise BilibiliError("The Bilibili session belongs to a different Windows login.") from None
+    try:
+        return _checked_cookies(json.loads(raw))
+    except (ValueError, RecursionError):
+        raise BilibiliError("The Bilibili session is invalid.") from None
+
+
+def _http(
+    origin: str,
+    path: str,
+    *,
+    params: dict | None = None,
+    form: dict | None = None,
+    headers: dict | None = None,
+    opener=None,
+) -> dict:
+    if not ((origin == _API and path in _PUBLIC_PATHS)
+            or (origin == _PASSPORT and path in {_QR_GENERATE, _QR_POLL})):
+        raise ValueError("Unconfigured Bilibili endpoint.")
+    query = "?" + urlencode(params) if params else ""
+    request = Request(
+        origin + path + query, data=urlencode(form).encode() if form is not None else None,
+        headers={
+            "Referer": _PUBLIC_BASE + "/", "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+            **(headers or {}),
+        },
+    )
+    try:
+        with (opener or build_opener(_NoRedirect())).open(request, timeout=12) as response:
+            payload = json.loads(response.read(2 * 1024 * 1024))
+    except HTTPError as exc:
+        if form is not None and 500 <= exc.code < 600:
+            raise DeliveryUncertain("Bilibili did not confirm the comment.") from None
+        raise BilibiliError(f"Bilibili HTTP request was rejected ({exc.code}).", exc.code) from None
+    except (URLError, OSError, ValueError, RecursionError):
+        if form is not None:
+            raise DeliveryUncertain("Bilibili did not confirm the comment.") from None
+        raise BilibiliError("Bilibili could not return a valid response.") from None
+    if not isinstance(payload, dict) or type(payload.get("code")) is not int:
+        if form is not None:
+            raise DeliveryUncertain("Bilibili did not confirm the comment.")
+        raise BilibiliError("Bilibili could not return a valid response.")
+    return payload
+
+
+def _bili_data(payload: dict, *, extra_codes: tuple[int, ...] = ()) -> dict:
+    code = payload["code"]
+    if code != 0 and code not in extra_codes:
+        raise BilibiliError(f"Bilibili rejected the action ({code}).", code)
+    info = payload.get("data")
+    if not isinstance(info, dict):
+        raise BilibiliError("Bilibili response was missing action data.")
+    return info
+
+
+def _cookie_header(cookies: dict[str, str]) -> dict:
+    return {"Cookie": "; ".join(f"{name}={value}" for name, value in cookies.items())} if cookies else {}
+
+
+def _verified_login(cookies: dict[str, str]) -> dict:
+    data = _bili_data(_http(_API, _NAV, headers=_cookie_header(cookies)))
+    if data.get("isLogin") is not True or _account(data.get("mid")) != _account(cookies["DedeUserID"]):
+        raise BilibiliError("The Bilibili session has expired or its account changed.")
+    return data
+
+
+def bilibili_login(session_path: str | Path) -> int:
+    """Open a local QR image and write session data once the official app confirms."""
+    import qrcode
+
+    jar = CookieJar()
+    opener = build_opener(HTTPCookieProcessor(jar), _NoRedirect())
+    data = _bili_data(_http(_PASSPORT, _QR_GENERATE, params={"source": "main-fe-header"}, opener=opener))
+    address, key = data.get("url"), data.get("qrcode_key")
+    if not isinstance(address, str) or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,128}", key):
+        raise BilibiliError("Bilibili did not return a login QR code.")
+    parsed = urlsplit(address)
+    if (parsed.scheme, parsed.netloc, parsed.path) != (
+        "https", "account.bilibili.com", "/h5/account-h5/auth/scan-web"
+    ):
+        raise BilibiliError("Bilibili returned an unexpected QR address.")
+    with tempfile.TemporaryDirectory(prefix="virtual-assistant-bilibili-") as temporary:
+        picture = Path(temporary) / "bilibili-login.png"
+        qrcode.make(address).save(picture)
+        webbrowser.open(picture.as_uri())
+        print(f"请用哔哩哔哩 App 扫码并确认。二维码图片位于 {picture}", flush=True)
+        deadline = time.monotonic() + 175
+        while time.monotonic() < deadline:
+            time.sleep(2.5)
+            data = _bili_data(_http(
+                _PASSPORT, _QR_POLL, params={"qrcode_key": key, "source": "main-fe-header"}, opener=opener,
+            ))
+            code = data.get("code")
+            if code in {86101, 86090}:
+                continue
+            if code != 0:
+                raise BilibiliError("二维码已失效，请重新运行扫码登录。", code)
+            cookies = _checked_cookies({
+                entry.name: entry.value for entry in jar
+                if entry.name in (_COOKIE_NAMES | _OPTIONAL_COOKIES) and entry.value
+            })
+            identity = _verified_login(cookies)
+            _save_session(Path(session_path), cookies)
+            return _account(identity["mid"])
+    raise BilibiliError("二维码已超时，请重新运行扫码登录。")
+
+
+def _signed(nav: dict, params: dict) -> dict:
+    keys = nav.get("wbi_img")
+    if not isinstance(keys, dict):
+        raise BilibiliError("Bilibili did not provide web signing parameters.")
+    values = []
+    for field in ("img_url", "sub_url"):
+        value = keys.get(field, "")
+        if not isinstance(value, str) or not (match := re.fullmatch(r"https?://[^/]+/(?:[^/]+/)*([a-fA-F0-9]{32})\.[a-zA-Z]+", value)):
+            raise BilibiliError("Bilibili web signing parameters were invalid.")
+        values.append(match.group(1))
+    raw_key = "".join(values)
+    mixin = "".join(raw_key[index] for index in _MIXIN_ORDER[:32])
+    values = {key: re.sub(r"[!'()*]", "", str(value)) for key, value in params.items()}
+    values["wts"] = str(int(time.time()))
+    sorted_values = dict(sorted(values.items()))
+    sorted_values["w_rid"] = md5((urlencode(sorted_values) + mixin).encode(), usedforsecurity=False).hexdigest()
+    return sorted_values
+
+
+def _clean(text: object, limit: int) -> str:
+    if not isinstance(text, str):
+        return ""
+    text = re.sub(r"<[^>]+>", "", unescape(text[:12_000]))
+    return " ".join(text.split())[:limit]
+
+
+def _public_video(bvid: str, metadata: dict) -> dict | None:
+    title = _clean(metadata.get("title"), 160)
+    if metadata.get("bvid") != bvid or not title:
+        return None
+    return {
+        "id": bvid, "title": title, "url": f"{_PUBLIC_BASE}/video/{bvid}",
+        "summary": _clean(metadata.get("desc"), 500), "kind": "video",
+    }
+
+
+def _subtitle_excerpt(bvid: str, cid: int, headers: dict) -> str:
+    nav = _bili_data(_http(_API, _NAV, headers=headers), extra_codes=(-101,))
+    player = _bili_data(_http(
+        _API, _PLAYER, params=_signed(nav, {"bvid": bvid, "cid": cid}), headers=headers,
+    ))
+    subtitles = player.get("subtitle")
+    tracks = subtitles.get("subtitles", []) if isinstance(subtitles, dict) else []
+    if not isinstance(tracks, list):
+        return ""
+    for track in tracks[:4]:
+        address = track.get("subtitle_url") if isinstance(track, dict) else None
+        if not isinstance(address, str):
+            continue
+        if address.startswith("//"):
+            address = "https:" + address
+        parsed = urlsplit(address)
+        if parsed.scheme != "https" or parsed.netloc not in _SUBTITLE_HOSTS:
+            continue
+        request = Request(address, headers={"Referer": _PUBLIC_BASE + "/"})
+        with build_opener(_NoRedirect()).open(request, timeout=8) as response:
+            data = json.loads(response.read(256 * 1024))
+        caption_entries = data.get("body") if isinstance(data, dict) else None
+        if isinstance(caption_entries, list):
+            excerpt = " ".join(_clean(entry.get("content"), 100) for entry in caption_entries[:10]
+                               if isinstance(entry, dict))
+            if excerpt.strip():
+                return excerpt[:350]
+    return ""
+
+
+def _topic_matches(item: dict, topic: str, metadata: dict) -> bool:
+    category = ""
+    for key, id_key in (("tname_v2", "tid_v2"), ("tname", "tid")):
+        if isinstance(metadata.get(key), str) and metadata[key]:
+            category = _clean(metadata[key], 50)
+            break
+        if _account(metadata.get(id_key)) == _account(item.get("typeid")) and _account(item.get("typeid")):
+            category = _clean(item.get("typename"), 50)
+    text = normalize("NFKC", " ".join((_clean(metadata.get("title"), 200), _clean(metadata.get("desc"), 300), category)))
+    if topic == "科技" and _MARKET.search(text):
+        return False
+    if topic in _TOPIC_SIGNAL:
+        return bool(_TOPIC_SIGNAL[topic].search(text))
+    return topic.casefold() in text.casefold()
+
+
+class BiliClient:
+    """Read verified public videos and publish a comment once per work and account."""
+
+    def __init__(self, session_path: str | Path, mention_uid: int | str | None = None) -> None:
+        self.session_path = Path(session_path)
+        self.mention_uid = _account(mention_uid)
+        if mention_uid not in (None, "") and self.mention_uid is None:
+            raise ValueError("The Bilibili mention recipient must be a numeric UID.")
+
+    def _cookies(self) -> dict:
+        try:
+            return _load_session(self.session_path)
+        except FileNotFoundError:
+            return {}
+
+    def describe(self, url: str) -> dict | None:
+        """Return public metadata and any accessible caption excerpt for a video URL."""
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.netloc not in ("www.bilibili.com", "bilibili.com", "m.bilibili.com")
+                or not (match := re.fullmatch(r"/video/(BV[A-Za-z0-9]{10})/?", parsed.path))):
+            return None
+        bvid = match.group(1)
+        headers = _cookie_header(self._cookies())
+        data = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=headers))
+        video = _public_video(bvid, data)
+        if video is None:
+            return None
+        part = _account(parse_qs(parsed.query).get("p", ["1"])[0]) or 1
+        pages = data.get("pages")
+        cid = _account(data.get("cid")) if part == 1 else None
+        duration = _account(data.get("duration")) if part == 1 else None
+        if isinstance(pages, list):
+            page = next((page for page in pages if isinstance(page, dict) and page.get("page") == part), {})
+            if page:
+                cid = _account(page.get("cid")) or cid
+                duration = _account(page.get("duration"))
+                if duration is None and len(pages) == 1:
+                    duration = _account(data.get("duration"))
+        if part > 1:
+            if cid is None:
+                return None
+            video["url"] += f"?p={part}"
+        video["part"] = part
+        if duration is not None:
+            video["duration_seconds"] = duration
+        if cid is not None:
+            video["cid"] = cid
+            try:
+                excerpt = _subtitle_excerpt(bvid, cid, headers)
+            except (OSError, ValueError, RecursionError, BilibiliError):
+                excerpt = ""
+            if excerpt:
+                video["caption_excerpt"] = excerpt
+                video["subtitle_excerpt"] = excerpt
+        return video
+
+    def discover(self, topics: tuple[str, ...]) -> list[dict]:
+        cookies = self._cookies()
+        headers = _cookie_header(cookies)
+        choices = [normalize("NFKC", value).strip() for value in topics if isinstance(value, str)]
+        choices = [value for value in choices if re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9+ -]{1,35}", value)
+                   and not _PRIVATE_VALUE.search(value)]
+        if topics and not choices:
+            return []
+        if choices:
+            topic = random.choice(choices)
+            keyword = random.choice(_SEARCH_TOPICS.get(topic, (topic,)))
+            nav = _bili_data(_http(_API, _NAV, headers=headers), extra_codes=(-101,))
+            body = _bili_data(_http(
+                _API, _SEARCH, headers=headers,
+                params=_signed(nav, {"search_type": "video", "keyword": keyword, "page": 1}),
+            ))
+            candidates = body.get("result")
+        elif cookies:
+            topic = ""
+            nav = _verified_login(cookies)
+            body = _bili_data(_http(_API, _FEED, headers=headers, params=_signed(
+                nav, {"fresh_type": 3, "ps": 12, "fresh_idx": 1},
+            )))
+            candidates = body.get("item")
+        else:
+            topic = ""
+            body = _bili_data(_http(_API, _POPULAR, headers=headers, params={"pn": 1, "ps": 12}))
+            candidates = body.get("list")
+        if not isinstance(candidates, list):
+            return []
+        seen = set()
+        result = []
+        for item in candidates[:12]:
+            bvid = item.get("bvid") if isinstance(item, dict) else None
+            if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or bvid in seen:
+                continue
+            seen.add(bvid)
+            try:
+                details = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=headers))
+            except BilibiliError as exc:
+                if exc.code in _COMMENT_BLOCKED:
+                    raise
+                continue
+            public_video = _public_video(bvid, details)
+            if public_video and (not topic or _topic_matches(item, topic, details)):
+                result.append(public_video)
+            if len(result) >= 4:
+                break
+        return result
+
+    def comment(self, item: dict, text: str, *, mention: bool = False) -> None:
+        bvid = item.get("id")
+        if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or item.get("url") != f"{_PUBLIC_BASE}/video/{bvid}":
+            raise ValueError("Bilibili comments require a verified canonical video.")
+        if not isinstance(text, str) or not 2 < len(text.strip()) <= 240 or _PRIVATE_VALUE.search(normalize("NFKC", text)):
+            raise ValueError("The comment must be short public text without recipient or credential details.")
+        if any(ord(char) < 32 or ord(char) == 127 for char in text):
+            raise ValueError("The comment contains unsupported control characters.")
+        cookies = self._cookies()
+        if not cookies:
+            raise BilibiliError("Bilibili QR login is required to comment.")
+        identity = _verified_login(cookies)
+        headers = _cookie_header(cookies)
+        video = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=headers))
+        aid = _account(video.get("aid"))
+        if video.get("bvid") != bvid or aid is None:
+            raise BilibiliError("Bilibili did not confirm the comment target.")
+        body = {
+            "oid": aid, "type": 1, "message": text.strip(), "plat": 1, "gaia_source": "main_web",
+            "csrf": cookies["bili_jct"], "at_name_to_mid": "{}",
+        }
+        if mention:
+            if self.mention_uid is None:
+                raise BilibiliError("The Bilibili mention recipient has not been configured.")
+            user = _bili_data(_http(_API, _CARD, params={"mid": self.mention_uid}, headers=headers)).get("card")
+            if not isinstance(user, dict) or _account(user.get("mid")) != self.mention_uid:
+                raise BilibiliError("Bilibili did not confirm the mention recipient.")
+            nickname = user.get("name")
+            if (not isinstance(nickname, str) or not re.fullmatch(r"[\w.\-·]{1,40}", nickname)
+                    or any(char in nickname for char in "\r\n@＠")):
+                raise BilibiliError("Bilibili returned an unsupported mention name.")
+            body["message"] += f" @{nickname} "
+            body["at_name_to_mid"] = json.dumps({nickname: self.mention_uid}, ensure_ascii=False)
+        session_id = sha256(cookies["SESSDATA"].encode()).hexdigest()
+        self._reserve_comment(cookies["DedeUserID"], session_id, bvid)
+        try:
+            result = _bili_data(_http(
+                _API, _COMMENT, params=_signed(identity, {}), form=body,
+                headers={
+                    **headers, "Origin": _PUBLIC_BASE, "Referer": f"{_PUBLIC_BASE}/video/{bvid}",
+                    "X-CSRF-Token": cookies["bili_jct"],
+                },
+            ))
+        except BilibiliError as exc:
+            if exc.code in _COMMENT_BLOCKED:
+                self._pause_comments(session_id)
+            raise
+        if result.get("need_captcha"):
+            self._pause_comments(session_id)
+            raise BilibiliError("Bilibili requires account verification. Sign in again before commenting.")
+        if _account(result.get("rpid") or result.get("rpid_str")) is None:
+            raise DeliveryUncertain("Bilibili did not confirm the posted comment ID.")
+
+    def _reserve_comment(self, user_id: str, session_id: str, bvid: str) -> None:
+        with closing(sqlite3.connect(self.session_path.parent / "bilibili-actions.sqlite3")) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS paused (session TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE IF NOT EXISTS comment_attempts (uid TEXT, bvid TEXT, PRIMARY KEY (uid, bvid))")
+            if db.execute("SELECT 1 FROM paused WHERE session = ?", (session_id,)).fetchone():
+                raise BilibiliError("Bilibili paused comments for this login. Sign in again to resume.")
+            if db.execute("INSERT OR IGNORE INTO comment_attempts VALUES (?, ?)", (user_id, bvid)).rowcount != 1:
+                raise BilibiliError("A comment was already attempted on this work. Check Bilibili before reposting.")
+
+    def _pause_comments(self, session_id: str) -> None:
+        with closing(sqlite3.connect(self.session_path.parent / "bilibili-actions.sqlite3")) as db, db:
+            db.execute("INSERT OR IGNORE INTO paused VALUES (?)", (session_id,))

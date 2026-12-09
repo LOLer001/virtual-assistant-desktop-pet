@@ -1,0 +1,20 @@
+{
+  "name": "virtual-assistant-desktop-pet",
+  "interface": {
+    "displayName": "Virtual Assistant Desktop Pet"
+  },
+  "plugins": [
+    {
+      "name": "virtual-assistant-desktop-pet",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

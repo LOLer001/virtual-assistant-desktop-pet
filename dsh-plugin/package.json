@@ -1,0 +1,13 @@
+{
+  "name": "dsh-virtual-assistant-desktop-pet",
+  "version": "0.1.0",
+  "description": "Virtual Assistant - Desktop Pet Version for DeepSeek Harness",
+  "type": "module",
+  "main": "./index.js",
+  "exports": { ".": "./index.js", "./package.json": "./package.json" },
+  "files": ["index.js", "cordis.patch.yml"],
+  "engines": { "node": ">=22", "dsh": ">=0.2.2-rc.5 <0.3.0" },
+  "peerDependencies": { "@deepseek-ai/dsh-tools": "*" },
+  "devDependencies": { "@deepseek-ai/dsh-tools": "*" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}
