@@ -35,6 +35,12 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 
 两只桌宠使用现成的透明逐帧图集。空闲时会在屏幕上散步、小跑或换表情。点击桌宠可查看当前活动，右键可暂停自动走动或试玩动作。大肥鱼还会吃白饭、打盹、跳舞和探头。白龙娘会跟着附近鼠标改变视线。造型与动画署名见[桌宠素材说明](desktop_pet/assets/NOTICE.md)。
 
+### 桌面互动
+
+Windows 上的大肥鱼和白龙娘可以观察当前前台窗口里的文字，头顶会短暂弹出她的想法。两只共用桌面互动设置。右键「桌面互动」可以暂停观察、立即观察窗口、启停自动打开应用或选择应用范围。
+
+默认应用范围是「仅计算器」。可以改为「指定白名单」或「所有桌面应用」，范围以 Windows 已登记且可直接启动的本地桌面应用为准。桌宠会先在头顶提示，点击桌宠可取消尚未执行的动作。识屏截图和读到的文字留在本机。[ScreenSense](https://github.com/marx-otto/dafeiyu-dsh-plugins)、[Microsoft UFO²](https://github.com/microsoft/UFO)
+
 ## QQ 里可以怎么说
 
 - 「以后说话轻松点，偶尔吐槽一下。」

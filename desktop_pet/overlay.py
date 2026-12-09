@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import accumulate
 from pathlib import Path
 from random import choice, uniform
 from time import monotonic
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 import json
 import math
 import os
 import sys
 import tkinter as tk
+from tkinter import ttk
 import webbrowser
+
+if TYPE_CHECKING:
+    from .desktop_interaction import DesktopNudge
 
 
 _ASSETS = Path(__file__).with_name("assets")
@@ -438,7 +444,7 @@ class PetOverlay:
     HEIGHT = 226
     ART = 172
 
-    def __init__(self, root: tk.Tk, home: Path, image_module, photo_module) -> None:
+    def __init__(self, root: tk.Tk, home: Path, image_module, photo_module, desktop_host: str | None = None) -> None:
         self.root = root
         self.home = home
         self.image_module = image_module
@@ -497,7 +503,7 @@ class PetOverlay:
         self.canvas.bind("<Button-3>", self._menu_at)
         self.canvas.bind("<Enter>", lambda _event: self._hover(True))
         self.canvas.bind("<Leave>", lambda _event: self._hover(False))
-        root.bind("<Escape>", lambda _event: self._hide_bubble())
+        root.bind("<Escape>", lambda _event: self._dismiss_bubbles())
         root.bind("<Alt-F4>", lambda _event: root.destroy())
 
         self.menu = tk.Menu(root, tearoff=False, bg=_PANEL, fg=_TEXT,
@@ -514,6 +520,7 @@ class PetOverlay:
         self.motion_menu.add_command(label="委屈", command=lambda: self._preview_animation(self._sad_pose()))
         self.extra_motion_menus: list[tk.Menu] = []
         self.menu.add_cascade(label="试试动作", menu=self.motion_menu)
+        self.desktop = _DesktopOverlay(self, desktop_host) if desktop_host and sys.platform == "win32" else None
         self.menu.add_separator()
         self.menu.add_command(label="关闭桌宠", command=root.destroy)
         self._load_portrait()
@@ -645,7 +652,8 @@ class PetOverlay:
         self.manual_travel = manual
 
     def _travel_step(self, now: float, elapsed: float) -> tuple[str, float] | None:
-        if self.drag is not None or self.bubble is not None or (not self.manual_travel and not self._can_roam()):
+        if (self.drag is not None or self.bubble is not None or (self.desktop is not None and self.desktop.visible)
+                or (not self.manual_travel and not self._can_roam())):
             self._finish_travel(now)
             return None
         if self.travel_target is None and now >= self.next_roam:
@@ -797,6 +805,8 @@ class PetOverlay:
         self.canvas.coords(self.sprite, self.WIDTH / 2, 94 + bounce)
 
     def _press(self, event) -> None:
+        if self.desktop is not None:
+            self.desktop.cancel()
         self.drag = (event.x_root, event.y_root, self.root.winfo_x(), self.root.winfo_y())
         self.dragged = False
 
@@ -825,12 +835,16 @@ class PetOverlay:
             self._hide_bubble()
 
     def _menu_at(self, event) -> None:
+        if self.desktop is not None:
+            self.desktop.cancel()
         try:
             self.menu.tk_popup(event.x_root, event.y_root)
         finally:
             self.menu.grab_release()
 
     def _show_bubble(self) -> None:
+        if self.desktop is not None:
+            self.desktop.cancel()
         if self.bubble is None:
             bubble = tk.Toplevel(self.root, bg=_PANEL, highlightbackground=_PANEL_EDGE,
                                  highlightthickness=1)
@@ -903,11 +917,258 @@ class PetOverlay:
             self.bubble.destroy()
             self.bubble = None
 
+    def _dismiss_bubbles(self) -> None:
+        self._hide_bubble()
+        if self.desktop is not None:
+            self.desktop.cancel()
 
-def run(home: Path) -> None:
+
+class _DesktopOverlay:
+    """Bridge a single background observation job to Tk's UI thread."""
+
+    def __init__(self, pet: PetOverlay, host: str) -> None:
+        from .desktop_interaction import DesktopInteraction
+
+        self.pet, self.root = pet, pet.root
+        self.controller = DesktopInteraction(pet.home, host)
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-desktop")
+        self.job: tuple[str, int, Future] | None = None
+        self.intent: tuple[DesktopNudge, float] | None = None
+        self.epoch = 0
+        self.next_check = monotonic() + 2
+        self.manual_at: float | None = None
+        self.thought: tk.Toplevel | None = None
+        self.expires_at = 0.0
+        self.manager: tk.Toplevel | None = None
+        self.manager_list: tk.Listbox | None = None
+        self.manager_apps: list[str] = []
+        self.manager_note: ttk.Label | None = None
+        self.manager_mode: tk.StringVar | None = None
+        self.manager_save: ttk.Button | None = None
+        self.closed = False
+
+        self.enabled = tk.BooleanVar(master=self.root)
+        self.auto_launch = tk.BooleanVar(master=self.root)
+        menu = tk.Menu(pet.menu, tearoff=False, font=(_FONT, 10), postcommand=self._read_switches)
+        menu.add_command(label="观察当前窗口", command=self.observe_now)
+        menu.add_checkbutton(label="观察桌面", variable=self.enabled,
+                             command=lambda: self._toggle("enabled", self.enabled.get()))
+        menu.add_checkbutton(label="自动打开允许的软件", variable=self.auto_launch,
+                             command=lambda: self._toggle("auto_launch", self.auto_launch.get()))
+        menu.add_separator()
+        menu.add_command(label="管理允许的软件", command=self._open_manager)
+        pet.menu.add_cascade(label="桌面互动", menu=menu)
+        self._read_switches()
+        self.root.bind("<Destroy>", self._destroy, add="+")
+        self.root.after(200, self._tick)
+
+    @property
+    def visible(self) -> bool:
+        return self.thought is not None
+
+    def _read_switches(self) -> None:
+        settings = self.controller.settings()
+        self.enabled.set(settings["enabled"])
+        self.auto_launch.set(settings["auto_launch"])
+
+    def _toggle(self, key: str, enabled: bool) -> None:
+        self.cancel()
+        try:
+            self.controller.configure(**{key: enabled})
+        except OSError:
+            self._show_thought("设置没存上，再试一次吧。")
+        self._read_switches()
+
+    def cancel(self) -> None:
+        self.epoch += 1
+        self.intent = None
+        self.manual_at = None
+        if self.job is not None:
+            self.job[2].cancel()
+        self._hide_thought()
+
+    def observe_now(self) -> None:
+        self.cancel()
+        self.pet._hide_bubble()
+        # Give the native context menu time to return focus to the chosen app.
+        self.manual_at = monotonic() + 0.6
+
+    def _submit(self, kind: str, action, *args, **kwargs) -> None:
+        self.job = kind, self.epoch, self.pool.submit(action, *args, **kwargs)
+
+    def _ready(self) -> bool:
+        return (self.manager is None and self.pet.bubble is None and self.pet.drag is None
+                and not self.pet.manual_travel and self.root.grab_current() is None)
+
+    def _tick(self) -> None:
+        if self.closed:
+            return
+        now = monotonic()
+        if self.job is not None and self.job[2].done():
+            kind, epoch, future = self.job
+            self.job = None
+            if epoch == self.epoch and not future.cancelled():
+                self._complete(kind, future, now)
+        if self.visible and now >= self.expires_at:
+            self.cancel()
+        if self.job is None and self.intent is not None and now >= self.intent[1]:
+            nudge, _ = self.intent
+            self.intent = None
+            if self._ready():
+                self._submit("finish", self.controller.finish, nudge)
+            else:
+                self._hide_thought()
+        if self.job is None and self.intent is None and not self.visible:
+            if self.manager is not None and self.manager_save is not None and self.manager_save.instate(["disabled"]):
+                self._submit("catalog", self.controller.app_catalog)
+            elif self._ready():
+                if self.manual_at is not None and now >= self.manual_at:
+                    self.manual_at = None
+                    self._submit("manual", self.controller.observe, force=True)
+                elif self.manual_at is None and now >= self.next_check:
+                    self.next_check = now + 4
+                    self._submit("observe", self.controller.observe)
+        self.root.after(200, self._tick)
+
+    def _complete(self, kind: str, future: Future, now: float) -> None:
+        try:
+            result = future.result()
+        except Exception:
+            # Capture errors can contain text or paths from the observed window.
+            result = None
+        if kind == "catalog":
+            self._populate_manager(result)
+        elif kind == "finish":
+            if result:
+                self._show_thought(result)
+            else:
+                self._hide_thought()
+        elif self._ready() and result is not None:
+            wants_launch = kind == "observe" and bool(result.app_id)
+            shown = self._show_thought(result.text, cancellable=wants_launch)
+            if wants_launch and shown:
+                self.intent = (result, now + 2.2)
+        elif kind == "manual" and self._ready():
+            self._show_thought("没读到当前窗口，切回要看的软件再试试。")
+
+    def _show_thought(self, text: str, *, cancellable: bool = False) -> bool:
+        from win32con import GWL_EXSTYLE, WS_EX_NOACTIVATE
+        from win32gui import GetParent, GetWindowLong, SetWindowLong
+
+        self._hide_thought()
+        text = _text(text, 115)
+        if not text:
+            return False
+        self.pet._finish_travel(monotonic())
+        popup = tk.Toplevel(self.root, bg=_PANEL, highlightbackground=_PANEL_EDGE, highlightthickness=1)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.attributes("-toolwindow", True)
+        popup.attributes("-topmost", True)
+        popup.bind("<Button-1>", lambda _event: self.cancel())
+        tk.Label(popup, text=text, bg=_PANEL, fg=_TEXT, font=(_FONT, 10), padx=11, pady=7,
+                 wraplength=236, justify="left").pack()
+        if cancellable:
+            tk.Label(popup, text="点气泡可取消", bg=_PANEL, fg=_MUTED, font=(_FONT, 8), pady=3).pack()
+        popup.update_idletasks()
+        wrapper = GetParent(popup.winfo_id()) or popup.winfo_id()
+        try:
+            SetWindowLong(wrapper, GWL_EXSTYLE, GetWindowLong(wrapper, GWL_EXSTYLE) | WS_EX_NOACTIVATE)
+        except Exception:
+            popup.destroy()
+            return False
+        width, height = popup.winfo_reqwidth(), popup.winfo_reqheight()
+        pet_x, pet_y = self.root.winfo_x(), self.root.winfo_y()
+        center_x = pet_x + self.pet.WIDTH // 2
+        left, top, right, bottom = _work_area(self.root, center_x, pet_y)
+        x = max(left + 4, min(right - width - 4, center_x - width // 2))
+        y = pet_y + 5 - height
+        if y < top + 4:
+            y = max(top + 4, min(bottom - height - 4, pet_y + self.pet.HEIGHT + 4))
+        popup.deiconify()
+        _place(popup, x, y)
+        self.thought = popup
+        self.expires_at = monotonic() + (8 if cancellable else 6)
+        return True
+
+    def _hide_thought(self) -> None:
+        if self.thought is not None:
+            self.thought.destroy()
+            self.thought = None
+
+    def _open_manager(self) -> None:
+        if self.manager is not None:
+            self.manager.lift()
+            return
+        self.cancel()
+        settings = self.controller.settings()
+        dialog = tk.Toplevel(self.root)
+        dialog.title("允许桌宠打开的软件")
+        dialog.geometry("390x415")
+        dialog.minsize(360, 320)
+        dialog.protocol("WM_DELETE_WINDOW", self._close_manager)
+        dialog.bind("<Escape>", lambda _event: self._close_manager())
+        body = ttk.Frame(dialog, padding=15)
+        body.pack(fill="both", expand=True)
+        self.manager_mode = tk.StringVar(master=dialog, value=settings["launch_mode"])
+        for label, mode in (
+            ("仅计算器（默认）", "calculator"), ("仅下列勾选的软件", "allowlist"), ("所有检测到的桌面软件", "all"),
+        ):
+            ttk.Radiobutton(body, text=label, variable=self.manager_mode, value=mode).pack(anchor="w", pady=3)
+        self.manager_note = ttk.Label(body, text="正在查找本机软件…")
+        self.manager_note.pack(anchor="w", pady=(10, 4))
+        rows = ttk.Frame(body)
+        rows.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(rows, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        self.manager_list = tk.Listbox(rows, selectmode="multiple", exportselection=False,
+                                      font=(_FONT, 10), yscrollcommand=scroll.set)
+        self.manager_list.pack(side="left", fill="both", expand=True)
+        self.manager_list.bind("<<ListboxSelect>>", lambda _event: self.manager_mode.set("allowlist"))
+        scroll.configure(command=self.manager_list.yview)
+        self.manager_save = ttk.Button(body, text="保存", command=self._save_manager, state="disabled")
+        self.manager_save.pack(anchor="e", pady=(12, 0))
+        self.manager = dialog
+
+    def _populate_manager(self, apps: dict[str, str] | None) -> None:
+        if self.manager is None:
+            return
+        allowed = set(self.controller.settings()["allowed_apps"])
+        entries = sorted((apps or {}).items(), key=lambda entry: (entry[1].casefold(), entry[0]))
+        self.manager_apps = [app_id for app_id, _ in entries]
+        for index, (app_id, name) in enumerate(entries):
+            self.manager_list.insert("end", name)
+            if app_id in allowed:
+                self.manager_list.selection_set(index)
+        self.manager_note.configure(text="点击软件名称可多选" if entries else "暂时没找到可选的软件")
+        self.manager_save.state(["!disabled"])
+
+    def _save_manager(self) -> None:
+        selected = [self.manager_apps[int(index)] for index in self.manager_list.curselection()]
+        try:
+            self.controller.configure(launch_mode=self.manager_mode.get(), allowed_apps=selected)
+        except OSError:
+            self.manager_note.configure(text="设置没存上，请再试一次")
+            return
+        self._close_manager()
+
+    def _close_manager(self) -> None:
+        if self.manager is not None:
+            self.manager.destroy()
+            self.manager = None
+            self.cancel()
+
+    def _destroy(self, event) -> None:
+        if event.widget is self.root:
+            self.closed = True
+            self.intent = None
+            self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def run(home: Path, host: str | None = None) -> None:
     """Show a floating local companion until the overlay is closed."""
     from PIL import Image, ImageTk
 
     root = tk.Tk()
-    PetOverlay(root, Path(home), Image, ImageTk)
+    PetOverlay(root, Path(home), Image, ImageTk, desktop_host=host)
     root.mainloop()

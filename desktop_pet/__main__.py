@@ -190,12 +190,12 @@ def _stop(home: Path) -> None:
     raise RuntimeError("停止请求已提交，后台仍在结束当前操作")
 
 
-def _show(home: Path) -> None:
+def _show(home: Path, host: str) -> None:
     from .overlay import run
 
     with instance_lock(home / "pet.lock") as own:
         if own:
-            run(home)
+            run(home, host)
 
 
 def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -219,12 +219,14 @@ def main(argv: list[str] | None = None) -> int:
     home = (args.home or home_for(host)).expanduser().resolve()
     try:
         if args.command == "demo":
+            from .desktop_interaction import DesktopInteraction
             from .overlay import run
 
             with TemporaryDirectory(prefix="virtual-assistant-preview-") as directory:
                 preview = Path(directory)
                 write_json(preview / "status.json", _status(host, "idle", "桌宠预览"))
-                run(preview)
+                DesktopInteraction(preview, host).configure(enabled=False, auto_launch=False)
+                run(preview, host)
             return 0
         settings = load_settings(home, host)
         if args.command == "configure":
@@ -236,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "stop":
             _stop(home)
         elif args.command == "pet":
-            _show(home)
+            _show(home, host)
         elif args.command == "bilibili-login":
             from .connectors import bilibili_login
 

@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import Future
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -6,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from desktop_pet.overlay import PetOverlay, _advance_walk, _desktop_animations, _look_direction, _native_animations, _walk_cycle, read_status
+from desktop_pet.overlay import PetOverlay, _advance_walk, _desktop_animations, _DesktopOverlay, _look_direction, _native_animations, _walk_cycle, read_status
 
 
 class OverlayStatusTests(unittest.TestCase):
@@ -141,7 +142,7 @@ class OverlayAnimationTests(unittest.TestCase):
         overlay = PetOverlay.__new__(PetOverlay)
         overlay.status = Mock(activity="watching")
         overlay.animations = {"native-peek": Mock()}
-        overlay.drag = overlay.bubble = None
+        overlay.drag = overlay.bubble = overlay.desktop = None
         overlay.idle_motion = ("native-dance", 99)
         overlay._travel_step = Mock(return_value=None)
         overlay._idle_pose = Mock(return_value="native-dance")
@@ -197,7 +198,7 @@ class OverlayAnimationTests(unittest.TestCase):
         overlay.roam_enabled = Mock()
         overlay.roam_enabled.get.return_value = True
         overlay.status = Mock(activity="idle")
-        overlay.drag = overlay.bubble = None
+        overlay.drag = overlay.bubble = overlay.desktop = None
         overlay.hovered = overlay.manual_travel = False
         overlay.travel_target = 440
         overlay.travel_direction = "right"
@@ -214,6 +215,53 @@ class OverlayAnimationTests(unittest.TestCase):
             self.assertIsNone(overlay._travel_step(125, 0.1))
             self.assertIsNone(overlay.travel_target)
             self.assertEqual(place.call_count, 2)
+
+
+class DesktopNoticeTests(unittest.TestCase):
+    def setUp(self):
+        self.desktop = _DesktopOverlay.__new__(_DesktopOverlay)
+        self.desktop.root = Mock()
+        self.desktop.controller = Mock()
+        self.desktop._ready = Mock(return_value=True)
+        self.desktop._show_thought = Mock(return_value=True)
+        self.desktop._submit = Mock()
+        self.desktop._hide_thought = Mock()
+        self.desktop.intent = None
+        self.desktop.manual_at = None
+        self.desktop.job = None
+        self.desktop.closed = False
+        self.desktop.manager = None
+        self.desktop.epoch = 0
+        self.desktop.next_check = 900
+        self.desktop.thought = Mock()
+        self.desktop.expires_at = 900
+        self.nudge = Mock(text="我想用计算器验算一下。", app_id="calculator")
+        self.future = Future()
+        self.future.set_result(self.nudge)
+
+    def test_launch_waits_for_visible_announcement_and_can_be_cancelled(self):
+        self.desktop._complete("observe", self.future, 100)
+        self.desktop._show_thought.assert_called_once_with(self.nudge.text, cancellable=True)
+        self.assertEqual(self.desktop.intent, (self.nudge, 102.2))
+        with patch("desktop_pet.overlay.monotonic", return_value=102):
+            self.desktop._tick()
+        self.desktop._submit.assert_not_called()
+        self.desktop.cancel()
+        with patch("desktop_pet.overlay.monotonic", return_value=103):
+            self.desktop._tick()
+        self.desktop._submit.assert_not_called()
+
+    def test_visible_intent_submits_one_launch_after_the_delay(self):
+        self.desktop._complete("observe", self.future, 100)
+        with patch("desktop_pet.overlay.monotonic", return_value=103):
+            self.desktop._tick()
+            self.desktop._tick()
+        self.desktop._submit.assert_called_once_with("finish", self.desktop.controller.finish, self.nudge)
+
+    def test_manual_observation_never_turns_into_a_launch(self):
+        self.desktop._complete("manual", self.future, 100)
+        self.assertIsNone(self.desktop.intent)
+        self.desktop._show_thought.assert_called_once_with(self.nudge.text, cancellable=False)
 
 
 if __name__ == "__main__":
