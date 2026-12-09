@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from http.client import IncompleteRead
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -9,9 +11,11 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from openpyxl import load_workbook
+
 from desktop_pet.core import ActivityDisplay, CHARACTERS, Service, Store
 from desktop_pet.provider import Model, ProviderError
-from desktop_pet.workflows import daily_time, mentioned_time, parse_headlines
+from desktop_pet.workflows import DEFAULT_FEEDS, collect_headlines, daily_time, mentioned_time, parse_headlines
 
 
 _WORK = {
@@ -47,7 +51,7 @@ class _QQ:
             raise TimeoutError
 
     async def send_file(self, path):
-        self.files.append(path.read_text(encoding="utf-8-sig"))
+        self.files.append(path)
 
 
 class _Bili:
@@ -277,8 +281,12 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.service.send_news())
             self.assertFalse(await self.service.send_news())
         self.assertEqual(collect.call_count, 1)
-        self.assertIn("'=malicious spreadsheet text", self.qq.files[0])
-        self.assertIn("https://example.com/news", self.qq.files[0])
+        self.assertEqual(self.qq.files[0].suffix, ".xlsx")
+        report = load_workbook(self.qq.files[0])
+        self.addCleanup(report.close)
+        self.assertEqual(report.active["B2"].value, "=malicious spreadsheet text")
+        self.assertEqual(report.active["B2"].data_type, "s")
+        self.assertEqual(report.active["D2"].hyperlink.target, "https://example.com/news")
 
     async def test_news_ranking_cannot_invent_or_repeat_source_rows(self):
         rows = [{"title": f"真实新闻 {number}", "source": "Test News",
@@ -287,11 +295,10 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.model.responses = [{"selected": [3, 3, 0, 2, 10, 6, 11]}]
         with patch("desktop_pet.core.collect_headlines", return_value=rows):
             self.assertTrue(await self.service.send_news(on_request=True))
-        csv = self.qq.files[0]
-        self.assertEqual(csv.count("https://example.com/news/3"), 1)
-        self.assertIn("https://example.com/news/10", csv)
-        self.assertNotIn("https://example.com/news/11", csv)
-        self.assertEqual(len(csv.splitlines()), 5)
+        report = load_workbook(self.qq.files[0])
+        self.addCleanup(report.close)
+        self.assertEqual([cell.hyperlink.target for cell in report.active["D"][1:]],
+                         [f"https://example.com/news/{index}" for index in (3, 2, 10, 6)])
 
     def test_rss_omits_old_and_http_links(self):
         xml = b"""<rss><channel><title>News Desk</title>
@@ -305,6 +312,45 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         headlines = parse_headlines(xml, datetime(2026, 12, 9, 10, tzinfo=timezone.utc), "example.com")
         self.assertEqual([(item["title"], item["source"]) for item in headlines],
                          [("Today's headline", "News Desk")])
+
+    def test_default_feeds_keep_recent_chinese_articles_with_direct_links(self):
+        now = datetime(2026, 12, 9, 3, tzinfo=timezone.utc)
+        reports = [
+            {"title": "国内新闻报道", "url": "http://news.cctv.com/2026/12/09/ARTIabc.shtml?ref=index",
+             "focus_date": "2026-12-09 10:30:00"},
+            {"title": "无法打开的报道", "url": "https://news.cctv.com/2026/12/09/ARTIbad.shtml",
+             "focus_date": "2026-12-09 10:30:00"},
+            {"title": "新闻栏目", "url": "https://news.cctv.com/china/",
+             "focus_date": "2026-12-09 10:30:00"},
+            {"title": "English headline", "url": "https://news.cctv.com/2026/12/09/ARTIxyz.shtml",
+             "focus_date": "2026-12-09 10:30:00"},
+            {"title": "发布时间已过期", "url": "https://news.cctv.com/2026/12/06/ARTIxyz.shtml",
+             "focus_date": "2026-12-06 10:30:00"},
+        ]
+        payload = json.dumps({"data": {"list": reports}})
+
+        def feed_response(request, timeout):
+            if request.full_url.endswith("china_1.jsonp"):
+                return BytesIO(f"china({payload});".encode())
+            if request.full_url.endswith("world_1.jsonp"):
+                return BytesIO(b"world({invalid JSON});")
+            if request.full_url.endswith("/rss/china.xml"):
+                return BytesIO("""<rss><channel><title>原标题</title><item>
+                    <title>中新网政策报道</title><link>https://www.chinanews.com.cn/gn/2026/12-09/123.shtml</link>
+                    <pubDate>Wed, 09 Dec 2026 10:05:00 +0800</pubDate>
+                    </item></channel></rss>""".encode())
+            raise IncompleteRead(b"")
+
+        with patch("desktop_pet.workflows.build_opener") as opener, patch(
+            "desktop_pet.workflows._article_available", side_effect=lambda row: "ARTIbad" not in row["link"]
+        ):
+            opener.return_value.open.side_effect = feed_response
+            rows = collect_headlines(DEFAULT_FEEDS, now)
+
+        self.assertEqual([(row["title"], row["source"], row["link"]) for row in rows], [
+            ("国内新闻报道", "央视网", "https://news.cctv.com/2026/12/09/ARTIabc.shtml"),
+            ("中新网政策报道", "中国新闻网", "https://www.chinanews.com.cn/gn/2026/12-09/123.shtml"),
+        ])
 
     def test_provider_modes_and_personas(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "example", "DEEPSEEK_API_KEY": "example"}):

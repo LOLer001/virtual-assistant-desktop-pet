@@ -271,8 +271,9 @@ class QQClient:
 
     async def send_file(self, path: str | Path) -> None:
         target = Path(path).resolve(strict=True)
-        if target.suffix.lower() != ".csv" or not target.is_file() or target.stat().st_size > 5 * 1024 * 1024:
-            raise ValueError("Only a local CSV report of at most 5 MiB can be sent.")
+        if (target.suffix.lower() not in {".csv", ".xlsx"} or not target.is_file()
+                or target.stat().st_size > 5 * 1024 * 1024):
+            raise ValueError("Only a local CSV or XLSX report of at most 5 MiB can be sent.")
         await self._action(
             "upload_private_file", {"user_id": self.peer_id, "file": str(target), "name": target.name}, write=True,
         )

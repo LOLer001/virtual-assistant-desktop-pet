@@ -44,7 +44,7 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 
 分享偏好会保存并参与之后的自主选择。空闲时后台随机浏览，并根据作品内容决定是否分享。公开评论和 @ 由本机权限控制，允许 @ 的对象是预先填写的账号。模型拟稿使用公开视频资料。
 
-新闻任务按配置时区从公开 RSS 抓取近期新闻，去掉重复条目后将标题、媒体、发布时间、链接和简介整理成 CSV，再通过已配对的 QQ 私聊发送。默认时区是 <code>Asia/Shanghai</code>。发送文件依赖 OneBot 的 <code>upload_private_file</code>，后台需要保持运行。
+新闻任务默认从中国新闻网和央视网获取近期中文报道，将标题、媒体、发布时间和原文链接整理成 Excel 表，再通过已配对的 QQ 私聊发送。打开表格后可点击「打开原文」访问报道。默认时区是 <code>Asia/Shanghai</code>。发送文件依赖 OneBot 的 <code>upload_private_file</code>，后台需要保持运行。
 
 视频可读取公开资料、分 P 和可取得的字幕。有可用的 OpenAI API Key 时，也可分析公开播放器的抽样分镜并标出时间点。DeepSeek 可以通过运行环境中的可选 <code>OPENAI_API_KEY</code> 使用分镜能力。API 或分镜不可用时，使用已取得的标题、简介和字幕。
 

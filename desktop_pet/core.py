@@ -15,10 +15,11 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo
 
+from .news_workbook import write_news_workbook
 from .provider import Model, ProviderError
 from .workflows import (
     DEFAULT_FEEDS, collect_headlines, daily_time, mentioned_time, private_input,
-    public_topic, safe_public_line, source_text, verified_work, write_news_table,
+    public_topic, safe_public_line, source_text, verified_work,
 )
 
 
@@ -477,7 +478,7 @@ class Service:
                                or self.store.has_attempt("news", date) or time.monotonic() < self._news_retry):
             return False
         self._news_retry = time.monotonic() + 300
-        self.display.write("news", "正在收集 RSS 新闻并整理表格")
+        self.display.write("news", "正在收集新闻并整理表格")
         rows = await asyncio.to_thread(collect_headlines, self.feeds, now)
         if not rows or not self.qq.connected:
             return False
@@ -496,8 +497,8 @@ class Service:
                 if len(ids) >= 4:
                     rows = [rows[index - 1] for index in ids]
         time_tag = now.strftime("%H%M%S%f") if on_request else "daily"
-        report = self.home / "reports" / f"news-{date}-{time_tag}.csv"
-        await asyncio.to_thread(write_news_table, report, rows[:10], self.zone)
+        report = self.home / "reports" / f"news-{date}-{time_tag}.xlsx"
+        await asyncio.to_thread(write_news_workbook, report, rows[:10], self.zone)
         if not on_request and (self.store.get("news") != schedule or self._chat.locked()
                                or date != datetime.now(self.zone).date().isoformat()
                                or not self.store.reserve("news", date)):

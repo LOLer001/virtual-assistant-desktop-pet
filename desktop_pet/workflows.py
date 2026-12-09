@@ -2,24 +2,34 @@
 
 from __future__ import annotations
 
-import csv
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import html
-from pathlib import Path
+from http.client import HTTPException
+from itertools import repeat
+import json
 import re
 import unicodedata
-from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo
 
 
-DEFAULT_FEEDS = (
-    "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "https://www.pbs.org/newshour/feeds/rss/headlines",
-    "https://www.lemonde.fr/en/international/rss_full.xml",
+_CHINANEWS_FEEDS = (
+    "https://www.chinanews.com.cn/rss/china.xml",
+    "https://www.chinanews.com.cn/rss/finance.xml",
+    "https://www.chinanews.com.cn/rss/world.xml",
 )
+_CCTV_FEEDS = {
+    f"https://news.cctv.com/2019/07/gaiban/cmsdatainterface/page/{channel}_1.jsonp": channel
+    for channel in ("china", "world")
+}
+DEFAULT_FEEDS = (*_CHINANEWS_FEEDS, *_CCTV_FEEDS)
+_DOMESTIC_PUBLISHERS = ("中国新闻网", "央视网")
+_CHINESE_HEADLINE = re.compile(r"[\u3400-\u9fff].*[\u3400-\u9fff]")
+_NEWS_DOWNLOAD_LIMIT = 1024 * 1024
 PUBLIC_WORK = re.compile(r"https://www\.bilibili\.com/(?:video/BV[A-Za-z0-9]{10}|read/cv[1-9][0-9]*|opus/[1-9][0-9]*)/?$")
 PUBLIC_ID = re.compile(r"BV[A-Za-z0-9]{10}|cv[1-9][0-9]*|opus:[1-9][0-9]*")
 _SECRET = re.compile(
@@ -152,8 +162,12 @@ def _secure_url(value: object) -> bool:
 
 
 class _FeedRedirect(HTTPRedirectHandler):
+    def __init__(self, allowed=_secure_url):
+        super().__init__()
+        self.allowed = allowed
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _secure_url(newurl):
+        if not self.allowed(newurl):
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -174,7 +188,7 @@ def _published(value: str) -> datetime | None:
 
 
 def parse_headlines(data: bytes, now: datetime, source: str) -> list[dict]:
-    if not data or len(data) > 1024 * 1024 or b"\x00" in data or b"<!DOCTYPE" in data.upper():
+    if not data or len(data) > _NEWS_DOWNLOAD_LIMIT or b"\x00" in data or b"<!DOCTYPE" in data.upper():
         return []
     root = ET.fromstring(data)
     channel = root.find("channel")
@@ -195,35 +209,114 @@ def parse_headlines(data: bytes, now: datetime, source: str) -> list[dict]:
     return result
 
 
-def collect_headlines(feeds: list[str] | tuple[str, ...], now: datetime) -> list[dict]:
-    opener = build_opener(_FeedRedirect())
-    records = []
-    for feed in feeds[:8]:
-        if not _secure_url(feed):
+def _domestic_article_url(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 1000 or not value.isascii():
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme not in {"https", "http"} or parsed.port not in {None, 443}
+                or parsed.username is not None or parsed.password is not None):
+            return None
+    except ValueError:
+        return None
+    host, path = parsed.hostname, parsed.path
+    if host in {"www.chinanews.com.cn", "www.chinanews.com"} and re.fullmatch(
+        r"/[a-z0-9]+/\d{4}/\d{2}-\d{2}/\d+\.shtml", path,
+    ):
+        return f"https://www.chinanews.com.cn{path}"
+    if host == "news.cctv.com" and re.fullmatch(r"/\d{4}/\d{2}/\d{2}/ARTI[A-Za-z0-9]+\.shtml", path):
+        return f"https://news.cctv.com{path}"
+    return None
+
+
+def _parse_cctv_headlines(data: bytes, channel: str, now: datetime) -> list[dict]:
+    if not data or len(data) > _NEWS_DOWNLOAD_LIMIT:
+        return []
+    text = data.decode("utf-8-sig").strip()
+    payload = re.fullmatch(re.escape(channel) + r"\s*\((.*)\)\s*;?", text, re.DOTALL)
+    if not payload:
+        return []
+    recorded = json.loads(payload.group(1))
+    container = recorded.get("data") if isinstance(recorded, dict) else None
+    entries = container.get("list") if isinstance(container, dict) else None
+    if not isinstance(entries, list):
+        return []
+    result = []
+    zone = ZoneInfo("Asia/Shanghai")
+    for entry in entries:
+        if not isinstance(entry, dict):
             continue
+        title = source_text(entry.get("title"), 250)
+        link = _domestic_article_url(entry.get("url"))
         try:
-            request = Request(feed, headers={"User-Agent": "DesktopPet/1.0 RSS reader"})
-            with opener.open(request, timeout=9) as response:
-                data = response.read(1024 * 1024 + 1)
-            records.extend(parse_headlines(data, now, urlsplit(feed).netloc))
-        except (URLError, OSError, ValueError, ET.ParseError):
+            posted = datetime.strptime(str(entry.get("focus_date")), "%Y-%m-%d %H:%M:%S").replace(tzinfo=zone)
+        except ValueError:
             continue
-    records.sort(key=lambda entry: entry["posted"], reverse=True)
-    unique = {}
-    for record in records:
-        unique.setdefault(record["link"], record)
-    return list(unique.values())[:22]
+        if (_CHINESE_HEADLINE.search(title) and link and urlsplit(link).hostname == "news.cctv.com"
+                and now - timedelta(hours=48) <= posted <= now + timedelta(minutes=10)):
+            result.append({"title": title, "link": link, "source": "央视网", "posted": posted})
+    return result
 
 
-def _spreadsheet_cell(value: str) -> str:
-    return "'" + value if value.lstrip().startswith(("=", "+", "@", "-")) else value
+def _load_headline_feed(feed: str, now: datetime) -> list[dict]:
+    if not _secure_url(feed):
+        return []
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; DesktopPet/1.0)"}
+        if feed in _CCTV_FEEDS:
+            headers["Referer"] = "https://news.cctv.com/china/"
+        with build_opener(_FeedRedirect()).open(Request(feed, headers=headers), timeout=9) as response:
+            data = response.read(_NEWS_DOWNLOAD_LIMIT + 1)
+        if channel := _CCTV_FEEDS.get(feed):
+            return _parse_cctv_headlines(data, channel, now)
+        rows = parse_headlines(data, now, urlsplit(feed).netloc)
+        if feed in _CHINANEWS_FEEDS:
+            rows = [
+                {**row, "source": "中国新闻网", "link": link} for row in rows
+                if _CHINESE_HEADLINE.search(row["title"]) and (link := _domestic_article_url(row["link"]))
+                and urlsplit(link).hostname == "www.chinanews.com.cn"
+            ]
+        return rows
+    except (OSError, HTTPException, ValueError, RecursionError, ET.ParseError):
+        return []
 
 
-def write_news_table(path: Path, headlines: list[dict], display_zone) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8-sig", newline="") as output:
-        rows = csv.writer(output)
-        rows.writerow(("发布时间", "标题", "来源", "原文链接"))
-        for entry in headlines:
-            rows.writerow((entry["posted"].astimezone(display_zone).isoformat(timespec="minutes"),
-                           _spreadsheet_cell(entry["title"]), _spreadsheet_cell(entry["source"]), entry["link"]))
+def _article_available(record: dict) -> bool:
+    if record["source"] not in _DOMESTIC_PUBLISHERS:
+        return True
+    url = record["link"]
+    if _domestic_article_url(url) != url:
+        return False
+    try:
+        request = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html"})
+        opener = build_opener(_FeedRedirect(lambda target: _domestic_article_url(target) == url))
+        with opener.open(request, timeout=6) as response:
+            return (response.status == 200 and _domestic_article_url(response.geturl()) == url
+                    and response.headers.get_content_type() in {"text/html", "application/xhtml+xml"}
+                    and bool(response.read(512)))
+    except (OSError, HTTPException, ValueError):
+        return False
+
+
+def collect_headlines(feeds: list[str] | tuple[str, ...], now: datetime) -> list[dict]:
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        batches = pool.map(_load_headline_feed, feeds[:8], repeat(now))
+        records = sorted((item for batch in batches for item in batch), key=lambda item: item["posted"], reverse=True)
+        seen_links, seen_titles = set(), set()
+        candidates = []
+        counts: dict[str, int] = {}
+        for record in records:
+            link, title, publisher = record["link"], record["title"], record["source"]
+            if link in seen_links or title in seen_titles:
+                continue
+            if publisher in _DOMESTIC_PUBLISHERS:
+                if counts.get(publisher, 0) >= 15:
+                    continue
+                counts[publisher] = counts.get(publisher, 0) + 1
+            seen_links.add(link)
+            seen_titles.add(title)
+            candidates.append(record)
+            if len(candidates) == 30:
+                break
+        checks = pool.map(_article_available, candidates)
+        return [record for record, ok in zip(candidates, checks) if ok][:22]

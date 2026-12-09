@@ -54,6 +54,8 @@ class QQConnectorTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as temporary:
             report = Path(temporary) / "test.csv"
             report.write_text("col1,col2\none,two\n")
+            workbook = Path(temporary) / "test.xlsx"
+            workbook.touch()
             async with serve(server, "127.0.0.1", 0) as local:
                 port = local.sockets[0].getsockname()[1]
                 qq = connectors.QQClient(f"ws://127.0.0.1:{port}", "test-token", 100, 200)
@@ -62,6 +64,7 @@ class QQConnectorTests(unittest.IsolatedAsyncioTestCase):
                     received.append(text)
                     await qq.send("nice reply [CQ:at,qq=999]")
                     await qq.send_file(report)
+                    await qq.send_file(workbook)
                     complete.set()
 
                 run = asyncio.create_task(qq.run(on_message))
@@ -73,11 +76,27 @@ class QQConnectorTests(unittest.IsolatedAsyncioTestCase):
                         await run
 
         self.assertEqual(received, ["test message"])
-        self.assertEqual([call["action"] for call in calls], ["send_private_msg", "upload_private_file"])
+        self.assertEqual([call["action"] for call in calls], [
+            "send_private_msg", "upload_private_file", "upload_private_file",
+        ])
         self.assertTrue(all(call["params"]["user_id"] == 200 for call in calls))
         self.assertEqual(calls[0]["params"]["message"][0]["type"], "text")
-        self.assertEqual(calls[1]["params"]["name"], "test.csv")
+        self.assertEqual([call["params"]["name"] for call in calls[1:]], ["test.csv", "test.xlsx"])
         self.assertFalse(qq.connected)
+
+    async def test_only_accepts_small_report_files(self):
+        qq = connectors.QQClient("ws://127.0.0.1:4567", "test-token", 100, 200)
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "folder.xlsx"
+            directory.mkdir()
+            unsupported = Path(temporary) / "script.xlsm"
+            unsupported.touch()
+            oversized = Path(temporary) / "oversized.xlsx"
+            with oversized.open("wb") as output:
+                output.truncate(5 * 1024 * 1024 + 1)
+            for path in (directory, unsupported, oversized):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    await qq.send_file(path)
 
     async def test_does_not_replay_an_unacknowledged_write(self):
         writes = []
