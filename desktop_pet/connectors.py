@@ -1,6 +1,7 @@
 """Local NapCat/OneBot private chat and scoped Bilibili actions."""
 
 import asyncio
+from base64 import b64encode
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import closing, suppress
@@ -27,6 +28,8 @@ import webbrowser
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 from websockets.uri import parse_uri
+
+from .stickers import STICKER_LIMIT, STICKER_SIZE
 
 
 logger = logging.getLogger(__name__)
@@ -261,9 +264,23 @@ class QQClient:
     async def send(self, text: str) -> None:
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             raise ValueError("QQ text must be between 1 and 4000 characters.")
+        await self._send_private([{"type": "text", "data": {"text": text}}])
+
+    async def send_sticker(self, sticker: bytes, *, text: str = "") -> None:
+        dimensions = STICKER_SIZE.to_bytes(4, "big") * 2
+        if (not isinstance(sticker, bytes) or not 32 <= len(sticker) <= STICKER_LIMIT
+                or not sticker.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + dimensions)):
+            raise ValueError("QQ stickers must be a bounded PNG image.")
+        if not isinstance(text, str) or len(text) > 4000:
+            raise ValueError("QQ text cannot exceed 4000 characters.")
+        segments = [{"type": "text", "data": {"text": text}}] if text.strip() else []
+        segments.append({"type": "image", "data": {"file": "base64://" + b64encode(sticker).decode("ascii")}})
+        await self._send_private(segments)
+
+    async def _send_private(self, segments: list[dict]) -> None:
         result = await self._action(
             "send_private_msg",
-            {"user_id": self.peer_id, "message": [{"type": "text", "data": {"text": text}}]},
+            {"user_id": self.peer_id, "message": segments},
             write=True,
         )
         if not isinstance(result, dict) or type(result.get("message_id")) is not int:

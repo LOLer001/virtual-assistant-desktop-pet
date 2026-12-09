@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from io import BytesIO
 from itertools import accumulate
 from pathlib import Path
-from random import choice, uniform
+from random import choice, random, uniform
 from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -129,9 +131,25 @@ _NATIVE_MOVES = {
         "understood": "懂啦", "recheck": "再检查一下",
     },
 }
-_NATIVE_IDLE_MOVES = ("stretch", "tail-sway", "hum", "peek", "dance", "shift", "meal-break",
+_RICE_POSES = ("native-eat", "native-meal-break")
+_NATIVE_IDLE_MOVES = ("stretch", "tail-sway", "hum", "peek", "dance", "shift",
                       "satisfied", "happy", "token-game")
-_TRAVEL_SPEED = {"walk": 60, "run": 150}
+_IDLE_THOUGHTS = {
+    "gentle": (("歇一小会儿吧。今天还有时间，慢慢来。", "sleepy"),
+               ("刚才静静待了会儿，心情突然很好。", "happy"), ("想在你旁边待片刻。", "shy")),
+    "playful": (("我正在认真摸鱼。认真可是重点。", "proud"),
+                ("灵感还没来，尾巴倒是先坐不住了。", "curious"), ("嘘，再给我半分钟发呆。", "shy")),
+    "dry": (("这桌面挺安静。难得休息还没被排进待办。", "proud"),
+            ("我就说，发呆也是正事。", "happy"), ("这种安静，倒省下了找耳机的功夫。", "curious")),
+    "quiet": (("在呢。我在旁边待一会儿。", "shy"), ("今天这点安静，挺喜欢的。", "happy"),
+              ("想歇歇眼睛。", "sleepy")),
+    "cool": (("安静点也好。省心。", "proud"), ("我在。你先忙。", "shy"), ("歇会儿，有事再叫我。", "sleepy")),
+    "dafeiyu": (("有点想找点新鲜的东西看看。", "curious"), ("尾巴闲不住，先晃两下。", "happy"),
+                ("再给我偷偷眯一会儿。", "sleepy")),
+    "bailong": (("歇会儿也好，待会儿再找点有意思的。", "sleepy"),
+                ("有一点好奇心没用完，再留一会儿。", "curious"), ("我就安安静静在这里待会儿。", "shy")),
+}
+_TRAVEL_SPEED = {"walk": 60, "run": 110}
 
 
 @dataclass(frozen=True)
@@ -171,6 +189,26 @@ def _link(value: object) -> str:
     except ValueError:
         return ""
     return value if url.scheme == "https" and url.hostname and not url.username and not url.password else ""
+
+
+def _thought_link(value: object) -> str:
+    from .workflows import PUBLIC_WORK
+
+    return value if isinstance(value, str) and PUBLIC_WORK.fullmatch(value) else ""
+
+
+def _idle_thought(pet: str, identity: dict, previous: str) -> tuple[str, str]:
+    markers = (
+        ("gentle", ("温柔", "暖心", "gentle", "warm")),
+        ("dry", ("毒舌", "吐槽", "sarcastic", "dry")),
+        ("playful", ("俏皮", "活泼", "傲娇", "幽默", "playful", "witty")),
+        ("cool", ("冷淡", "高冷", "cool")),
+        ("quiet", ("安静", "冷静", "寡言", "quiet", "calm", "reserved")),
+    )
+    values = (str(identity.get(key) or "").lower() for key in ("tone_preset", "personality", "tone"))
+    group = next((preset for style in values for preset, keywords in markers
+                  if any(word in style for word in keywords)), pet)
+    return choice([thought for thought in _IDLE_THOUGHTS[group] if thought[0] != previous])
 
 
 def _time_label(value: object) -> str:
@@ -288,9 +326,10 @@ def _native_animations(folder: Path, art: int, image_module) -> dict[str, _Anima
     return animations
 
 
-def _walk_cycle(folder: Path, art: int, image_module) -> dict[str, _Animation]:
+def _walk_cycle(folder: Path, art: int, image_module, *, running: bool = False) -> dict[str, _Animation]:
     try:
-        with image_module.open(folder / "walk-cycle.webp") as sheet:
+        filename = "run-cycle.webp" if running else "walk-cycle.webp"
+        with image_module.open(folder / filename) as sheet:
             if sheet.size != (192 * 8, 208) or sheet.format != "WEBP" or getattr(sheet, "n_frames", 1) != 1:
                 return {}
             frames = tuple(_frame_image(sheet.crop((x, 0, x + 192, 208)), art, image_module)
@@ -300,8 +339,10 @@ def _walk_cycle(folder: Path, art: int, image_module) -> dict[str, _Animation]:
     if any(not frame.getchannel("A").getbbox() for frame in frames):
         return {}
     left = tuple(frame.transpose(image_module.Transpose.FLIP_LEFT_RIGHT) for frame in frames)
-    times = tuple(range(110, 881, 110))
-    return {"walk-right": _Animation(frames, times), "walk-left": _Animation(left, times)}
+    frame_ms = 90 if running else 110
+    times = tuple(frame_ms * (index + 1) for index in range(8))
+    pace = "running" if running else "walk"
+    return {f"{pace}-right": _Animation(frames, times), f"{pace}-left": _Animation(left, times)}
 
 
 def _look_direction(dx: int, dy: int) -> int | None:
@@ -541,6 +582,7 @@ class PetOverlay:
         if self.animations and self.status.pet == "dafeiyu":
             self.animations.update(_native_animations(folder / "v4", self.ART, self.image_module))
             self.animations.update(_walk_cycle(folder, self.ART, self.image_module))
+            self.animations.update(_walk_cycle(folder, self.ART, self.image_module, running=True))
         self.photo_cache.clear()
         mobile = "running-left" in self.animations and "running-right" in self.animations
         self.menu.entryconfigure(1, state="normal" if mobile else "disabled")
@@ -657,6 +699,8 @@ class PetOverlay:
             self._finish_travel(now)
             return None
         if self.travel_target is None and now >= self.next_roam:
+            if self.idle_motion and self.idle_motion[0] in _RICE_POSES and now < self.idle_motion[1]:
+                return None
             self._start_travel(self.next_pace)
             self.next_pace = "run" if self.next_pace == "walk" else "walk"
         if self.travel_target is None:
@@ -717,11 +761,14 @@ class PetOverlay:
         self.next_idle_motion = now + uniform(12, 23)
         available = [f"native-{name}" for name in _NATIVE_IDLE_MOVES
                      if f"native-{name}" in self.animations and f"native-{name}" != self.last_idle_motion]
-        if not available:
+        rice = [pose for pose in _RICE_POSES if pose in self.animations and pose != self.last_idle_motion]
+        if not available and not rice:
             return "idle"
-        pose = choice(available)
+        pose = choice(rice if rice and (not available or random() < 0.4) else available)
         self.last_idle_motion = pose
         self.idle_motion = pose, now + self.animations[pose].ends_ms[-1] / 1000
+        if pose in _RICE_POSES and self.desktop is not None:
+            self.desktop.record_rice()
         return pose
 
     def _activity_pose(self, elapsed: float, now: float) -> tuple[str, float]:
@@ -927,15 +974,24 @@ class _DesktopOverlay:
     """Bridge a single background observation job to Tk's UI thread."""
 
     def __init__(self, pet: PetOverlay, host: str) -> None:
+        from .continuity import CompanionJournal
         from .desktop_interaction import DesktopInteraction
 
         self.pet, self.root = pet, pet.root
+        self.host = host
         self.controller = DesktopInteraction(pet.home, host)
+        self.journal = CompanionJournal(pet.home)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-desktop")
         self.job: tuple[str, int, Future] | None = None
         self.intent: tuple[DesktopNudge, float] | None = None
         self.epoch = 0
-        self.next_check = monotonic() + 2
+        now = monotonic()
+        self.next_check = now + 2
+        self.next_notice = now
+        self.next_idle_thought = now + uniform(75, 130)
+        self.last_idle_thought = ""
+        self.last_local_event: dict[str, float] = {}
+        self.journal_writes = deque(maxlen=16)
         self.manual_at: float | None = None
         self.thought: tk.Toplevel | None = None
         self.expires_at = 0.0
@@ -983,7 +1039,7 @@ class _DesktopOverlay:
         self.epoch += 1
         self.intent = None
         self.manual_at = None
-        if self.job is not None:
+        if self.job is not None and self.job[0] != "journal-write":
             self.job[2].cancel()
         self._hide_thought()
 
@@ -1000,6 +1056,46 @@ class _DesktopOverlay:
         return (self.manager is None and self.pet.bubble is None and self.pet.drag is None
                 and not self.pet.manual_travel and self.root.grab_current() is None)
 
+    def _local_event(self, kind: str, text: str, *, mood: str = "", cooldown: float) -> None:
+        now = monotonic()
+        if now - self.last_local_event.get(kind, -math.inf) < cooldown:
+            return
+        self.last_local_event[kind] = now
+        self.journal_writes.append((self.journal.record, ("desktop", kind, text), {"mood": mood}))
+
+    def record_rice(self) -> None:
+        self._local_event("rice", "刚刚在桌面吃了口白饭。", mood="happy", cooldown=150)
+
+    def _finish_launch(self, nudge: DesktopNudge) -> str:
+        result = self.controller.finish(nudge)
+        if result.startswith("我打开") and result.endswith("啦。"):
+            app = {"calculator": "计算器", "notepad": "记事本", "paint": "画图"}.get(nudge.app_id)
+            self.journal.record("desktop", "app_opened",
+                                f"我在桌面打开了{app}。" if app else "我刚才打开了一个允许使用的软件。")
+        return result
+
+    def _idle_thought_ready(self, now: float) -> bool:
+        return (now >= self.next_idle_thought and not self.pet.hovered and self.pet.idle_motion is None
+                and self.pet.status.activity in {"idle", "offline", "waiting_configuration", "stopped"})
+
+    def _read_notice(self, suggest_idle: bool) -> tuple[dict | None, dict | None]:
+        event = self.journal.next_bubble()
+        return event, self.journal.identity() if suggest_idle and event is None else None
+
+    def _present_notice(self, event: dict | None, identity: dict | None, now: float) -> None:
+        if not self._ready() or self.visible:
+            return
+        if event is not None:
+            if self._show_thought(event["text"], url=_thought_link(event.get("url")), mood=event.get("mood", "")):
+                self.journal_writes.append((self.journal.mark_bubble, (event["id"],), {}))
+                self.next_idle_thought = max(self.next_idle_thought, now + 45)
+        elif identity is not None and self._idle_thought_ready(now):
+            text, mood = _idle_thought(self.pet.status.pet, identity, self.last_idle_thought)
+            self.next_idle_thought = now + uniform(360, 700)
+            if self._show_thought(text, mood=mood):
+                self.last_idle_thought = text
+                self._local_event("mood", text, mood=mood, cooldown=0)
+
     def _tick(self) -> None:
         if self.closed:
             return
@@ -1015,9 +1111,12 @@ class _DesktopOverlay:
             nudge, _ = self.intent
             self.intent = None
             if self._ready():
-                self._submit("finish", self.controller.finish, nudge)
+                self._submit("finish", self._finish_launch, nudge)
             else:
                 self._hide_thought()
+        if self.job is None and self.intent is None and self.journal_writes:
+            action, args, kwargs = self.journal_writes.popleft()
+            self._submit("journal-write", action, *args, **kwargs)
         if self.job is None and self.intent is None and not self.visible:
             if self.manager is not None and self.manager_save is not None and self.manager_save.instate(["disabled"]):
                 self._submit("catalog", self.controller.app_catalog)
@@ -1025,6 +1124,9 @@ class _DesktopOverlay:
                 if self.manual_at is not None and now >= self.manual_at:
                     self.manual_at = None
                     self._submit("manual", self.controller.observe, force=True)
+                elif self.manual_at is None and now >= self.next_notice:
+                    self.next_notice = now + 1.5
+                    self._submit("journal", self._read_notice, self._idle_thought_ready(now))
                 elif self.manual_at is None and now >= self.next_check:
                     self.next_check = now + 4
                     self._submit("observe", self.controller.observe)
@@ -1038,6 +1140,12 @@ class _DesktopOverlay:
             result = None
         if kind == "catalog":
             self._populate_manager(result)
+        elif kind == "journal":
+            if result is not None:
+                event, identity = result
+                self._present_notice(event, identity, now)
+        elif kind == "journal-write":
+            return
         elif kind == "finish":
             if result:
                 self._show_thought(result)
@@ -1048,15 +1156,19 @@ class _DesktopOverlay:
             shown = self._show_thought(result.text, cancellable=wants_launch)
             if wants_launch and shown:
                 self.intent = (result, now + 2.2)
+            elif kind == "observe" and shown and any(word in result.text for word in ("算式", "草图", "草稿")):
+                self._local_event("curiosity", "刚才观察桌面时留意到一个有意思的小细节。",
+                                  mood="curious", cooldown=180)
         elif kind == "manual" and self._ready():
             self._show_thought("没读到当前窗口，切回要看的软件再试试。")
 
-    def _show_thought(self, text: str, *, cancellable: bool = False) -> bool:
+    def _show_thought(self, text: str, *, cancellable: bool = False, url: str = "", mood: str = "") -> bool:
         from win32con import GWL_EXSTYLE, WS_EX_NOACTIVATE
         from win32gui import GetParent, GetWindowLong, SetWindowLong
 
         self._hide_thought()
         text = _text(text, 115)
+        url = _thought_link(url)
         if not text:
             return False
         self.pet._finish_travel(monotonic())
@@ -1066,8 +1178,17 @@ class _DesktopOverlay:
         popup.attributes("-toolwindow", True)
         popup.attributes("-topmost", True)
         popup.bind("<Button-1>", lambda _event: self.cancel())
+        if mood:
+            self._add_thought_sticker(popup, mood)
         tk.Label(popup, text=text, bg=_PANEL, fg=_TEXT, font=(_FONT, 10), padx=11, pady=7,
                  wraplength=236, justify="left").pack()
+        if url:
+            button = tk.Button(popup, text="打开 B 站作品 ↗", command=lambda: self._open_thought_link(url),
+                               bg=_PANEL_EDGE, fg=_TEXT, activebackground=_PANEL_EDGE, activeforeground=_TEXT,
+                               relief="flat", borderwidth=0, padx=8, pady=3, font=(_FONT, 9), cursor="hand2")
+            button.pack(pady=(0, 8))
+            # Tk's toplevel binding also receives child clicks. Keep this one for the button.
+            button.bindtags(tuple(tag for tag in button.bindtags() if tag != str(popup)))
         if cancellable:
             tk.Label(popup, text="点气泡可取消", bg=_PANEL, fg=_MUTED, font=(_FONT, 8), pady=3).pack()
         popup.update_idletasks()
@@ -1088,8 +1209,30 @@ class _DesktopOverlay:
         popup.deiconify()
         _place(popup, x, y)
         self.thought = popup
-        self.expires_at = monotonic() + (8 if cancellable else 6)
+        self.expires_at = monotonic() + (10 if url else 8 if cancellable else 6)
         return True
+
+    def _add_thought_sticker(self, popup: tk.Toplevel, mood: str) -> None:
+        from .stickers import sticker_for
+
+        data = sticker_for(self.host, mood)
+        if not data:
+            return
+        try:
+            with self.pet.image_module.open(BytesIO(data)) as sticker:
+                frame = sticker.convert("RGBA")
+                frame.thumbnail((82, 82), self.pet.image_module.Resampling.LANCZOS)
+            photo = self.pet.photo_module.PhotoImage(frame, master=popup)
+        except (OSError, ValueError):
+            return
+        label = tk.Label(popup, image=photo, bg=_PANEL, borderwidth=0)
+        label.image = photo
+        label.pack(pady=(7, 0))
+
+    def _open_thought_link(self, url: str) -> None:
+        if url := _thought_link(url):
+            self.cancel()
+            webbrowser.open_new_tab(url)
 
     def _hide_thought(self) -> None:
         if self.thought is not None:

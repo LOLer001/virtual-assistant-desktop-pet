@@ -1,4 +1,5 @@
 import asyncio
+from base64 import b64decode
 from contextlib import suppress
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import patch
 from websockets.asyncio.server import serve
 
 from desktop_pet import connectors
+from desktop_pet.stickers import STICKER_LIMIT, sticker_for
 
 
 def _success(request: dict, data=None) -> str:
@@ -63,6 +65,7 @@ class QQConnectorTests(unittest.IsolatedAsyncioTestCase):
                 async def on_message(text):
                     received.append(text)
                     await qq.send("nice reply [CQ:at,qq=999]")
+                    await qq.send_sticker(sticker_for("deepseekharness", "happy"), text="收到啦")
                     await qq.send_file(report)
                     await qq.send_file(workbook)
                     complete.set()
@@ -77,12 +80,24 @@ class QQConnectorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(received, ["test message"])
         self.assertEqual([call["action"] for call in calls], [
-            "send_private_msg", "upload_private_file", "upload_private_file",
+            "send_private_msg", "send_private_msg", "upload_private_file", "upload_private_file",
         ])
         self.assertTrue(all(call["params"]["user_id"] == 200 for call in calls))
         self.assertEqual(calls[0]["params"]["message"][0]["type"], "text")
-        self.assertEqual([call["params"]["name"] for call in calls[1:]], ["test.csv", "test.xlsx"])
+        text, image = calls[1]["params"]["message"]
+        self.assertEqual(text, {"type": "text", "data": {"text": "收到啦"}})
+        self.assertEqual(image["type"], "image")
+        scheme, encoded = image["data"]["file"].split("://", 1)
+        self.assertEqual(scheme, "base64")
+        self.assertEqual(b64decode(encoded, validate=True), sticker_for("deepseekharness", "happy"))
+        self.assertEqual([call["params"]["name"] for call in calls[2:]], ["test.csv", "test.xlsx"])
         self.assertFalse(qq.connected)
+
+    async def test_stickers_reject_urls_and_oversized_or_invalid_payloads(self):
+        qq = connectors.QQClient("ws://127.0.0.1:4567", "test-token", 100, 200)
+        for value in ("https://example.com/sticker.png", b"not a PNG", b"a" * (STICKER_LIMIT + 1)):
+            with self.subTest(size=len(value)), self.assertRaises(ValueError):
+                await qq.send_sticker(value)
 
     async def test_only_accepts_small_report_files(self):
         qq = connectors.QQClient("ws://127.0.0.1:4567", "test-token", 100, 200)

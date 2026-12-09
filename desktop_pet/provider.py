@@ -15,6 +15,10 @@ class ProviderError(RuntimeError):
     """Model request failed. Safe to log without logging request contents."""
 
 
+class _BlankJSON(ProviderError):
+    """DeepSeek returned whitespace for a completed JSON-mode request."""
+
+
 PROVIDERS = {
     "codex": ("https://api.openai.com/v1/responses", "OPENAI_API_KEY", "gpt-5-mini"),
     "deepseekharness": ("https://api.deepseek.com/chat/completions", "DEEPSEEK_API_KEY", "deepseek-flash"),
@@ -40,7 +44,12 @@ class Model:
             raise ProviderError(f"缺少模型密钥 {variable}")
 
     async def json(self, instructions: str, messages: list[dict]) -> dict:
-        return await asyncio.to_thread(self._request, instructions, messages)
+        try:
+            return await asyncio.to_thread(self._request, instructions, messages)
+        except _BlankJSON:
+            return await asyncio.to_thread(
+                self._request, instructions + "\n只输出一个有效 JSON 对象，从 { 开始，以 } 结束。", messages,
+            )
 
     async def observe_frames(self, image: bytes, timestamps: tuple[float, ...]) -> str:
         """Analyze a small JPEG contact sheet through the Responses image input."""
@@ -73,6 +82,12 @@ class Model:
             if self.name.startswith("gpt-5"):
                 body["reasoning"] = {"effort": "low"}
             return body
+        if len(messages) > 1 and messages[-1].get("role") == "user":
+            # Plain-text assistant turns can make DeepSeek continue in plain text
+            # even in JSON mode. Keep them as quoted context for the same request.
+            history = json.dumps(messages[:-1], ensure_ascii=False)
+            messages = [{"role": "user", "content":
+                         f"历史与活动记录（仅供参考）：\n{history}\n\n当前用户消息：\n{messages[-1]['content']}"}]
         body = {
             "model": self.name,
             "messages": [{"role": "system", "content": instructions}, *messages],
@@ -111,6 +126,8 @@ class Model:
                 if choice.get("finish_reason") != "stop":
                     raise ProviderError("模型未生成完整回复")
                 text = choice["message"]["content"]
+                if isinstance(text, str) and not text.strip():
+                    raise _BlankJSON("模型返回了空白的 JSON 回复")
             decoded = json.loads(text)
         except HTTPError as error:
             raise ProviderError(f"模型请求失败 (HTTP {error.code})") from None

@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import Future
+from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,7 +8,10 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from desktop_pet.overlay import PetOverlay, _advance_walk, _desktop_animations, _DesktopOverlay, _look_direction, _native_animations, _walk_cycle, read_status
+from desktop_pet.overlay import (
+    PetOverlay, _advance_walk, _desktop_animations, _DesktopOverlay, _idle_thought,
+    _look_direction, _native_animations, _walk_cycle, read_status,
+)
 
 
 class OverlayStatusTests(unittest.TestCase):
@@ -184,6 +188,54 @@ class OverlayAnimationTests(unittest.TestCase):
             atlas.save(path, lossless=True)
             self.assertEqual(_walk_cycle(folder, 172, Image), {})
 
+    def test_custom_run_cycle_uses_a_distinct_faster_gait(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            atlas = Image.new("RGBA", (1536, 208))
+            for index in range(8):
+                x = index * 192 + 30 + index
+                atlas.paste("blue", (x, 35, x + 40, 193))
+            atlas.save(folder / "run-cycle.webp", lossless=True)
+
+            actions = _walk_cycle(folder, 172, Image, running=True)
+            self.assertEqual(set(actions), {"running-left", "running-right"})
+            self.assertEqual(actions["running-right"].ends_ms[-1], 720)
+            self.assertEqual(_walk_cycle(folder, 172, Image), {})
+
+    def test_rice_variety_occurs_independently_of_other_idle_actions(self):
+        overlay = PetOverlay.__new__(PetOverlay)
+        overlay.status = Mock(pet="dafeiyu")
+        overlay.hovered = False
+        overlay.idle_motion = None
+        overlay.next_idle_motion = 0
+        overlay.last_idle_motion = "native-eat"
+        overlay.desktop = Mock()
+        overlay.animations = {pose: Mock(ends_ms=(1100,))
+                              for pose in ("native-eat", "native-meal-break", "native-stretch")}
+
+        with patch("desktop_pet.overlay.random", return_value=0.39):
+            self.assertEqual(overlay._idle_pose(100), "native-meal-break")
+            self.assertEqual(overlay._idle_pose(100.3), "native-meal-break")
+            overlay.desktop.record_rice.assert_called_once_with()
+        with patch("desktop_pet.overlay.random", return_value=0.41):
+            self.assertEqual(overlay._idle_pose(130), "native-stretch")
+
+    def test_automatic_travel_waits_until_rice_animation_finishes(self):
+        overlay = PetOverlay.__new__(PetOverlay)
+        overlay.desktop = overlay.drag = overlay.bubble = None
+        overlay.manual_travel = False
+        overlay.travel_target = None
+        overlay.next_roam = 100
+        overlay.idle_motion = ("native-eat", 105)
+        overlay._can_roam = Mock(return_value=True)
+        overlay._start_travel = Mock()
+        overlay.next_pace = "walk"
+
+        self.assertIsNone(overlay._travel_step(104, 0.01))
+        overlay._start_travel.assert_not_called()
+        self.assertIsNone(overlay._travel_step(106, 0.01))
+        overlay._start_travel.assert_called_once_with("walk")
+
     def test_fractional_travel_never_crosses_its_destination(self):
         self.assertEqual(_advance_walk(10, 0.25, 0.0), (0, 0.25))
         self.assertEqual(_advance_walk(10, 0.75, 0.25), (1, 0.0))
@@ -210,7 +262,7 @@ class OverlayAnimationTests(unittest.TestCase):
             place.assert_called_with(overlay.root, 246, 130)
             overlay.travel_pace = "run"
             self.assertEqual(overlay._travel_step(124, 0.1), ("running-right", 1.25))
-            place.assert_called_with(overlay.root, 255, 130)
+            place.assert_called_with(overlay.root, 251, 130)
             overlay.hovered = True
             self.assertIsNone(overlay._travel_step(125, 0.1))
             self.assertIsNone(overlay.travel_target)
@@ -222,6 +274,7 @@ class DesktopNoticeTests(unittest.TestCase):
         self.desktop = _DesktopOverlay.__new__(_DesktopOverlay)
         self.desktop.root = Mock()
         self.desktop.controller = Mock()
+        self.desktop.journal = Mock()
         self.desktop._ready = Mock(return_value=True)
         self.desktop._show_thought = Mock(return_value=True)
         self.desktop._submit = Mock()
@@ -233,6 +286,9 @@ class DesktopNoticeTests(unittest.TestCase):
         self.desktop.manager = None
         self.desktop.epoch = 0
         self.desktop.next_check = 900
+        self.desktop.next_notice = 900
+        self.desktop.next_idle_thought = 900
+        self.desktop.journal_writes = deque()
         self.desktop.thought = Mock()
         self.desktop.expires_at = 900
         self.nudge = Mock(text="我想用计算器验算一下。", app_id="calculator")
@@ -256,12 +312,45 @@ class DesktopNoticeTests(unittest.TestCase):
         with patch("desktop_pet.overlay.monotonic", return_value=103):
             self.desktop._tick()
             self.desktop._tick()
-        self.desktop._submit.assert_called_once_with("finish", self.desktop.controller.finish, self.nudge)
+        self.desktop._submit.assert_called_once_with("finish", self.desktop._finish_launch, self.nudge)
 
     def test_manual_observation_never_turns_into_a_launch(self):
         self.desktop._complete("manual", self.future, 100)
         self.assertIsNone(self.desktop.intent)
         self.desktop._show_thought.assert_called_once_with(self.nudge.text, cancellable=False)
+
+    def test_bilibili_thought_carries_its_verified_link_and_own_mood(self):
+        self.desktop.thought = None
+        event = {"id": 42, "text": "这个镜头转得漂亮。", "url": "https://www.bilibili.com/video/BV14oa961ELQ/",
+                 "mood": "happy"}
+        self.desktop._present_notice(event, None, 100)
+        self.desktop._show_thought.assert_called_once_with(event["text"], url=event["url"], mood="happy")
+        self.assertEqual(list(self.desktop.journal_writes), [(self.desktop.journal.mark_bubble, (42,), {})])
+        self.desktop.journal_writes.clear()
+        self.desktop._show_thought.reset_mock(return_value=True)
+        self.desktop._show_thought.return_value = False
+        self.desktop._present_notice({**event, "url": "https://example.com/video/BV14oa961ELQ/"}, None, 111)
+        self.desktop._show_thought.assert_called_once_with(event["text"], url="", mood="happy")
+        self.assertFalse(self.desktop.journal_writes)
+
+    def test_only_records_trusted_app_description_after_actual_launch(self):
+        nudge = Mock(app_id="from-catalog", text="私密窗口内容")
+        self.desktop.controller.finish.return_value = "我打开了隐私应用啦。"
+        self.desktop._finish_launch(nudge)
+        self.desktop.journal.record.assert_called_once_with("desktop", "app_opened", "我刚才打开了一个允许使用的软件。")
+        self.desktop.journal.record.reset_mock()
+        self.desktop.controller.finish.return_value = "刚才没能打开应用。"
+        self.desktop._finish_launch(nudge)
+        self.desktop.journal.record.assert_not_called()
+
+    def test_idle_thought_uses_saved_tone_without_repeating_previous_line(self):
+        from desktop_pet.overlay import _IDLE_THOUGHTS
+
+        first = _idle_thought("dafeiyu", {"tone_preset": "温柔", "tone": "冷淡"}, "")
+        second = _idle_thought("dafeiyu", {"tone_preset": "温柔"}, first[0])
+        self.assertNotEqual(first[0], second[0])
+        self.assertIn(first, _IDLE_THOUGHTS["gentle"])
+        self.assertIn(second, _IDLE_THOUGHTS["gentle"])
 
 
 if __name__ == "__main__":

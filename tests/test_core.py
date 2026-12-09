@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -43,6 +44,7 @@ class _QQ:
     def __init__(self):
         self.sent = []
         self.files = []
+        self.stickers = []
         self.drop_receipt = False
 
     async def send(self, text):
@@ -52,6 +54,11 @@ class _QQ:
 
     async def send_file(self, path):
         self.files.append(path)
+
+    async def send_sticker(self, data, *, text=""):
+        self.stickers.append((data, text))
+        if self.drop_receipt:
+            raise TimeoutError
 
 
 class _Bili:
@@ -80,7 +87,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
-        self.store = Store(self.home / "core.sqlite3")
+        self.store = Store(self.home / "state.sqlite3")
         self.addCleanup(self.store.close)
         self.model, self.qq, self.bili = _Model(), _QQ(), _Bili()
         self.settings = {"host": "codex", "sharing": {"quiet_after_chat": 0}, "news": {"timezone": "UTC"},
@@ -96,7 +103,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         ]
         await self.service.on_message("以后也多分享点科技相关的")
         await self.service.on_message("现在忙啥呢？")
-        reopened = Store(self.home / "core.sqlite3")
+        reopened = Store(self.home / "state.sqlite3")
         try:
             self.assertEqual(reopened.get("topics"), ["二次元", "科技"])
         finally:
@@ -120,6 +127,78 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         result = self.service.apply_change({"kind": "comments_on", "evidence": "开启评论"}, "开启评论")
         self.assertIn("本机", result)
         self.assertFalse(self.service._enabled("comments"))
+
+    async def test_personality_preset_has_distinct_confirmation_and_survives_restart(self):
+        await self.service.on_message("以后说话温柔一点")
+        await self.service.on_message("把性格改成高冷")
+        self.assertNotEqual(self.qq.sent[0], self.qq.sent[1])
+        self.assertIn("柔和", self.qq.sent[0])
+        self.assertIn("重点", self.qq.sent[1])
+        self.assertEqual(self.model.calls, [])
+        reopened = Store(self.home / "state.sqlite3")
+        self.addCleanup(reopened.close)
+        service = Service(self.home, self.settings, reopened, self.display, self.model, self.qq, self.bili)
+        self.assertEqual(service.journal.identity(), {"tone": "高冷", "tone_preset": "冷淡"})
+        self.model.responses = [{"reply": "先看看你要做什么。"}]
+        await service.on_message("你有空吗？")
+        self.assertIn("当前语气用「冷淡」", self.model.calls[-1][0])
+        self.assertEqual(self.model.calls[-1][1][-1]["content"], "你有空吗？")
+        await service.on_message("恢复默认性格")
+        self.assertIsNone(reopened.get("tone"))
+
+    async def test_desktop_and_bili_context_feed_private_chat_and_same_thought_is_shared(self):
+        self.settings["bilibili"]["allow_comments"] = False
+        self.service.journal.record("desktop", "thought", "我刚给那个示波器研究小软件打了个招呼。")
+        self.model.responses = [{"thought": "第一次听明白原来只换音高就能做出不同唱法。",
+                                 "share": True, "share_note": "合成操作比较有意思。"},
+                                {"reply": "你是说我桌宠气泡里那条吧。"}]
+        await self.service.browse()
+        discover = self.service.journal.recent(channel="bilibili")[-1]
+        self.assertTrue(discover["bubble"])
+        self.assertIn("只换音高", discover["text"])
+        self.assertIn("只换音高", self.qq.sent[0])
+        self.assertIn(_WORK["url"], self.qq.sent[0])
+        self.assertNotIn("示波器研究", repr(self.model.calls[0]))
+        await self.service.on_message("桌宠刚才那条链接发我")
+        prompt = repr(self.model.calls[-1][1])
+        self.assertIn("示波器研究", prompt)
+        self.assertIn("只换音高", prompt)
+        self.assertIn(_WORK["url"], self.qq.sent[-1])
+
+    async def test_proactive_chat_is_grounded_and_duplicate_send_is_persistently_blocked(self):
+        source = self.service.journal.record("desktop", "thought", "刚摆弄了一下电子琴软件。")
+        self.store.set("next_proactive_at", time.time() - 1)
+        self.store.set("last_qq_interaction", time.time())
+        self.assertFalse(await self.service.proactive())
+        self.assertEqual(self.model.calls, [])
+        self.store.set("last_qq_interaction", time.time() - 3600)
+        self.model.responses = [{"reply": "刚发现电子琴做反拍还挺顺手。", "source": source, "mood": "curious"}]
+        with patch("desktop_pet.core.random.random", return_value=0):
+            self.assertTrue(await self.service.proactive())
+        self.assertEqual(len(self.qq.stickers), 1)
+        self.assertTrue(self.qq.stickers[0][0].startswith(b"\x89PNG"))
+        thought = self.service.journal.recent(channel="qq", kind="proactive")[-1]
+        self.assertEqual(thought["text"], self.qq.stickers[0][1])
+        self.assertTrue(thought["bubble"])
+        self.assertIn("电子琴软件", repr(self.model.calls[-1]))
+        reopened = Store(self.home / "state.sqlite3")
+        self.addCleanup(reopened.close)
+        service = Service(self.home, self.settings, reopened, self.display, self.model, self.qq, self.bili)
+        self.assertFalse(await service.proactive())
+        reopened.set("next_proactive_at", time.time() - 1)
+        reopened.set("last_qq_interaction", time.time() - 3600)
+        self.model.responses = [{"reply": thought["text"], "source": source}]
+        self.assertFalse(await service.proactive())
+        await service.on_message("不要主动找我聊天")
+        self.assertFalse(service._enabled("proactive"))
+
+    def test_old_private_message_is_recalled_only_with_a_matching_cue(self):
+        self.store.record_turn("帮我记住示波器校准必须先观察方波。", "好。")
+        for index in range(15):
+            self.store.record_turn(f"测试日常交流{index}。", "收到。")
+        history = self.store.recall("还记得我说过的示波器校准吗？")
+        self.assertTrue(any("先观察方波" in row["content"] for row in history))
+        self.assertEqual(self.store.recall("今天的示波器校准"), [])
 
     async def test_requested_video_is_confirmed_then_usable_in_followup(self):
         self.model.responses = [
@@ -172,7 +251,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.bili.comment_id = 54321
         self.model.responses = [{"comment": "声库切换会不会影响尾音？", "mention": True}]
         await self.service.browse()
-        reopened = Store(self.home / "core.sqlite3")
+        reopened = Store(self.home / "state.sqlite3")
         try:
             self.assertEqual(reopened.db.execute("SELECT * FROM comment_receipt").fetchall(),
                              [(_WORK["id"], 54321, 1)])

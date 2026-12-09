@@ -1,6 +1,6 @@
 # Virtual Assistant - Desktop Pet Version
 
-在 Windows 桌面上养一个会和你聊 QQ、逛 B 站、整理新闻的助手。Codex 默认是白龙娘，DeepSeek Harness 默认是大肥鱼。两个宿主共享一套插件源码，各自保存人格、偏好、账号和会话。
+在 Windows 桌面上养一个会和你聊 QQ、逛 B 站、整理新闻的助手。Codex 默认是白龙娘，DeepSeek Harness 默认是大肥鱼。每只助手的桌宠、QQ 私聊和 B 站活动共用本机记忆，各自绑定账号和偏好。
 
 ## 安装
 
@@ -39,18 +39,23 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 
 Windows 上的大肥鱼和白龙娘可以观察当前前台窗口里的文字，头顶会短暂弹出她的想法。两只共用桌面互动设置。右键「桌面互动」可以暂停观察、立即观察窗口、启停自动打开应用或选择应用范围。
 
-默认应用范围是「仅计算器」。可以改为「指定白名单」或「所有桌面应用」，范围以 Windows 已登记且可直接启动的本地桌面应用为准。桌宠会先在头顶提示，点击桌宠可取消尚未执行的动作。识屏截图和读到的文字留在本机。[ScreenSense](https://github.com/marx-otto/dafeiyu-dsh-plugins)、[Microsoft UFO²](https://github.com/microsoft/UFO)
+默认应用范围是「仅计算器」。可以改为「指定白名单」或「所有桌面应用」，范围以 Windows 已登记且可直接启动的本地桌面应用为准。桌宠会先在头顶提示，点击桌宠可取消尚未执行的动作。识屏截图和窗口原文留在本地识屏进程。跨渠道记忆保存实际活动和经过筛选的内容。[ScreenSense](https://github.com/marx-otto/dafeiyu-dsh-plugins)、[Microsoft UFO²](https://github.com/microsoft/UFO)
+
+空闲时，桌宠偶尔会在头顶用一句话或一张自己的表情图表达心情。她从 B 站找到有趣的作品时，气泡可以带原作品链接。同一条发现也能接到 QQ 私聊里继续聊。
 
 ## QQ 里可以怎么说
 
 - 「以后说话轻松点，偶尔吐槽一下。」
+- 「以后说话温柔一点。」也可以用 <code>/人格 冷淡</code> 或 <code>/人格 默认</code>。
+- 「给我发张表情包。」
+- 「允许主动找我聊天」或「关闭主动聊天」。
 - 「以后也多分享点科技相关的。」
 - 「现在找一条 MMD 给我，带链接。」
 - 「这条视频主要讲了什么？」
 - 「每天上午 8:30 整理最新大新闻，发个表给我。」
 - 「先关掉主动分享」或「取消每天的新闻。」
 
-分享偏好会保存并参与之后的自主选择。空闲时后台随机浏览，并根据作品内容决定是否分享。公开评论和 @ 由本机权限控制，允许 @ 的对象是预先填写的账号。模型拟稿使用公开视频资料。
+分享偏好和说话风格会保存。空闲时助手会根据近期聊天和实际活动决定是否主动开口，聊天中的一张表情图也可以表达当时的情绪。桌宠用的表情图来自各自的动作图集。B 站内容、桌面活动和 QQ 私聊的关联记录会随本机服务重启恢复。公开评论和 @ 由本机权限控制，公开评论拟稿使用公开视频资料及公开兴趣题材。[大肥鱼陪伴核心](https://github.com/CactusIsland/dafeiyu)、[主动搭话插件](https://github.com/Yuuyuko-uu/dsh-speak-up)、[OneBot 消息段](https://github.com/botuniverse/onebot-11/blob/master/message/segment.md)
 
 新闻任务默认从中国新闻网和央视网获取近期中文报道，将标题、媒体、发布时间和原文链接整理成 Excel 表，再通过已配对的 QQ 私聊发送。打开表格后可点击「打开原文」访问报道。默认时区是 <code>Asia/Shanghai</code>。发送文件依赖 OneBot 的 <code>upload_private_file</code>，后台需要保持运行。
 

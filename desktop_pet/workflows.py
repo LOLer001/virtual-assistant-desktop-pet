@@ -34,7 +34,8 @@ PUBLIC_WORK = re.compile(r"https://www\.bilibili\.com/(?:video/BV[A-Za-z0-9]{10}
 PUBLIC_ID = re.compile(r"BV[A-Za-z0-9]{10}|cv[1-9][0-9]*|opus:[1-9][0-9]*")
 _SECRET = re.compile(
     r"\b(?:sk|rk|pk)[_-][a-z0-9_-]{8,}|\bbearer\s+\S+|"
-    r"(?:手机号|密码|令牌|密钥|验证码|cookie|token|password)\s*[:：=]|"
+    r"(?:手机号|密码|令牌|密钥|验证码|\b(?:cookie|token|password|api[ _-]?key)\b)\s*"
+    r"(?:[:：=]|就是|是)\s*(?:\"[^\"\r\n]{1,160}\"|'[^'\r\n]{1,160}'|[^\s，。；、！？]{1,160})?|"
     r"(?<!\d)\d(?:[\s()+.\-]*\d){6,}|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
     re.IGNORECASE,
 )
@@ -78,7 +79,7 @@ def source_text(value: object, limit: int) -> str:
 def safe_public_line(value: object, limit: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         return ""
-    normalized = unicodedata.normalize("NFKC", value)
+    normalized = unicodedata.normalize("NFKC", html.unescape(value))
     if _SECRET.search(normalized) or _PUBLIC_TEXT_BLOCK.search(normalized):
         return ""
     return source_text(value, limit)
