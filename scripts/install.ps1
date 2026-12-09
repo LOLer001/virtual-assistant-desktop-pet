@@ -4,6 +4,7 @@ param(
     [string] $Target = 'codex',
     [ValidatePattern('^[a-zA-Z0-9_-]+$')]
     [string] $DshProfile,
+    [Alias('DshCliPath')]
     [string] $DshExecutable,
     [switch] $Configure,
     [switch] $Start,
@@ -31,21 +32,15 @@ function Invoke-PetNative {
 }
 
 function Find-HostExecutable {
-    param([string[]] $CandidateCommands, [string] $ProcessName, [string] $RelativeToExe)
+    param([string[]] $CandidateCommands, [string] $ProcessName)
     $command = Get-Command -Name $CandidateCommands -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($command) {
         return $command.Source
     }
     foreach ($running in (Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)) {
-        if (!$running.Path) { continue }
-        $candidate = if ($RelativeToExe) {
-            Join-Path (Split-Path -Parent $running.Path) $RelativeToExe
-        } else {
-            $running.Path
-        }
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            return $candidate
+        if ($running.Path -and (Test-Path -LiteralPath $running.Path -PathType Leaf)) {
+            return $running.Path
         }
     }
 }

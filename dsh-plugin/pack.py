@@ -27,6 +27,8 @@ def pack(destination: Path) -> Path:
     fingerprint = hashlib.sha256(data).hexdigest()[:12]
     destination.mkdir(parents=True, exist_ok=True)
     path = destination / f"dsh-virtual-assistant-desktop-pet-{manifest['version']}-{fingerprint}.tgz"
+    if path.is_file() and path.read_bytes() == data:
+        return path
     with NamedTemporaryFile(dir=destination, delete=False) as temp:
         staged = Path(temp.name)
         temp.write(data)

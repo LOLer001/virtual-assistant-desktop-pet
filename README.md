@@ -15,6 +15,8 @@
 
 同时安装可用 <code>-Target both</code>。安装脚本会创建 Python 环境、安装运行时并注册对应宿主入口。Codex 可从本地插件目录加载该插件。DeepSeek Harness 桌面版在退出后注册插件，再打开即可使用 <code>desktop_pet</code> 工具。
 
+如果 Windows 没把 DeepSeek Harness 注册到可发现位置，请用 <code>-DshExecutable</code> 指向安装目录里的 <code>resources\runtime\cli\bin\dsh.cmd</code>。
+
 ## 本机登录和账号配置
 
 ~~~powershell
