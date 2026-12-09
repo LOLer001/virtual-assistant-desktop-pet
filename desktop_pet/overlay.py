@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import accumulate
 from pathlib import Path
+from random import choice, uniform
 from time import monotonic
 from urllib.parse import urlsplit
 import json
@@ -82,6 +85,62 @@ _GLYPHS = {
     "error": "!",
 }
 
+# Codex desktop's v1 rows are also the first nine rows of the v2 atlas.
+_ATLAS_ROWS = {
+    "idle": (280, 110, 110, 140, 140, 320),
+    "running-right": (120,) * 7 + (220,),
+    "running-left": (120,) * 7 + (220,),
+    "waving": (140,) * 3 + (280,),
+    "jumping": (140,) * 4 + (280,),
+    "failed": (140,) * 7 + (240,),
+    "waiting": (150,) * 5 + (260,),
+    "running": (120,) * 5 + (220,),
+    "review": (150,) * 5 + (280,),
+}
+_ACTIVITY_ANIMATION = {
+    "sleeping": "waiting", "starting": "waiting", "waiting_configuration": "waiting",
+    "offline": "waiting", "stopped": "waiting", "thinking": "running", "chatting": "waving",
+    "browsing": "waiting", "watching": "waiting", "commenting": "running",
+    "news": "running", "error": "failed",
+}
+_NATIVE_ACTIVITY_ANIMATION = {
+    "sleeping": "sleep", "thinking": "think", "browsing": "dictionary", "watching": "peek",
+    "commenting": "recheck", "news": "dictionary", "error": "shock",
+}
+_NATIVE_MOVES = {
+    "日常": {
+        "eat": "吃白饭", "meal-break": "坐下来吃饭", "satisfied": "吃饱啦", "hungry": "肚子饿了",
+        "sleep": "打盹", "wake": "睡醒", "stretch": "伸懒腰", "tail-sway": "甩甩尾巴",
+        "hum": "哼歌", "dance": "跳舞", "jump": "原地跳一下", "token-game": "玩筹码",
+        "sneak": "踮脚", "shift": "换个站姿",
+    },
+    "表情": {
+        "proud": "得意", "protest": "抗议", "sad": "伤心", "surprise": "惊讶",
+        "peek": "探头看看", "shock": "吓一跳", "pout": "嘟嘴", "sorry": "抱歉",
+    },
+    "专注": {
+        "think": "思考", "dictionary": "翻资料", "waiting": "等一下",
+        "understood": "懂啦", "recheck": "再检查一下",
+    },
+}
+_NATIVE_IDLE_MOVES = ("stretch", "tail-sway", "hum", "peek", "dance", "shift", "meal-break",
+                      "satisfied", "happy", "token-game")
+_TRAVEL_SPEED = {"walk": 60, "run": 150}
+
+
+@dataclass(frozen=True)
+class _Animation:
+    frames: tuple
+    ends_ms: tuple[float, ...]
+    loop: bool = True
+    hold: bool = False
+
+    def index(self, elapsed: float, playback_rate: float) -> int:
+        played = elapsed * playback_rate * 1000
+        if self.loop:
+            played %= self.ends_ms[-1]
+        return min(bisect_right(self.ends_ms, played), len(self.frames) - 1)
+
 
 def _read_json(path: Path) -> dict:
     try:
@@ -119,6 +178,137 @@ def _time_label(value: object) -> str:
         return timestamp.astimezone().strftime("%H:%M:%S")
     except (ValueError, OverflowError, OSError):
         return ""
+
+
+def _frame_image(frame, art: int, image_module):
+    frame = frame.convert("RGBA")
+    frame.thumbnail((art, art), image_module.Resampling.LANCZOS)
+    # A color-keyed Tk window on Windows cannot display partial alpha cleanly.
+    frame.putalpha(frame.getchannel("A").point(lambda alpha: 255 if alpha >= 113 else 0))
+    return frame
+
+
+def _desktop_animations(folder: Path, art: int, image_module) -> dict[str, _Animation]:
+    manifest = _read_json(folder / "pet.json")
+    version = manifest.get("spriteVersionNumber", 1)
+    filename = manifest.get("spritesheetPath")
+    if type(version) is not int or version not in (1, 2) or not isinstance(filename, str):
+        return {}
+    if not filename or filename in (".", "..") or any(char in filename for char in "/\\:\x00"):
+        return {}
+    sheet_path = folder / filename
+    if sheet_path.suffix.lower() not in (".png", ".webp"):
+        return {}
+    try:
+        if sheet_path.resolve().parent != folder.resolve():
+            return {}
+        with image_module.open(sheet_path) as source:
+            height = 208 * (9 if version == 1 else 11)
+            if (source.format not in ("PNG", "WEBP") or source.size != (192 * 8, height)
+                    or getattr(source, "n_frames", 1) != 1):
+                return {}
+            sheet = source.convert("RGBA")
+    except (OSError, RuntimeError, ValueError, image_module.DecompressionBombError):
+        return {}
+
+    animations = {}
+    for row, (name, durations) in enumerate(_ATLAS_ROWS.items()):
+        tiles = (sheet.crop((192 * col, 208 * row, 192 * (col + 1), 208 * (row + 1)))
+                 for col in range(len(durations)))
+        frames, times = [], []
+        for tile, duration in zip(tiles, durations):
+            if tile.getchannel("A").getbbox():
+                frames.append(_frame_image(tile, art, image_module))
+                times.append(duration)
+        if frames:
+            animations[name] = _Animation(tuple(frames), tuple(accumulate(times)))
+
+    if version == 2:
+        for index in range(16):
+            x, y = 192 * (index % 8), 208 * (9 + index // 8)
+            frame = sheet.crop((x, y, x + 192, y + 208))
+            if frame.getchannel("A").getbbox():
+                animations[f"look-{index}"] = _Animation((_frame_image(frame, art, image_module),), (1000,))
+    return animations if "idle" in animations else {}
+
+
+def _native_animations(folder: Path, art: int, image_module) -> dict[str, _Animation]:
+    manifest = _read_json(folder / "manifest.v4.json")
+    atlases, clips = manifest.get("atlases"), manifest.get("clips")
+    if manifest.get("version") != 4 or not isinstance(atlases, dict) or not isinstance(clips, dict):
+        return {}
+    native = {}
+    for name, atlas in atlases.items():
+        if not isinstance(atlas, dict) or not name or not all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in name):
+            continue
+        columns, numbers = atlas.get("columns"), atlas.get("frames")
+        if type(columns) is not int or not 1 <= columns <= 8 or not isinstance(numbers, list) or not 1 <= len(numbers) <= 64:
+            continue
+        if any(type(number) is not int or number < 0 for number in numbers):
+            continue
+        path = folder / f"{name}-192.webp"
+        try:
+            if path.resolve().parent != folder.resolve():
+                continue
+            with image_module.open(path) as source:
+                rows = (len(numbers) + columns - 1) // columns
+                if (source.format != "WEBP" or source.size != (192 * columns, 192 * rows)
+                        or getattr(source, "n_frames", 1) != 1):
+                    continue
+                for index, number in enumerate(numbers):
+                    x, y = 192 * (index % columns), 192 * (index // columns)
+                    frame = image_module.new("RGBA", (192, 208))
+                    frame.paste(source.crop((x, y, x + 192, y + 192)), (0, 16))
+                    native[name, number] = _frame_image(frame, art, image_module)
+        except (OSError, RuntimeError, ValueError, EOFError, image_module.DecompressionBombError):
+            continue
+
+    animations = {}
+    for name, clip in clips.items():
+        if not isinstance(clip, dict):
+            continue
+        refs, times = clip.get("frames"), clip.get("times")
+        if (not isinstance(refs, list) or not isinstance(times, list) or not 1 <= len(refs) <= 64
+                or len(refs) != len(times) or any(type(t) not in (int, float) or not 0 < t <= 5000 for t in times)):
+            continue
+        try:
+            frames = tuple(native[tuple(ref)] for ref in refs)
+        except (KeyError, TypeError):
+            continue
+        if name == "left":
+            frames = tuple(frame.transpose(image_module.Transpose.FLIP_LEFT_RIGHT) for frame in frames)
+        key = f"walk-{name}" if name in ("left", "right") else f"native-{name}"
+        animations[key] = _Animation(frames, tuple(accumulate(times)), clip.get("loop") is True, clip.get("hold") is True)
+    return animations
+
+
+def _walk_cycle(folder: Path, art: int, image_module) -> dict[str, _Animation]:
+    try:
+        with image_module.open(folder / "walk-cycle.webp") as sheet:
+            if sheet.size != (192 * 8, 208) or sheet.format != "WEBP" or getattr(sheet, "n_frames", 1) != 1:
+                return {}
+            frames = tuple(_frame_image(sheet.crop((x, 0, x + 192, 208)), art, image_module)
+                           for x in range(0, sheet.width, 192))
+    except (OSError, ValueError, image_module.DecompressionBombError):
+        return {}
+    if any(not frame.getchannel("A").getbbox() for frame in frames):
+        return {}
+    left = tuple(frame.transpose(image_module.Transpose.FLIP_LEFT_RIGHT) for frame in frames)
+    times = tuple(range(110, 881, 110))
+    return {"walk-right": _Animation(frames, times), "walk-left": _Animation(left, times)}
+
+
+def _look_direction(dx: int, dy: int) -> int | None:
+    if not 18 <= math.hypot(dx, dy) <= 260:
+        return None
+    return math.floor(math.atan2(dx, -dy) * 8 / math.pi + 0.5) % 16
+
+
+def _advance_walk(delta: int, distance: float, remainder: float) -> tuple[int, float]:
+    # Adapted from YunYueSama/codex-deepseek-pet, packages/core/walk.cjs.
+    total = min(abs(delta), max(0.0, distance) + remainder)
+    pixels = math.floor(total)
+    return (-pixels if delta < 0 else pixels), total - pixels
 
 
 def _process_alive(pid: int) -> bool:
@@ -256,6 +446,24 @@ class PetOverlay:
         self.status = read_status(home)
         self.portrait = None
         self.photo = None
+        self.animations: dict[str, _Animation] = {}
+        self.photo_cache: dict[tuple[str, int], object] = {}
+        self.last_sprite: tuple[str, int] | None = None
+        self.animation_started = monotonic()
+        self.last_tick = self.animation_started
+        self.next_roam = self.last_tick + 4
+        self.next_pace = "walk"
+        self.travel_target: int | None = None
+        self.travel_direction = "left"
+        self.travel_pace = "walk"
+        self.travel_remainder = 0.0
+        self.manual_travel = False
+        self.hovered = False
+        self.preview: tuple[str, float] | None = None
+        self.idle_motion: tuple[str, float] | None = None
+        self.last_idle_motion = ""
+        self.next_idle_motion = self.last_tick + 8
+        self.roam_enabled = tk.BooleanVar(master=root, value=True)
         self.bubble: tk.Toplevel | None = None
         self.drag = None
         self.dragged = False
@@ -287,12 +495,25 @@ class PetOverlay:
         self.canvas.bind("<B1-Motion>", self._move)
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.canvas.bind("<Button-3>", self._menu_at)
+        self.canvas.bind("<Enter>", lambda _event: self._hover(True))
+        self.canvas.bind("<Leave>", lambda _event: self._hover(False))
         root.bind("<Escape>", lambda _event: self._hide_bubble())
         root.bind("<Alt-F4>", lambda _event: root.destroy())
 
         self.menu = tk.Menu(root, tearoff=False, bg=_PANEL, fg=_TEXT,
                             activebackground=_PANEL_EDGE, activeforeground=_TEXT, font=(_FONT, 10))
         self.menu.add_command(label="查看当前活动", command=self._show_bubble)
+        self.menu.add_checkbutton(label="在桌面自由走动", variable=self.roam_enabled)
+        self.motion_menu = tk.Menu(self.menu, tearoff=False, bg=_PANEL, fg=_TEXT,
+                                   activebackground=_PANEL_EDGE, activeforeground=_TEXT, font=(_FONT, 10))
+        self.motion_menu.add_command(label="走几步", command=lambda: self._start_travel("walk", manual=True))
+        self.motion_menu.add_command(label="跑几步", command=lambda: self._start_travel("run", manual=True))
+        self.motion_menu.add_separator()
+        self.motion_menu.add_command(label="挥手", command=lambda: self._preview_animation("waving"))
+        self.motion_menu.add_command(label="开心", command=lambda: self._preview_animation(self._happy_pose()))
+        self.motion_menu.add_command(label="委屈", command=lambda: self._preview_animation(self._sad_pose()))
+        self.extra_motion_menus: list[tk.Menu] = []
+        self.menu.add_cascade(label="试试动作", menu=self.motion_menu)
         self.menu.add_separator()
         self.menu.add_command(label="关闭桌宠", command=root.destroy)
         self._load_portrait()
@@ -304,6 +525,27 @@ class PetOverlay:
         self._animate()
 
     def _load_portrait(self) -> None:
+        self._finish_travel(monotonic())
+        self.preview = None
+        self.idle_motion = None
+        self.last_sprite = None
+        folder = _ASSETS / self.status.pet
+        self.animations = _desktop_animations(folder, self.ART, self.image_module)
+        if self.animations and self.status.pet == "dafeiyu":
+            self.animations.update(_native_animations(folder / "v4", self.ART, self.image_module))
+            self.animations.update(_walk_cycle(folder, self.ART, self.image_module))
+        self.photo_cache.clear()
+        mobile = "running-left" in self.animations and "running-right" in self.animations
+        self.menu.entryconfigure(1, state="normal" if mobile else "disabled")
+        for index in (0, 1):
+            self.motion_menu.entryconfigure(index, state="normal" if mobile else "disabled")
+        for index, pose in enumerate(("waving", self._happy_pose(), self._sad_pose()), start=3):
+            self.motion_menu.entryconfigure(index, state="normal" if pose in self.animations else "disabled")
+        self._rebuild_action_menus()
+        if "idle" in self.animations:
+            self.portrait = None
+            self.canvas.itemconfigure(self.fallback, text="")
+            return
         try:
             with self.image_module.open(_ASSETS / f"{self.status.pet}.png") as source:
                 portrait = source.convert("RGBA")
@@ -319,6 +561,28 @@ class PetOverlay:
             return
         self.portrait = portrait
         self.canvas.itemconfigure(self.fallback, text="")
+
+    def _rebuild_action_menus(self) -> None:
+        if self.extra_motion_menus:
+            self.motion_menu.delete(6, "end")
+            for menu in self.extra_motion_menus:
+                menu.destroy()
+            self.extra_motion_menus.clear()
+        if self.status.pet == "bailong":
+            groups = {"其他动作": {"jumping": "微笑招手", "waiting": "等回应", "running": "敲键盘"}}
+        else:
+            groups = {label: {f"native-{name}": title for name, title in actions.items()}
+                      for label, actions in _NATIVE_MOVES.items()}
+        for label, actions in groups.items():
+            available = [(pose, title) for pose, title in actions.items() if pose in self.animations]
+            if not available:
+                continue
+            menu = tk.Menu(self.motion_menu, tearoff=False, bg=_PANEL, fg=_TEXT,
+                           activebackground=_PANEL_EDGE, activeforeground=_TEXT, font=(_FONT, 10))
+            for pose, title in available:
+                menu.add_command(label=title, command=lambda action=pose: self._preview_animation(action))
+            self.motion_menu.add_cascade(label=label, menu=menu)
+            self.extra_motion_menus.append(menu)
 
     def _draw_status(self) -> None:
         caption = _text(self.status.caption, 14)
@@ -348,8 +612,164 @@ class PetOverlay:
                 self._update_bubble()
         self.root.after(500, self._poll_status)
 
+    def _can_roam(self) -> bool:
+        return (self.roam_enabled.get() and not self.hovered and self.status.activity == "idle"
+                and "running-left" in self.animations and "running-right" in self.animations)
+
+    def _finish_travel(self, now: float) -> None:
+        if self.travel_target is not None:
+            self.next_roam = now + uniform(9, 17)
+        self.travel_target = None
+        self.travel_remainder = 0.0
+        self.manual_travel = False
+
+    def _start_travel(self, pace: str, *, manual: bool = False) -> None:
+        if "running-left" not in self.animations or "running-right" not in self.animations:
+            return
+        if manual:
+            self._hide_bubble()
+            self.preview = None
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        left, _, right, _ = _work_area(self.root, x + self.WIDTH // 2, y + self.HEIGHT // 2)
+        max_x = max(left, right - self.WIDTH)
+        destinations = [delta for delta in (left - x, max_x - x) if abs(delta) >= 24]
+        if not destinations:
+            self.next_roam = monotonic() + 10
+            return
+        delta = choice(destinations)
+        distance = uniform(125, 235) if pace == "walk" else uniform(290, 440)
+        self.travel_target = x + (min(delta, round(distance)) if delta > 0 else max(delta, -round(distance)))
+        self.travel_pace = pace
+        self.travel_direction = "right" if delta > 0 else "left"
+        self.travel_remainder = 0.0
+        self.manual_travel = manual
+
+    def _travel_step(self, now: float, elapsed: float) -> tuple[str, float] | None:
+        if self.drag is not None or self.bubble is not None or (not self.manual_travel and not self._can_roam()):
+            self._finish_travel(now)
+            return None
+        if self.travel_target is None and now >= self.next_roam:
+            self._start_travel(self.next_pace)
+            self.next_pace = "run" if self.next_pace == "walk" else "walk"
+        if self.travel_target is None:
+            return None
+
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        delta = self.travel_target - x
+        step, self.travel_remainder = _advance_walk(delta, _TRAVEL_SPEED[self.travel_pace] * elapsed,
+                                                     self.travel_remainder)
+        if step:
+            _place(self.root, x + step, y)
+        if step == delta:
+            self._finish_travel(now)
+        walk = f"walk-{self.travel_direction}"
+        if self.travel_pace == "walk" and walk in self.animations:
+            return walk, 1.0
+        return f"running-{self.travel_direction}", 0.78 if self.travel_pace == "walk" else 1.25
+
+    def _hover(self, hovered: bool) -> None:
+        self.hovered = hovered
+        if not hovered:
+            self.next_roam = max(self.next_roam, monotonic() + 1.5)
+        elif (self.status.pet == "bailong" and self.status.activity == "idle"
+              and self.preview is None and not self.manual_travel and self.drag is None and self.bubble is None):
+            self._preview_animation("jumping")
+
+    def _happy_pose(self) -> str:
+        if "native-happy" in self.animations:
+            return "native-happy"
+        return "review" if self.status.pet == "bailong" else "jumping"
+
+    def _sad_pose(self) -> str:
+        return "native-sad" if "native-sad" in self.animations else "failed"
+
+    def _preview_animation(self, pose: str) -> None:
+        if pose not in self.animations:
+            return
+        now = monotonic()
+        self._finish_travel(now)
+        animation = self.animations[pose]
+        self.preview = pose, now + animation.ends_ms[-1] / 1000 + (0.55 if animation.hold else 0)
+        self.last_sprite = None
+
+    def _idle_pose(self, now: float) -> str:
+        if self.status.pet == "bailong":
+            x, y = self.root.winfo_pointerxy()
+            direction = _look_direction(x - (self.root.winfo_x() + self.WIDTH // 2),
+                                        y - (self.root.winfo_y() + 66))
+            pose = f"look-{direction}"
+            return pose if pose in self.animations else "idle"
+        if self.hovered:
+            self.idle_motion = None
+            return "idle"
+        if self.idle_motion and now < self.idle_motion[1]:
+            return self.idle_motion[0]
+        if now < self.next_idle_motion:
+            return "idle"
+        self.next_idle_motion = now + uniform(12, 23)
+        available = [f"native-{name}" for name in _NATIVE_IDLE_MOVES
+                     if f"native-{name}" in self.animations and f"native-{name}" != self.last_idle_motion]
+        if not available:
+            return "idle"
+        pose = choice(available)
+        self.last_idle_motion = pose
+        self.idle_motion = pose, now + self.animations[pose].ends_ms[-1] / 1000
+        return pose
+
+    def _activity_pose(self, elapsed: float, now: float) -> tuple[str, float]:
+        travel = self._travel_step(now, elapsed)
+        activity = self.status.activity
+        if travel:
+            self.idle_motion = None
+            return travel
+        if activity == "idle" and self.drag is None and self.bubble is None:
+            return self._idle_pose(now), 1.0
+        self.idle_motion = None
+        if activity == "sharing":
+            return self._happy_pose(), 1.0
+        native = f"native-{_NATIVE_ACTIVITY_ANIMATION.get(activity, '')}"
+        return (native if native in self.animations else _ACTIVITY_ANIMATION.get(activity, "idle")), 1.0
+
+    def _display_animation(self, pose: str, now: float, rate: float) -> None:
+        if pose not in self.animations:
+            pose = "idle"
+        animation = self.animations.get(pose)
+        if animation is None:
+            return
+        if self.last_sprite is None or self.last_sprite[0] != pose:
+            self.animation_started = now
+        frame = animation.index(now - self.animation_started, rate)
+        sprite = (pose, frame)
+        if sprite == self.last_sprite:
+            return
+        if sprite not in self.photo_cache:
+            self.photo_cache[sprite] = self.photo_module.PhotoImage(animation.frames[frame], master=self.root)
+        self.canvas.itemconfigure(self.sprite, image=self.photo_cache[sprite])
+        self.canvas.coords(self.sprite, self.WIDTH / 2, 94)
+        self.last_sprite = sprite
+
     def _animate(self) -> None:
         now = monotonic()
+        elapsed = min(0.1, now - self.last_tick)
+        self.last_tick = now
+        if now - self.tap < 0.45 and "waving" in self.animations and self.preview is None:
+            self._preview_animation("waving")
+            self.tap = 0.0
+        if self.preview and self.preview[1] <= now:
+            self.preview = None
+
+        if self.animations:
+            if self.preview:
+                pose, rate = self.preview[0], 1.0
+            else:
+                pose, rate = self._activity_pose(elapsed, now)
+            self._display_animation(pose, now, rate)
+        if self.portrait is not None:
+            self._animate_portrait(now)
+        self.canvas.coords(self.glyph, 164, 38 + math.sin(now * 2.5) * 2)
+        self.root.after(33 if self.animations else 100, self._animate)
+
+    def _animate_portrait(self, now: float) -> None:
         phase = now * 2.5
         activity = self.status.activity
         tilt, squash, bounce = 0.0, 1.0, math.sin(phase) * 2.5
@@ -366,23 +786,15 @@ class PetOverlay:
         if (since_tap := now - self.tap) < 0.45:
             bounce -= math.sin(since_tap / 0.45 * math.pi) * 10
 
-        if self.portrait is not None:
-            method = self.image_module.Resampling.BICUBIC
-            portrait = self.portrait
-            if squash != 1:
-                portrait = portrait.resize((portrait.width, round(portrait.height * squash)), method)
-            if tilt:
-                portrait = portrait.rotate(tilt, method, expand=True)
-            # A chroma-key window requires exact transparent pixels. Partial
-            # alpha on the sprite otherwise leaves a visible key-color edge.
-            portrait = portrait.copy()
-            portrait.putalpha(portrait.getchannel("A").point(lambda alpha: 255 if alpha >= 113 else 0))
-            self.photo = self.photo_module.PhotoImage(portrait, master=self.root)
-            self.canvas.itemconfigure(self.sprite, image=self.photo)
-            self.canvas.coords(self.sprite, self.WIDTH / 2, 94 + bounce)
-
-        self.canvas.coords(self.glyph, 164, 38 + math.sin(phase) * 2)
-        self.root.after(100, self._animate)
+        method = self.image_module.Resampling.BICUBIC
+        portrait = self.portrait
+        if squash != 1:
+            portrait = portrait.resize((portrait.width, round(portrait.height * squash)), method)
+        if tilt:
+            portrait = portrait.rotate(tilt, method, expand=True)
+        self.photo = self.photo_module.PhotoImage(_frame_image(portrait, self.ART, self.image_module), master=self.root)
+        self.canvas.itemconfigure(self.sprite, image=self.photo)
+        self.canvas.coords(self.sprite, self.WIDTH / 2, 94 + bounce)
 
     def _press(self, event) -> None:
         self.drag = (event.x_root, event.y_root, self.root.winfo_x(), self.root.winfo_y())

@@ -33,6 +33,8 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 - <code>start</code> 同时启动后台和桌宠。桌宠可拖动，点击查看当前状态、正在看的作品标题和链接，右键关闭浮窗。<code>stop</code> 结束后台服务。
 - <code>demo</code> 打开桌宠预览。<code>status</code> 查看当前状态。后台写入的活动来自实际 QQ 回复、查资料、浏览、分享、评论和新闻整理。
 
+两只桌宠使用现成的透明逐帧图集。空闲时会在屏幕上散步、小跑或换表情。点击桌宠可查看当前活动，右键可暂停自动走动或试玩动作。大肥鱼还会吃白饭、打盹、跳舞和探头。白龙娘会跟着附近鼠标改变视线。造型与动画署名见[桌宠素材说明](desktop_pet/assets/NOTICE.md)。
+
 ## QQ 里可以怎么说
 
 - 「以后说话轻松点，偶尔吐槽一下。」

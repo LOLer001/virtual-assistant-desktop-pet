@@ -2,9 +2,11 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from desktop_pet.overlay import read_status
+from PIL import Image
+
+from desktop_pet.overlay import PetOverlay, _advance_walk, _desktop_animations, _look_direction, _native_animations, _walk_cycle, read_status
 
 
 class OverlayStatusTests(unittest.TestCase):
@@ -70,6 +72,148 @@ class OverlayStatusTests(unittest.TestCase):
         status = read_status(self.home)
         self.assertEqual(status.caption, "整理工作")
         self.assertEqual(status.url, "")
+
+
+class OverlayAnimationTests(unittest.TestCase):
+    def test_loads_codex_v1_and_v2_frames_with_matching_timing(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for version, extension, height in ((1, "png", 1872), (2, "webp", 2288)):
+                with self.subTest(version=version):
+                    filename = f"spritesheet.{extension}"
+                    manifest = {"spritesheetPath": filename}
+                    if version == 2:
+                        manifest["spriteVersionNumber"] = 2
+                    (folder / "pet.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    atlas = Image.new("RGBA", (1536, height))
+                    atlas.paste("red", (40, 50, 130, 180))
+                    atlas.paste("blue", (232, 50, 322, 180))
+                    atlas.paste("yellow", (40, 258, 130, 388))
+                    atlas.paste("orange", (232, 258, 322, 388))
+                    atlas.paste("green", (40, 466, 130, 596))
+                    if version == 2:
+                        atlas.paste("red", (40, 208 * 9 + 50, 130, 208 * 9 + 180))
+                        atlas.paste("blue", (40, 208 * 10 + 50, 130, 208 * 10 + 180))
+                    atlas.save(folder / filename)
+
+                    actions = _desktop_animations(folder, 172, Image)
+                    self.assertEqual(len(actions["idle"].frames), 2)
+                    self.assertEqual(actions["idle"].index(0.27, 1), 0)
+                    self.assertEqual(actions["idle"].index(0.30, 1), 1)
+                    self.assertEqual(actions["idle"].index(0.40, 1), 0)
+                    self.assertNotEqual(actions["running-left"].frames[0].tobytes(),
+                                        actions["running-right"].frames[0].tobytes())
+                    if version == 2:
+                        self.assertNotEqual(actions["look-0"].frames[0].tobytes(), actions["look-8"].frames[0].tobytes())
+                    else:
+                        self.assertNotIn("look-0", actions)
+
+    def test_native_atlas_uses_declared_frame_ids_directions_and_durations(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            animation = {"frames": [["feet", 2], ["feet", 7]], "times": [30, 42.5], "loop": True}
+            manifest = {
+                "version": 4, "atlases": {"feet": {"columns": 2, "frames": [7, 2]}},
+                "clips": {"right": animation, "left": animation, "think": {**animation, "loop": False, "hold": True}},
+            }
+            (folder / "manifest.v4.json").write_text(json.dumps(manifest), encoding="utf-8")
+            tiles = Image.new("RGBA", (384, 192))
+            tiles.paste("red", (30, 44, 48, 100))
+            tiles.paste("blue", (232, 44, 268, 100))
+            tiles.save(folder / "feet-192.webp", lossless=True)
+
+            actions = _native_animations(folder, 208, Image)
+            right, left = actions["walk-right"], actions["walk-left"]
+            self.assertEqual(right.ends_ms, (30, 72.5))
+            self.assertEqual(right.frames[0].getbbox(), (40, 60, 76, 116))
+            self.assertEqual(left.frames[0].getbbox(), (116, 60, 152, 116))
+            self.assertEqual(right.index(0.1, 1), 0)
+            self.assertEqual(actions["native-think"].index(1, 1), 1)
+            self.assertTrue(actions["native-think"].hold)
+
+    def test_look_direction_starts_up_and_proceeds_clockwise(self):
+        vectors = [(0, -80), (33, -80), (80, 0), (0, 80), (-80, 0), (-33, -80)]
+        self.assertEqual([_look_direction(*vector) for vector in vectors], [0, 1, 4, 8, 12, 15])
+        self.assertIsNone(_look_direction(10, 3))
+        self.assertIsNone(_look_direction(1000, 0))
+
+    def test_busy_pose_and_movement_take_priority_over_ambient_expression(self):
+        overlay = PetOverlay.__new__(PetOverlay)
+        overlay.status = Mock(activity="watching")
+        overlay.animations = {"native-peek": Mock()}
+        overlay.drag = overlay.bubble = None
+        overlay.idle_motion = ("native-dance", 99)
+        overlay._travel_step = Mock(return_value=None)
+        overlay._idle_pose = Mock(return_value="native-dance")
+
+        self.assertEqual(overlay._activity_pose(0.03, 20), ("native-peek", 1.0))
+        self.assertIsNone(overlay.idle_motion)
+        overlay.status.activity = "idle"
+        overlay.bubble = Mock()
+        self.assertEqual(overlay._activity_pose(0.03, 21), ("idle", 1.0))
+        overlay.bubble = None
+        overlay._travel_step.return_value = ("walk-left", 1.0)
+        self.assertEqual(overlay._activity_pose(0.03, 22), ("walk-left", 1.0))
+        overlay._idle_pose.assert_not_called()
+
+    def test_rejects_atlas_path_outside_the_character_directory(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "pet.json").write_text('{"spritesheetPath":"../spritesheet.webp"}', encoding="utf-8")
+            self.assertEqual(_desktop_animations(folder, 172, Image), {})
+
+    def test_custom_walk_uses_every_pose_and_mirrors_for_left_travel(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            path = folder / "walk-cycle.webp"
+            atlas = Image.new("RGBA", (1536, 208))
+            for index in range(8):
+                x = index * 192 + 30 + index
+                atlas.paste("blue", (x, 35, x + 40, 193))
+            atlas.save(path, lossless=True)
+
+            actions = _walk_cycle(folder, 172, Image)
+            right, left = actions["walk-right"], actions["walk-left"]
+            self.assertEqual(len({frame.tobytes() for frame in right.frames}), 8)
+            self.assertEqual(right.ends_ms[-1], 880)
+            for left_frame, right_frame in zip(left.frames, right.frames):
+                self.assertEqual(left_frame.tobytes(), right_frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT).tobytes())
+
+            atlas.paste((0, 0, 0, 0), (0, 0, 192, 208))
+            atlas.save(path, lossless=True)
+            self.assertEqual(_walk_cycle(folder, 172, Image), {})
+
+    def test_fractional_travel_never_crosses_its_destination(self):
+        self.assertEqual(_advance_walk(10, 0.25, 0.0), (0, 0.25))
+        self.assertEqual(_advance_walk(10, 0.75, 0.25), (1, 0.0))
+        self.assertEqual(_advance_walk(-2, 8.0, 0.25), (-2, 0.0))
+
+    def test_moves_real_window_position_at_two_speeds_and_pauses_on_hover(self):
+        overlay = PetOverlay.__new__(PetOverlay)
+        overlay.animations = {"running-left": Mock(), "running-right": Mock()}
+        overlay.root = Mock()
+        overlay.root.winfo_x.return_value = 240
+        overlay.root.winfo_y.return_value = 130
+        overlay.roam_enabled = Mock()
+        overlay.roam_enabled.get.return_value = True
+        overlay.status = Mock(activity="idle")
+        overlay.drag = overlay.bubble = None
+        overlay.hovered = overlay.manual_travel = False
+        overlay.travel_target = 440
+        overlay.travel_direction = "right"
+        overlay.travel_remainder = 0.0
+        overlay.travel_pace = "walk"
+
+        with patch("desktop_pet.overlay._place") as place:
+            self.assertEqual(overlay._travel_step(123, 0.1), ("running-right", 0.78))
+            place.assert_called_with(overlay.root, 246, 130)
+            overlay.travel_pace = "run"
+            self.assertEqual(overlay._travel_step(124, 0.1), ("running-right", 1.25))
+            place.assert_called_with(overlay.root, 255, 130)
+            overlay.hovered = True
+            self.assertIsNone(overlay._travel_step(125, 0.1))
+            self.assertIsNone(overlay.travel_target)
+            self.assertEqual(place.call_count, 2)
 
 
 if __name__ == "__main__":
