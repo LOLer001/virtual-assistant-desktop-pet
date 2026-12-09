@@ -553,12 +553,34 @@ def _place(window: tk.Tk | tk.Toplevel, x: int, y: int) -> None:
         window.geometry(f"+{max(0, x)}+{max(0, y)}")
 
 
-def _keep_focus_on_right_click(root: tk.Tk, canvas: tk.Canvas):
-    """Keep the observed app active until Tk has opened the pet's context menu."""
+def _round_bubble(window: tk.Toplevel, diameter: int = 34) -> None:
+    if sys.platform != "win32":
+        return
+    import pywintypes
+    from win32gui import CreateRoundRectRgn, DeleteObject, GetParent, GetWindowRect, SetWindowRgn
+
+    wrapper = GetParent(window.winfo_id()) or window.winfo_id()
+    left, top, right, bottom = GetWindowRect(wrapper)
+    width, height = right - left, bottom - top
+    diameter = min(diameter, width, height)
+    if diameter < 3 or getattr(window, "_bubble_region_size", ()) == (width, height):
+        return
+    region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter)
+    try:
+        SetWindowRgn(wrapper, region, True)
+    except pywintypes.error:
+        DeleteObject(region)
+    else:
+        # Win32 owns the region after a successful SetWindowRgn.
+        window._bubble_region_size = (width, height)
+
+
+def _preserve_observation_focus(root: tk.Tk, canvas: tk.Canvas, retry_pending):
+    """Keep the observed app active when the user requests or retries a read."""
     import ctypes
     from ctypes import wintypes
 
-    from win32con import MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONDOWN
+    from win32con import MA_NOACTIVATE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONDOWN
     from win32gui import GetParent
 
     comctl = ctypes.WinDLL("comctl32")
@@ -576,8 +598,10 @@ def _keep_focus_on_right_click(root: tk.Tk, canvas: tk.Canvas):
 
     @procedure
     def preserve(window, message, wparam, lparam, subclass_id, _reference):
-        if message == WM_MOUSEACTIVATE and ((lparam >> 16) & 0xffff) == WM_RBUTTONDOWN:
-            return MA_NOACTIVATE
+        if message == WM_MOUSEACTIVATE:
+            button = (lparam >> 16) & 0xffff
+            if button == WM_RBUTTONDOWN or (button == WM_LBUTTONDOWN and retry_pending()):
+                return MA_NOACTIVATE
         if message == WM_NCDESTROY:
             remove(window, preserve, subclass_id)
         return default(window, message, wparam, lparam)
@@ -679,7 +703,7 @@ class PetOverlay:
         self._draw_status()
         root.update_idletasks()
         if self.desktop is not None:
-            self._context_menu_focus = _keep_focus_on_right_click(root, self.canvas)
+            self._context_menu_focus = _preserve_observation_focus(root, self.canvas, lambda: self.desktop.retry_observation)
         _, _, right, bottom = _work_area(root, 0, 0)
         _place(root, right - self.WIDTH - 22, bottom - self.HEIGHT - 16)
         self._poll_status()
@@ -1025,10 +1049,12 @@ class PetOverlay:
         if self.dragged:
             return
         self.tap = monotonic()
-        if self.bubble is None:
-            self._show_bubble()
-        else:
+        if self.bubble is not None:
             self._hide_bubble()
+        elif self.desktop is not None and self.desktop.retry_observation:
+            self.desktop.observe_now(retry=True)
+        else:
+            self._show_bubble()
 
     def _menu_at(self, event) -> None:
         if self.desktop is not None:
@@ -1042,8 +1068,7 @@ class PetOverlay:
         if self.desktop is not None:
             self.desktop.cancel()
         if self.bubble is None:
-            bubble = tk.Toplevel(self.root, bg=_PANEL, highlightbackground=_PANEL_EDGE,
-                                 highlightthickness=1)
+            bubble = tk.Toplevel(self.root, bg=_PANEL, highlightthickness=0, borderwidth=0)
             bubble.withdraw()
             bubble.overrideredirect(True)
             bubble.attributes("-topmost", True)
@@ -1102,6 +1127,7 @@ class PetOverlay:
         self.bubble.deiconify()
         self.bubble.update_idletasks()
         _place(self.bubble, x, y)
+        _round_bubble(self.bubble)
         self.bubble.lift()
 
     def _open_link(self) -> None:
@@ -1116,6 +1142,7 @@ class PetOverlay:
     def _dismiss_bubbles(self) -> None:
         self._hide_bubble()
         if self.desktop is not None:
+            self.desktop.retry_observation = False
             self.desktop.cancel()
 
 
@@ -1139,11 +1166,13 @@ class _DesktopOverlay:
         self.next_notice = now
         self.next_idle_thought = now + uniform(75, 130)
         self.last_idle_thought = ""
+        self._last_sticker = ""
         self.last_local_event: dict[str, float] = {}
         self.journal_writes = deque(maxlen=16)
         self.manual_at: float | None = None
         self.manual_target: WindowTarget | None = None
         self.menu_target: WindowTarget | None = None
+        self.retry_observation = False
         self.thought: tk.Toplevel | None = None
         self.expires_at = 0.0
         self.manager: tk.Toplevel | None = None
@@ -1199,12 +1228,14 @@ class _DesktopOverlay:
         self.menu_target = desktop_screensense.foreground_target()
         self.cancel()
 
-    def observe_now(self) -> None:
+    def observe_now(self, *, retry: bool = False) -> None:
+        target = desktop_screensense.foreground_target() if retry else self.menu_target
         self.cancel()
         self.pet._hide_bubble()
-        self.manual_target, self.menu_target = self.menu_target, None
+        self.manual_target, self.menu_target = target, None
+        self.retry_observation = False
         # Let the native menu finish closing before starting the observation.
-        self.manual_at = monotonic() + 0.6
+        self.manual_at = monotonic() + (0.15 if retry else 0.45)
 
     def _submit(self, kind: str, action, *args, **kwargs) -> None:
         self.job = kind, self.epoch, self.pool.submit(action, *args, **kwargs)
@@ -1248,7 +1279,7 @@ class _DesktopOverlay:
                 self.next_idle_thought = max(self.next_idle_thought, now + 45)
         elif identity is not None and self._idle_thought_ready(now):
             text, mood = _idle_thought(self.pet.status.pet, identity, self.last_idle_thought)
-            self.next_idle_thought = now + uniform(360, 700)
+            self.next_idle_thought = now + uniform(155, 270)
             if self._show_thought(text, mood=mood):
                 self.last_idle_thought = text
                 self._local_event("mood", text, mood=mood, cooldown=0)
@@ -1280,17 +1311,23 @@ class _DesktopOverlay:
             elif self._ready():
                 if self.manual_at is not None and now >= self.manual_at:
                     self.manual_at = None
+                    if self.manual_target is None:
+                        self.manual_target = desktop_screensense.foreground_target()
                     if self.manual_target is not None:
                         self._submit("manual", self.controller.observe, force=True, target=self.manual_target)
                     else:
-                        self._show_thought("没读到要观察的窗口，先切回那个软件，再点一次我。")
-                elif self.manual_at is None and now >= self.next_notice:
-                    self.next_notice = now + 1.5
-                    self._submit("journal", self._read_notice, self._idle_thought_ready(now))
+                        self._offer_observation_retry()
                 elif self.manual_at is None and now >= self.next_check:
                     self.next_check = now + 4
                     self._submit("observe", self.controller.observe)
+                elif self.manual_at is None and now >= self.next_notice:
+                    self.next_notice = now + 1.5
+                    self._submit("journal", self._read_notice, self._idle_thought_ready(now))
         self.root.after(200, self._tick)
+
+    def _offer_observation_retry(self, text: str = "") -> None:
+        self.retry_observation = True
+        self._show_thought(text or "切回想让我看的窗口，再点我一下。我会接着看。")
 
     def _complete(self, kind: str, future: Future, now: float) -> None:
         try:
@@ -1302,9 +1339,10 @@ class _DesktopOverlay:
             target, self.manual_target = self.manual_target, None
             if target is None or not desktop_screensense.target_is_current(target):
                 result = None
-        elif (kind == "observe" and result is not None and result.source_window
-              and not desktop_screensense.window_is_current(result.source_window)):
-            result = None
+        elif kind == "observe":
+            self.next_check = max(self.next_check, now + 2)
+            if result is not None and result.source_window and not desktop_screensense.window_is_current(result.source_window):
+                result = None
         if kind == "catalog":
             self._populate_manager(result)
         elif kind == "journal":
@@ -1318,13 +1356,13 @@ class _DesktopOverlay:
                 self._show_thought(result)
             else:
                 self._hide_thought()
+        elif kind == "manual" and self._ready() and (result is None or result.retryable is True):
+            self._offer_observation_retry(result.text if result else "")
         elif self._ready() and result is not None:
             wants_launch = kind == "observe" and bool(result.app_id)
             shown = self._show_thought(result.text, cancellable=wants_launch)
             if wants_launch and shown:
                 self.intent = (result, now + 2.2)
-        elif kind == "manual" and self._ready():
-            self._show_thought("没读到当前窗口，切回要看的软件再试试。")
 
     def _show_thought(self, text: str, *, cancellable: bool = False, url: str = "", mood: str = "") -> bool:
         from win32con import GWL_EXSTYLE, WS_EX_NOACTIVATE
@@ -1336,7 +1374,7 @@ class _DesktopOverlay:
         if not text:
             return False
         self.pet._finish_travel(monotonic())
-        popup = tk.Toplevel(self.root, bg=_PANEL, highlightbackground=_PANEL_EDGE, highlightthickness=1)
+        popup = tk.Toplevel(self.root, bg=_PANEL, highlightthickness=0, borderwidth=0)
         popup.withdraw()
         popup.overrideredirect(True)
         popup.attributes("-toolwindow", True)
@@ -1344,7 +1382,7 @@ class _DesktopOverlay:
         popup.bind("<Button-1>", lambda _event: self.cancel())
         if mood:
             self._add_thought_sticker(popup, mood)
-        tk.Label(popup, text=text, bg=_PANEL, fg=_TEXT, font=(_FONT, 10), padx=11, pady=7,
+        tk.Label(popup, text=text, bg=_PANEL, fg=_TEXT, font=(_FONT, 10), padx=15, pady=10,
                  wraplength=236, justify="left").pack()
         if url:
             button = tk.Button(popup, text="打开 B 站作品 ↗", command=lambda: self._open_thought_link(url),
@@ -1372,26 +1410,52 @@ class _DesktopOverlay:
             y = max(top + 4, min(bottom - height - 4, pet_y + self.pet.HEIGHT + 4))
         popup.deiconify()
         _place(popup, x, y)
+        popup.update_idletasks()
+        _round_bubble(popup)
         self.thought = popup
         self.expires_at = monotonic() + (10 if url else 8 if cancellable else 6)
         return True
 
     def _add_thought_sticker(self, popup: tk.Toplevel, mood: str) -> None:
-        from .stickers import sticker_for
+        from PIL import ImageSequence
+        from .stickers import choose_sticker
 
-        data = sticker_for(self.host, mood)
-        if not data:
+        selected = choose_sticker(self.host, mood, previous=self._last_sticker, animated=True)
+        if not selected:
             return
+        image_id, data = selected
+        frames = []
         try:
             with self.pet.image_module.open(BytesIO(data)) as sticker:
-                frame = sticker.convert("RGBA")
-                frame.thumbnail((82, 82), self.pet.image_module.Resampling.LANCZOS)
-            photo = self.pet.photo_module.PhotoImage(frame, master=popup)
+                if sticker.width > 384 or sticker.height > 384 or getattr(sticker, "n_frames", 1) > 60:
+                    return
+                for source in ImageSequence.Iterator(sticker):
+                    frame = source.convert("RGBA")
+                    frame.thumbnail((118, 118), self.pet.image_module.Resampling.LANCZOS)
+                    photo = self.pet.photo_module.PhotoImage(frame, master=popup)
+                    delay = max(40, min(500, source.info.get("duration", 100)))
+                    frames.append((photo, delay))
         except (OSError, ValueError):
             return
-        label = tk.Label(popup, image=photo, bg=_PANEL, borderwidth=0)
-        label.image = photo
-        label.pack(pady=(7, 0))
+        self._last_sticker = image_id
+        label = tk.Label(popup, image=frames[0][0], bg=_PANEL, borderwidth=0)
+        label.frames = frames
+        label.pack(padx=13, pady=(10, 0))
+        if len(frames) > 1:
+            token = None
+
+            def animate(index: int) -> None:
+                nonlocal token
+                photo, delay = frames[index]
+                label.configure(image=photo)
+                token = label.after(delay, animate, (index + 1) % len(frames))
+
+            def cancel_frame(_event) -> None:
+                if token:
+                    label.after_cancel(token)
+
+            label.bind("<Destroy>", cancel_frame)
+            animate(0)
 
     def _open_thought_link(self, url: str) -> None:
         if url := _thought_link(url):

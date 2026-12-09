@@ -27,7 +27,7 @@ class DesktopInteractionTests(unittest.TestCase):
         self.assertEqual(dragon.settings()["allowed_apps"], ["paint", "notepad"])
 
     def test_stable_window_leads_to_intent_then_revalidated_launch(self):
-        window = SimpleNamespace(app="notepad.exe", title="桌面笔记", text="验算 24 + 39", window_id=123)
+        window = SimpleNamespace(app="notepad.exe", title="桌面笔记", text="验算 24 + 39", window_id=123, text_origin="ocr")
         fish = self.controller()
         with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window) as observe,
               patch.object(interaction.desktop_screensense, "window_is_current", return_value=True) as current,
@@ -56,7 +56,7 @@ class DesktopInteractionTests(unittest.TestCase):
             launch.assert_called_once()
 
     def test_sensitive_title_and_date_do_not_trigger_launch(self):
-        window = SimpleNamespace(app="browser.exe", title="请输入密码", text="24 + 39", window_id=123)
+        window = SimpleNamespace(app="browser.exe", title="请输入密码", text="24 + 39", window_id=123, text_origin="uia")
         fish = self.controller()
         with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
               patch.object(interaction.desktop_screensense, "window_is_current", return_value=True),
@@ -95,7 +95,7 @@ class DesktopInteractionTests(unittest.TestCase):
 
     def test_reactions_answer_from_visible_evidence_and_skip_generic_changes(self):
         fish = self.controller()
-        window = SimpleNamespace(app="code.exe", title="工作台", text="项目列表\n工具栏", window_id=123)
+        window = SimpleNamespace(app="code.exe", title="工作台", text="项目列表\n工具栏", window_id=123, text_origin="ocr")
         with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
               patch.object(interaction.desktop_screensense, "window_is_current", return_value=True),
               patch.object(interaction.time, "monotonic") as clock):
@@ -104,26 +104,56 @@ class DesktopInteractionTests(unittest.TestCase):
             clock.return_value = 30
             self.assertIsNone(fish.observe())
             manual = fish.observe(force=True)
-            self.assertIn("项目列表", manual.text)
+            self.assertIn("工作台", manual.text)
+            self.assertNotIn("项目列表", manual.text)
+            self.assertTrue(manual.retryable)
             self.assertIsNone(manual.app_id)
             window.text = "窗口试验\nValueError: invalid test item"
             self.assertIsNone(fish.observe())
             clock.return_value = 35
             seen = fish.observe()
-            self.assertIn("ValueError: invalid test item", seen.text)
+            self.assertIn("ValueError", seen.text)
+            self.assertNotIn("invalid test item", seen.text)
             self.assertIn("报错", seen.text)
             self.assertIsNone(seen.app_id)
             self.assertEqual(seen.source_window, 123)
 
     def test_bilibili_tab_title_and_manual_title_survive_an_empty_client(self):
         title = "手绘动画里角色怎么落脚_哔哩哔哩_bilibili - Microsoft Edge"
-        window = SimpleNamespace(app="msedge.exe", title=title, text="", window_id=123)
+        window = SimpleNamespace(app="msedge.exe", title=title, text="", window_id=123, text_origin="title")
         fish = self.controller()
         with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
               patch.object(interaction.desktop_screensense, "window_is_current", return_value=True)):
             self.assertIn("手绘动画里角色怎么落脚", fish.observe(force=True).text)
             window.title = "桌面识屏窗口"
             self.assertIn("桌面识屏窗口", fish.observe(force=True).text)
+
+    def test_noisy_chat_prose_is_not_mistaken_for_terminal_output(self):
+        prose = "已史新你电脑上的大鱼，00\n后台仍在线。项测试通过，改动已推送到\n私有伧底。0\n薏看提交"
+        for app in ("codex.exe", "code.exe", "msedge.exe"):
+            self.assertIsNone(interaction._reflection(prose, "工作台", app, manual=False, text_origin="ocr"))
+        for app in ("codex.exe", "msedge.exe"):
+            self.assertIsNone(interaction._reflection("Ran 8 tests in 0.03s\nOK", "工作台", app,
+                                                      manual=False, text_origin="ocr"))
+        result = interaction._reflection("Ra n 8 tests in 0 . 03S\nOK", "Terminal", "windowsterminal.exe",
+                                         manual=False, text_origin="ocr")
+        self.assertIn("8 个测试", result[1])
+        self.assertIn("都通过", result[1])
+        self.assertNotIn("失败", result[1])
+
+    def test_automatic_reaction_uses_exact_window_title_and_does_not_repeat(self):
+        window = SimpleNamespace(app="msedge.exe", title="角色动作参考教程 - Microsoft Edge", text="",
+                                 window_id=123, text_origin="title")
+        fish = self.controller()
+        with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
+              patch.object(interaction.desktop_screensense, "window_is_current", return_value=True),
+              patch.object(interaction.time, "monotonic") as clock):
+            clock.return_value = 20
+            self.assertIsNone(fish.observe())
+            clock.return_value = 25
+            self.assertIn("角色动作参考教程", fish.observe().text)
+            clock.return_value = 500
+            self.assertIsNone(fish.observe())
 
 
 if __name__ == "__main__":

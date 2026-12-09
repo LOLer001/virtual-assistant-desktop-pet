@@ -4,7 +4,7 @@
 
 蓝色大肥鱼桌宠 V2.0.4 的透明图集及原生动作由 YunYueSama 创作。本项目使用 [`codex-deepseek-pet` 的 `f39d905`](https://github.com/YunYueSama/codex-deepseek-pet/tree/f39d905e356e21362c0584cde59271c67fb40baa)，按原 `manifest.v4.json` 的时长和顺序播放原生动作。桌面移动参考了该项目的 `packages/core/walk.cjs`。
 
-本插件的[散步图集](dafeiyu/walk-cycle.webp)和[小跑图集](dafeiyu/run-cycle.webp)分别包含八个透明帧。使用 ImageGen 按原角色比例修订。提示词要求保留侧脸和服装，画出左右臂反向摆动、近侧手臂向前屈肘、散步时落地换脚和小跑时的腾空帧。向左播放时镜像。[Preston Blair 的走跑动作参考](https://eclass.aegean.gr/modules/document/file.php/511154/Animation%20Books/Animation%20by%20Preston%20Blair.pdf#page=27)
+本插件的[散步图集](dafeiyu/walk-cycle.webp)和[小跑图集](dafeiyu/run-cycle.webp)分别包含八个透明帧。使用 ImageGen 按原角色比例修订。散步时手臂放松交替摆动，后摆的手收在髋旁。小跑时前臂屈肘，后摆的手收在腰旁。向左播放时镜像。[Preston Blair 的走跑动作参考](https://eclass.aegean.gr/modules/document/file.php/511154/Animation%20Books/Animation%20by%20Preston%20Blair.pdf#page=27)、[人走路时的摆臂实验](https://pmc.ncbi.nlm.nih.gov/articles/PMC2817299/)
 
 [步态标定](dafeiyu/gait.json)沿用上述帧图姿势，按触地、下沉、经过和蹬离校准帧时长、脚底高度与桌面位移。小跑增加腾空和落地的高度差，走跑都在落地承重时结束。[Richard Williams 的步态参考](https://animation.monmouth.edu/instruct/animation/walk-cycle/)、[Jason Martinsen 的跑步演示](https://www.animationmentor.com/blog/animating-dynamic-run-cycles/)
 
@@ -16,4 +16,15 @@
 
 ## 表情图
 
-两只助手的开心、好奇、害羞、难过、得意和困倦表情图，均从各自图集抽取一张透明帧，裁切后居中放入 192 × 192 画布。所用图集和署名见上方。[表情图抽帧方式参考](https://github.com/CactusIsland/dafeiyu)
+两只助手的 QQ 表情图各有 12 类，每类两张。表情图从各自图集抽透明帧，加上情绪装饰和短句后输出为 192 × 192 PNG。所用图集和署名见上方。[表情图抽帧方式参考](https://github.com/CactusIsland/dafeiyu)
+
+桌面气泡还会轮换播放六个来自大肥鱼和 GPT 娘表情套组的原版 GIF，原文件保留不改，由可以叫我云大人（雾雪）创作。大肥鱼造型参考 ZipZipPipe、上善无形，GPT 娘造型参考 ZipZipPipe。这六个 GIF 按原包说明在保留原作者链接、网站的条件下作非商业分享。 [作者的 B 站主页](https://space.bilibili.com/103739) · [作者网站 kiriyuki.com](https://kiriyuki.com) · [B 站发布视频](https://www.bilibili.com/video/BV13xnt6QE6s/) · [上游表情授权说明](https://github.com/Loping151/dsh-nekowhale-stickers/blob/main/LICENSE-ASSETS)
+
+| 文件 | 原作 |
+| --- | --- |
+| fish-stamp.gif | 大肥鱼 / 12N01 猫刻章 |
+| fish-surprised.gif | 大肥鱼 / 13N07 猫儿这个惊讶 |
+| fish-bashful.gif | 大肥鱼 / 12N11 害羞 |
+| duo-heart.gif | 大肥鱼和 GPT 娘 / TT02 比心 |
+| duo-sparklers.gif | 大肥鱼和 GPT 娘 / TT06 仙女棒 |
+| duo-doubt.gif | 大肥鱼和 GPT 娘 / TT12 好人 |

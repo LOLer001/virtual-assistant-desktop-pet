@@ -301,6 +301,7 @@ class DesktopNoticeTests(unittest.TestCase):
         self.desktop.manual_at = None
         self.desktop.manual_target = None
         self.desktop.menu_target = None
+        self.desktop.retry_observation = False
         self.desktop.pet = Mock()
         self.desktop.job = None
         self.desktop.closed = False
@@ -367,10 +368,37 @@ class DesktopNoticeTests(unittest.TestCase):
               patch("desktop_pet.overlay.desktop_screensense.foreground_target", return_value=None)):
             self.desktop.prepare_menu()
             self.desktop.observe_now()
-        with patch("desktop_pet.overlay.monotonic", return_value=101):
+        with (patch("desktop_pet.overlay.monotonic", return_value=101),
+              patch("desktop_pet.overlay.desktop_screensense.foreground_target", return_value=None)):
             self.desktop._tick()
         self.desktop._submit.assert_not_called()
         self.desktop._show_thought.assert_called_once()
+        self.assertTrue(self.desktop.retry_observation)
+
+    def test_click_after_failed_observation_retargets_instead_of_showing_status(self):
+        overlay = PetOverlay.__new__(PetOverlay)
+        overlay.desktop = self.desktop
+        overlay.bubble = None
+        overlay.dragged = False
+        overlay._show_bubble = Mock()
+        self.desktop.retry_observation = True
+        self.desktop.thought = None
+        target = Mock()
+        with (patch("desktop_pet.overlay.desktop_screensense.foreground_target", return_value=target),
+              patch("desktop_pet.overlay.monotonic", return_value=101)):
+            overlay._release(None)
+        with patch("desktop_pet.overlay.monotonic", return_value=102):
+            self.desktop._tick()
+        overlay._show_bubble.assert_not_called()
+        self.desktop._submit.assert_called_once_with("manual", self.desktop.controller.observe, force=True, target=target)
+
+    def test_auto_observation_runs_when_both_observation_and_journal_are_due(self):
+        self.desktop.thought = None
+        self.desktop.next_check = 100
+        self.desktop.next_notice = 100
+        with patch("desktop_pet.overlay.monotonic", return_value=101):
+            self.desktop._tick()
+        self.desktop._submit.assert_called_once_with("observe", self.desktop.controller.observe)
 
     def test_bilibili_thought_carries_its_verified_link_and_own_mood(self):
         self.desktop.thought = None

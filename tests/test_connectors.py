@@ -223,3 +223,53 @@ class BilibiliConnectorTests(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0]["message"], "Interesting explanation. @user_test ")
         self.assertEqual(json.loads(posts[0]["at_name_to_mid"]), {"user_test": 44})
+
+    def test_only_paired_replies_to_confirmed_comments_are_dispatched(self):
+        bvid = "BV12345678AB"
+        original = {"business_id": 1, "type": "reply", "subject_id": 77, "root_id": 42,
+                    "source_id": 54, "target_id": 42, "title": "音高实验",
+                    "source_content": "回复 @自己的测试号 : 用了哪种声库？",
+                    "root_reply_content": "这个尾音挺明显。 @配对账号 "}
+        known = {42: (bvid, 42), 63: (bvid, 42)}
+        cookies = {"DedeUserID": "22", "SESSDATA": "simulated-session", "bili_jct": "local-fixture"}
+        requests = []
+
+        def notice(uid, when, **changes):
+            return {"user": {"mid": uid}, "reply_time": when, "item": {**original, **changes}}
+
+        def response(origin, path, **kwargs):
+            self.assertEqual(origin, connectors._API)
+            requests.append((path, kwargs))
+            if path == connectors._VIDEO:
+                return {"code": 0, "data": {"aid": 77, "bvid": bvid}}
+            if path == connectors._COMMENT:
+                return {"code": 0, "data": {"rpid": 65}}
+            if "id" not in kwargs["params"]:
+                return {"code": 0, "data": {"cursor": {"is_end": False, "id": 5, "time": 151}, "items": [
+                    notice(43, 155, source_id=57), notice(44, 154, target_id=58),
+                    notice(44, 153, root_id=89), notice(44, 152, business_id=11),
+                    notice(44, 151, source_content="密码：fixture-password"),
+                ]}}
+            self.assertEqual(kwargs["params"]["reply_time"], 151)
+            return {"code": 0, "data": {"cursor": {"is_end": True}, "items": [
+                notice(44, 147), notice(44, 149, source_id=59, target_id=63), notice(44, 100, source_id=88),
+            ]}}
+
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat", 44)
+            with (patch.object(client, "_cookies", return_value=cookies),
+                  patch.object(connectors, "_verified_login", return_value={"mid": 22}),
+                  patch.object(connectors, "_signed", return_value={}),
+                  patch.object(connectors, "_http", side_effect=response)):
+                replies = client.paired_replies(known, since=130)
+                self.assertEqual([(entry.incoming, entry.target) for entry in replies], [(54, 42), (59, 63)])
+                self.assertEqual(replies[0].message, "用了哪种声库？")
+                self.assertEqual(replies[0].previous_comment, "这个尾音挺明显。")
+                self.assertEqual(client.reply_comment(replies[-1], "这段听着像同一家声库。"), 65)
+                with self.assertRaises(connectors.BilibiliError):
+                    client.reply_comment(replies[-1], "这段听着像同一家声库。")
+
+        posts = [params["form"] for path, params in requests if path == connectors._COMMENT]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual({key: posts[0][key] for key in ("root", "parent", "at_name_to_mid")},
+                         {"root": 42, "parent": 59, "at_name_to_mid": "{}"})

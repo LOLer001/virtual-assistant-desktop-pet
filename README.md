@@ -29,7 +29,7 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 
 - 将命令的宿主参数改成 <code>codex</code>，即可配置白龙娘。Codex 用 OpenAI API Key，DeepSeek Harness 用 DeepSeek API Key。两者都可指定所用模型。
 - 在 NapCatQQ 的 WebUI 登录机器人 QQ，开启 OneBot 11 正向 WebSocket，并设置访问令牌。插件配置中填本机 WebSocket 地址、机器人 QQ 和你用来跟她私聊的另一个 QQ。只有已配对的好友私聊进入助手。
-- B 站扫码由手机 App 确认。浏览支持公开视频。要允许机器人主动发公开评论，请在本机配置中开启。要允许她 @ 自己的 B 站账号，填该账号的数字 UID。
+- B 站扫码由手机 App 确认。浏览支持公开视频。要允许机器人主动发公开评论，请在本机配置中开启。填上自己 B 站账号的数字 UID 后，她也会留意这个账号在自己已发布评论下的回复，并在原楼里接话。公开评论是否另加 @ 由提及开关控制。
 - <code>start</code> 同时启动后台和桌宠。桌宠可拖动，点击查看当前状态、正在看的作品标题和链接，右键关闭浮窗。<code>stop</code> 结束后台服务。
 - <code>demo</code> 打开桌宠预览。<code>status</code> 查看当前状态。后台写入的活动来自实际 QQ 回复、查资料、浏览、分享、评论和新闻整理。
 
@@ -37,7 +37,7 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 
 ### 桌面互动
 
-Windows 上的大肥鱼和白龙娘可以观察当前前台窗口里的文字，针对读到的具体内容在头顶冒泡。自动观察遇到无法识别的内容会保持安静。两只共用桌面互动设置，右键「桌面互动」可暂停观察、手动阅读打开菜单前的窗口、启停自动打开应用或选择应用范围。
+Windows 上的大肥鱼和白龙娘会偶尔留意当前前台窗口，认出作品标题、文档或明确的工作内容时才在头顶冒泡。两只共用桌面互动设置。右键「桌面互动」可暂停观察、手动阅读打开菜单前的窗口、启停自动打开应用或选择应用范围。如果手动观察提示重试，先切回想观察的窗口，再单击桌宠即可。手动读取会优先使用窗口提供的可见文字。
 
 默认应用范围是「仅计算器」。可以改为「指定白名单」或「所有桌面应用」，范围以 Windows 已登记且可直接启动的本地桌面应用为准。计算器只响应受支持的编辑窗口中的明确计算请求，例如独立一行「验算 24 + 39」。桌宠会先在头顶提示，打开前再次核对当前窗口和原请求，点击桌宠可取消。识屏截图和窗口原文保留在本机。跨渠道记忆保存实际活动和经过筛选的内容。[ScreenSense](https://github.com/marx-otto/dafeiyu-dsh-plugins)、[Microsoft UFO²](https://github.com/microsoft/UFO)
 

@@ -5,6 +5,7 @@ from base64 import b64encode
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import closing, suppress
+from dataclasses import dataclass, field
 from hashlib import md5, sha256
 from html import unescape
 from http.cookiejar import CookieJar
@@ -30,6 +31,7 @@ from websockets.exceptions import WebSocketException
 from websockets.uri import parse_uri
 
 from .stickers import STICKER_LIMIT, STICKER_SIZE
+from .workflows import safe_public_line
 
 
 logger = logging.getLogger(__name__)
@@ -47,9 +49,10 @@ _FEED = "/x/web-interface/wbi/index/top/feed/rcmd"
 _PLAYER = "/x/player/wbi/v2"
 _CARD = "/x/web-interface/card"
 _COMMENT = "/x/v2/reply/add"
+_REPLY_NOTICES = "/x/msgfeed/reply"
 _QR_GENERATE = "/x/passport-login/web/qrcode/generate"
 _QR_POLL = "/x/passport-login/web/qrcode/poll"
-_PUBLIC_PATHS = {_NAV, _VIDEO, _SEARCH, _POPULAR, _FEED, _PLAYER, _CARD, _COMMENT}
+_PUBLIC_PATHS = {_NAV, _VIDEO, _SEARCH, _POPULAR, _FEED, _PLAYER, _CARD, _COMMENT, _REPLY_NOTICES}
 _SUBTITLE_HOSTS = {"aisubtitle.hdslb.com", "subtitle.hdslb.com", "aisubtitle.bilibili.com"}
 _COOKIE_NAMES = {"SESSDATA", "bili_jct", "DedeUserID"}
 _OPTIONAL_COOKIES = {"DedeUserID__ckMd5", "buvid3", "buvid4"}
@@ -75,6 +78,23 @@ _PRIVATE_VALUE = re.compile(
     r"|\b(?:secret|token|password|api[\s_-]*key|sessdata|bearer|sk[-_a-z0-9]+)\b",
     re.I,
 )
+_REPLY_PREFIX = re.compile(r"^回复\s*[@＠][^\s@＠]{1,40}\s*[:：]\s*")
+_INLINE_MENTION = re.compile(r"(?:^|\s+)[@＠][^\s@＠]{1,40}(?=\s|$)")
+
+
+@dataclass(frozen=True, slots=True)
+class BiliCommentReply:
+    bvid: str
+    aid: int
+    root: int
+    target: int
+    incoming: int
+    account: int
+    received_at: int
+    title: str = field(repr=False)
+    first_comment: str = field(repr=False)
+    previous_comment: str = field(repr=False)
+    message: str = field(repr=False)
 
 
 class ConnectorError(RuntimeError):
@@ -469,6 +489,13 @@ def _clean(text: object, limit: int) -> str:
     return " ".join(text.split())[:limit]
 
 
+def _reply_text(value: object, limit: int) -> str:
+    text = _INLINE_MENTION.sub(" ", _REPLY_PREFIX.sub("", _clean(value, 800))).strip()
+    if not text or _PRIVATE_VALUE.search(normalize("NFKC", text)):
+        return ""
+    return safe_public_line(text[:limit], limit)
+
+
 def _public_video(bvid: str, metadata: dict) -> dict | None:
     title = _clean(metadata.get("title"), 160)
     if metadata.get("bvid") != bvid or not title:
@@ -526,7 +553,7 @@ def _topic_matches(item: dict, topic: str, metadata: dict) -> bool:
 
 
 class BiliClient:
-    """Read verified public videos and publish a comment once per work and account."""
+    """Read verified videos and handle public comments for the configured account pair."""
 
     def __init__(self, session_path: str | Path, mention_uid: int | str | None = None) -> None:
         self.session_path = Path(session_path)
@@ -631,14 +658,71 @@ class BiliClient:
                 break
         return result
 
-    def comment(self, item: dict, text: str, *, mention: bool = False) -> int:
-        bvid = item.get("id")
-        if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or item.get("url") != f"{_PUBLIC_BASE}/video/{bvid}":
-            raise ValueError("Bilibili comments require a verified canonical video.")
+    def paired_replies(self, owned: dict[int, tuple[str, int]], *, since: int) -> list[BiliCommentReply]:
+        """Read recent replies to known comments by the configured Bilibili peer."""
+        if not owned or self.mention_uid is None or not (cookies := self._cookies()):
+            return []
+        account = _account(cookies["DedeUserID"])
+        if account is None or account == self.mention_uid:
+            return []
+        headers = _cookie_header(cookies)
+        params = {"platform": "web", "mobi_app": "web"}
+        cursor_seen = None
+        found = {}
+        for _ in range(3):
+            data = _bili_data(_http(_API, _REPLY_NOTICES, params=params, headers=headers))
+            notices = data.get("items")
+            if not isinstance(notices, list):
+                break
+            for notice in notices:
+                if not isinstance(notice, dict):
+                    continue
+                author, item = notice.get("user"), notice.get("item")
+                when = _account(notice.get("reply_time"))
+                if (when is None or when < since or not isinstance(author, dict)
+                        or _account(author.get("mid")) != self.mention_uid or not isinstance(item, dict)
+                        or item.get("type") != "reply" or item.get("business_id") != 1
+                        or item.get("hide_reply_button")):
+                    continue
+                incoming = _account(item.get("source_id"))
+                target = _account(item.get("target_id"))
+                root = _account(item.get("root_id"))
+                aid = _account(item.get("subject_id"))
+                match = owned.get(target)
+                if not incoming or not root or not aid or not match or match[1] != root or incoming == target:
+                    continue
+                bvid = match[0]
+                if not _BV.fullmatch(bvid) or not (message := _reply_text(item.get("source_content"), 200)):
+                    continue
+                first = _reply_text(item.get("root_reply_content"), 125)
+                previous = _reply_text(item.get("target_reply_content"), 125)
+                found[incoming] = BiliCommentReply(
+                    bvid, aid, root, target, incoming, account, when,
+                    _reply_text(item.get("title"), 120), first, previous or first, message,
+                )
+            cursor = data.get("cursor")
+            if not isinstance(cursor, dict) or cursor.get("is_end") is not False:
+                break
+            next_id, next_time = _account(cursor.get("id")), _account(cursor.get("time"))
+            if not next_id or not next_time or next_time < since or (next_id, next_time) == cursor_seen:
+                break
+            cursor_seen = next_id, next_time
+            params = {**params, "id": next_id, "reply_time": next_time}
+        return sorted(found.values(), key=lambda reply: (reply.received_at, reply.incoming))
+
+    @staticmethod
+    def _validate_comment(text: str) -> str:
         if not isinstance(text, str) or not 2 < len(text.strip()) <= 240 or _PRIVATE_VALUE.search(normalize("NFKC", text)):
             raise ValueError("The comment must be short public text without recipient or credential details.")
         if any(ord(char) < 32 or ord(char) == 127 for char in text):
             raise ValueError("The comment contains unsupported control characters.")
+        return text.strip()
+
+    def comment(self, item: dict, text: str, *, mention: bool = False) -> int:
+        bvid = item.get("id")
+        if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or item.get("url") != f"{_PUBLIC_BASE}/video/{bvid}":
+            raise ValueError("Bilibili comments require a verified canonical video.")
+        text = self._validate_comment(text)
         cookies = self._cookies()
         if not cookies:
             raise BilibiliError("Bilibili QR login is required to comment.")
@@ -649,7 +733,7 @@ class BiliClient:
         if video.get("bvid") != bvid or aid is None:
             raise BilibiliError("Bilibili did not confirm the comment target.")
         body = {
-            "oid": aid, "type": 1, "message": text.strip(), "plat": 1, "gaia_source": "main_web",
+            "oid": aid, "type": 1, "message": text, "plat": 1, "gaia_source": "main_web",
             "csrf": cookies["bili_jct"], "at_name_to_mid": "{}",
         }
         if mention:
@@ -664,13 +748,32 @@ class BiliClient:
                 raise BilibiliError("Bilibili returned an unsupported mention name.")
             body["message"] += f" @{nickname} "
             body["at_name_to_mid"] = json.dumps({nickname: self.mention_uid}, ensure_ascii=False)
+        return self._post_comment(cookies, identity, bvid, body)
+
+    def reply_comment(self, reply: BiliCommentReply, text: str) -> int:
+        text = self._validate_comment(text)
+        cookies = self._cookies()
+        if not cookies or _account(cookies["DedeUserID"]) != reply.account:
+            raise BilibiliError("The Bilibili reply belongs to a different login.")
+        identity = _verified_login(cookies)
+        headers = _cookie_header(cookies)
+        video = _bili_data(_http(_API, _VIDEO, params={"bvid": reply.bvid}, headers=headers))
+        if video.get("bvid") != reply.bvid or _account(video.get("aid")) != reply.aid:
+            raise BilibiliError("Bilibili did not confirm the reply target.")
+        body = {
+            "oid": reply.aid, "type": 1, "message": text, "plat": 1, "gaia_source": "main_web",
+            "csrf": cookies["bili_jct"], "at_name_to_mid": "{}", "root": reply.root, "parent": reply.incoming,
+        }
+        return self._post_comment(cookies, identity, reply.bvid, body, parent=reply.incoming)
+
+    def _post_comment(self, cookies: dict, identity: dict, bvid: str, body: dict, *, parent: int | None = None) -> int:
         session_id = sha256(cookies["SESSDATA"].encode()).hexdigest()
-        self._reserve_comment(cookies["DedeUserID"], session_id, bvid)
+        self._reserve_comment(cookies["DedeUserID"], session_id, bvid, parent=parent)
         try:
             result = _bili_data(_http(
                 _API, _COMMENT, params=_signed(identity, {}), form=body,
                 headers={
-                    **headers, "Origin": _PUBLIC_BASE, "Referer": f"{_PUBLIC_BASE}/video/{bvid}",
+                    **_cookie_header(cookies), "Origin": _PUBLIC_BASE, "Referer": f"{_PUBLIC_BASE}/video/{bvid}",
                     "X-CSRF-Token": cookies["bili_jct"],
                 },
             ))
@@ -686,15 +789,20 @@ class BiliClient:
             raise DeliveryUncertain("Bilibili did not confirm the posted comment ID.")
         return rpid
 
-    def _reserve_comment(self, user_id: str, session_id: str, bvid: str) -> None:
+    def _reserve_comment(self, user_id: str, session_id: str, bvid: str, *, parent: int | None = None) -> None:
         with closing(sqlite3.connect(self.session_path.parent / "bilibili-actions.sqlite3")) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS paused (session TEXT PRIMARY KEY)")
-            db.execute("CREATE TABLE IF NOT EXISTS comment_attempts (uid TEXT, bvid TEXT, PRIMARY KEY (uid, bvid))")
             if db.execute("SELECT 1 FROM paused WHERE session = ?", (session_id,)).fetchone():
                 raise BilibiliError("Bilibili paused comments for this login. Sign in again to resume.")
-            if db.execute("INSERT OR IGNORE INTO comment_attempts VALUES (?, ?)", (user_id, bvid)).rowcount != 1:
-                raise BilibiliError("A comment was already attempted on this work. Check Bilibili before reposting.")
+            if parent is None:
+                db.execute("CREATE TABLE IF NOT EXISTS comment_attempts (uid TEXT, bvid TEXT, PRIMARY KEY (uid, bvid))")
+                reserved = db.execute("INSERT OR IGNORE INTO comment_attempts VALUES (?, ?)", (user_id, bvid))
+            else:
+                db.execute("CREATE TABLE IF NOT EXISTS reply_attempts (uid TEXT, parent INTEGER, PRIMARY KEY (uid, parent))")
+                reserved = db.execute("INSERT OR IGNORE INTO reply_attempts VALUES (?, ?)", (user_id, parent))
+            if reserved.rowcount != 1:
+                raise BilibiliError("A comment was already attempted on this target. Check Bilibili before reposting.")
 
     def _pause_comments(self, session_id: str) -> None:
         with closing(sqlite3.connect(self.session_path.parent / "bilibili-actions.sqlite3")) as db, db:

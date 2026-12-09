@@ -94,14 +94,15 @@ class ScreenSenseTests(unittest.TestCase):
 
     def test_inaccessible_image_uses_visible_text_from_same_pinned_client(self):
         with (patch.object(screensense, "target_is_current", return_value=True),
-              patch.object(screensense, "_capture_client", return_value=None),
+              patch.object(screensense, "_capture_client", return_value=None) as capture,
               patch.object(screensense, "_read_window_text", return_value="visible paragraph") as read):
             observed = screensense.observe_window(self.target)
         read.assert_called_once_with(self.target, pinned=True)
-        self.assertEqual((observed.window_id, observed.text), (12, "visible paragraph"))
+        capture.assert_not_called()
+        self.assertEqual((observed.window_id, observed.text, observed.text_origin), (12, "visible paragraph", "uia"))
 
     def test_focus_change_during_accessibility_read_discards_text(self):
-        with (patch.object(screensense, "target_is_current", side_effect=[True, True, False]),
+        with (patch.object(screensense, "target_is_current", side_effect=[True, False]),
               patch.object(screensense, "_capture_client", return_value=None),
               patch.object(screensense, "_read_window_text", return_value="other text")):
             self.assertIsNone(screensense.observe_window(self.target))

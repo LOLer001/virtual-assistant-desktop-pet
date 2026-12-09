@@ -59,6 +59,7 @@ class WindowObservation:
     text: str = field(repr=False)
     window_id: int
     fingerprint: str
+    text_origin: str = "ocr"
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,6 +406,14 @@ def observe_window(target: WindowTarget | None = None, *, fresh: bool = False) -
         def still_current() -> bool:
             return target_is_current(target) if pinned else _active_target() == target
 
+        if pinned:
+            visible_text = _read_window_text(target, pinned=True)
+            if not still_current():
+                _cache = None
+                return None
+            if visible_text:
+                fingerprint = blake2s(visible_text.encode("utf-8"), digest_size=8).hexdigest()
+                return WindowObservation(target.app, target.title, visible_text, target.window, fingerprint, "uia")
         shot = _capture_client(target, still_current)
         if not still_current():
             _cache = None
@@ -424,16 +433,16 @@ def observe_window(target: WindowTarget | None = None, *, fresh: bool = False) -
                 _cache = _CachedObservation(target, probe, observed)
                 return observed
         _cache = None
-        visible_text = _read_window_text(target, pinned=pinned)
-        if not still_current():
-            return None
-        if visible_text:
-            fingerprint = blake2s(visible_text.encode("utf-8"), digest_size=8).hexdigest()
-            return WindowObservation(target.app, target.title, visible_text, target.window, fingerprint)
-        if shot is not None:
-            return WindowObservation(target.app, target.title, "", target.window, fingerprint)
-        if pinned and target.title:
-            return WindowObservation(target.app, target.title, "", target.window, "")
+        if not pinned:
+            visible_text = _read_window_text(target, pinned=False)
+            if not still_current():
+                return None
+            if visible_text:
+                fingerprint = blake2s(visible_text.encode("utf-8"), digest_size=8).hexdigest()
+                return WindowObservation(target.app, target.title, visible_text, target.window, fingerprint, "uia")
+        if shot is not None or target.title:
+            return WindowObservation(target.app, target.title, "", target.window,
+                                     fingerprint if shot is not None else "", "title")
         return None
     finally:
         _LOCK.release()

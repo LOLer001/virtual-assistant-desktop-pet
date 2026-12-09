@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import blake2s
 from pathlib import Path
+from random import uniform
 import os
 import re
 import time
@@ -18,7 +20,6 @@ from .settings import read_json, write_json
 _DEFAULT = {"enabled": True, "auto_launch": True, "launch_mode": "calculator", "allowed_apps": []}
 _MODES = {"calculator", "allowlist", "all"}
 _STABLE_SECONDS = 4
-_OBSERVATION_INTERVAL = 35
 _LAUNCH_INTERVAL = 300
 _PRIVATE = re.compile(
     r"密码|口令|验证码|手机号|信用卡|银行卡|登录|身份验证|密钥|访问令牌|剪贴板|"
@@ -35,19 +36,19 @@ _CALC = re.compile(
     rf"(?P<expression>{_NUMBER}\s*[+×÷*/−-]\s*{_NUMBER})(?P<result>\s*=\s*(?P<question>\?)?)?[。?！!]?"
 )
 _BILI_TITLE = re.compile(r"^(.+?)(?:\s*[_|｜–—-]\s*|\s+)哔哩哔哩(?:[_\s]|$)", re.I)
-_SCREEN_REACTIONS = (
-    (re.compile(r"(?:Traceback|\b(?:TypeError|ValueError|RuntimeError|Exception|SyntaxError|PermissionError)\b|错误[:：]|报错[:：])", re.I),
-     "我会先顺着这条报错查是哪一步出了问题。"),
-    (re.compile(r"(?:\bgit (?:diff|status|log|merge)\b|diff --git|合并冲突)", re.I),
-     "像是在对代码改动。我会先挑涉及同一功能的几处一起看。"),
-    (re.compile(r"(?:\b(?:pytest|unittest)\b|\b\d+ (?:passed|failed)\b|测试(?:通过|失败))", re.I),
-     "这是测试输出。失败项对应的第一条错误通常最值得先看。"),
-    (re.compile(r"(?:说明文档|使用教程|操作步骤|安装(?:方法|步骤|指南)|接入指南|配置(?:方法|步骤)|getting started|installation guide)", re.I),
-     "像是一段操作说明。真要动手，我会从环境要求和第一步看起。"),
-    (re.compile(r"(?:标题|正文|大纲|初稿|草稿|待办(?:事项)?|会议纪要)\s*[:：]|待确认|下一步[:：]", re.I),
-     "要是稍后接着做，可以把下一步单独记一行，我每次这样回来看会快一些。"),
-    (re.compile(r"(?:研究发现|实测发现|实验结果|测试结果|对比结果)\s*[:：]|(?:有何区别|有什么区别)[？?]?$"),
-     "我有点想知道这是在什么条件下测出来的，条件不同的话，结论可能会变。"),
+_TERMINALS = {"code.exe", "windowsterminal.exe", "openconsole.exe", "conhost.exe", "powershell.exe", "pwsh.exe", "cmd.exe"}
+_TEST_TOTAL = re.compile(r"ra\s*n (\d{1,5}) tests? in \d+(?:\s*\.\s*\d+)?\s*s", re.I)
+_TEST_FAILURES = re.compile(r"failed \((?:failures|errors)=\d+(?:, (?:failures|errors)=\d+)?\)", re.I)
+_EXCEPTION = re.compile(r"(TypeError|ValueError|RuntimeError|SyntaxError|PermissionError|AssertionError|FileNotFoundError): .+")
+_CHANGES = re.compile(r"(?:diff --git a/\S+ b/\S+|[+]{3} b/\S+)")
+_DOCUMENT_TOOLS = _EDITORS | {"acrord32.exe", "acrobat.exe", "sumatrapdf.exe"}
+_BROWSERS = {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "vivaldi.exe"}
+_DOC_SUBJECTS = (
+    (re.compile(r"待办|任务清单|工作计划|进度安排|检查清单"), "这看起来是张清单。哪件事最需要先弄完？"),
+    (re.compile(r"会议纪要|会议记录|讨论记录"), "会后再翻这份记录时，我会直接找待办和负责人。"),
+    (re.compile(r"教程|使用指南|用户手册|操作说明|安装步骤|配置步骤|getting started", re.I),
+     "如果是第一次跟着做，我会先翻翻它的环境要求。"),
+    (re.compile(r"对比|测评|评测|实测|实验结果|研究报告"), "对比结果我会先看看是不是在同样的条件下测的。"),
 )
 
 
@@ -58,6 +59,7 @@ class DesktopNudge:
     source_window: int = 0
     created_at: float = 0.0
     evidence: str = ""
+    retryable: bool = False
 
 
 def _settings_values(value: dict) -> dict:
@@ -102,27 +104,39 @@ def _other_app_evidence(text: str, label: str) -> str:
     return ""
 
 
-def _reflection(text: str, title: str, source: str, *, manual: bool) -> tuple[str, str] | None:
+def _reflection(text: str, title: str, source: str, *, manual: bool, text_origin: str) -> tuple[str, str] | None:
     if expression := _calculation(text):
         return expression, f"我读到了算式「{expression}」。要是想验算，我可以拿计算器对一下。"
     lines = text.splitlines()
-    for pattern, thought in _SCREEN_REACTIONS:
+    if source in _TERMINALS:
+        failed = next((line for line in lines if _TEST_FAILURES.fullmatch(line)), "")
+        if failed:
+            return failed, "这轮测试跑完了，有没通过的项。先看失败用例的名字，定位起来快一些。"
         for line in lines:
-            if pattern.search(line):
-                return line, f"窗口里这句「{line[:54]}」。{thought}"
-    if source in {"excel.exe", "et.exe"}:
-        heading = next((line for line in lines if re.search(r"合计|汇总|名称|金额|日期|项目|总计", line)), "")
-        if heading:
-            return heading, f"表格里读到了「{heading[:54]}」。如果要对比几项，先看它们是不是同一单位。"
+            if match := _EXCEPTION.fullmatch(line):
+                return line, f"看到一条 {match[1]} 报错。我会先看它从哪一行开始的。"
+        if "OK" in lines:
+            for line in lines:
+                if match := _TEST_TOTAL.fullmatch(line):
+                    return line, f"这轮 {int(match[1])} 个测试跑完了，都通过了。"
+        if changes := next((line for line in lines if _CHANGES.fullmatch(line)), ""):
+            return changes, "看到一份代码差异。我看这种改动时，会先顺着同一个功能的几个文件一起看。"
     if video := _BILI_TITLE.match(title):
         subject = video[1].strip()
         if len(subject) >= 5:
-            return subject, f"你在看「{subject[:52]}」？我有点好奇视频里会怎么讲。"
-    if manual:
-        readable = next((line for line in lines if len(line) >= 5 and any(char.isalpha() for char in line)), "")
-        readable = readable or (lines[0] if lines else "")
+            return subject, f"你在看「{subject[:48]}」？这个选题挺有意思。"
+    if source in _DOCUMENT_TOOLS or source in _BROWSERS:
+        subject = re.sub(r"^[*•]\s*", "", title.split(" - ", 1)[0]).strip()
+        if 5 <= len(subject) <= 96 and not re.search(r"未命名|无标题|新建|新标签页|untitled|new tab", subject, re.I):
+            for pattern, thought in _DOC_SUBJECTS:
+                if pattern.search(subject):
+                    return subject, f"你在看「{subject[:45]}」呀。{thought}"
+            if source in {"excel.exe", "et.exe"} and any(line in {"合计", "汇总", "金额", "总计"} for line in lines):
+                return subject, f"你在看「{subject[:45]}」的汇总。对比几项前，我会先看它们用的是不是同一个单位。"
+    if manual and text_origin == "uia":
+        readable = next((line for line in lines if len(line) >= 18 and re.search(r"[。？！.!?]$", line)), "")
         if readable:
-            return readable, f"我在窗口里读到了「{readable[:65]}」。"
+            return readable, f"我读到这一段「{readable[:58]}」。"
     return None
 
 
@@ -161,7 +175,7 @@ class DesktopInteraction:
         self.guard_path = self.directory / "desktop-launch.lock"
         self._candidate: tuple[int, bytes] | None = None
         self._candidate_since = 0.0
-        self._last_observation: tuple[int, bytes] | None = None
+        self._recent_observations: deque[tuple[int, bytes]] = deque(maxlen=12)
         self._next_observation = 0.0
 
     def settings(self) -> dict:
@@ -217,20 +231,20 @@ class DesktopInteraction:
         if window is None or not (desktop_screensense.target_is_current(target) if target
                                   else desktop_screensense.window_is_current(window.window_id)):
             self._candidate = None
-            return DesktopNudge("我没读到当前窗口。") if force else None
+            return DesktopNudge("我没跟上刚才的窗口。切回去再点我一下，我再看看。", retryable=True) if force else None
         source = window.app.casefold()
         if any(name in source for name in _PRIVATE_APPS) or _PRIVATE.search(window.title):
             self._candidate = None
             return DesktopNudge("这个窗口我先跳过。") if force else None
         text = _usable_text(window.text)
-        reaction = _reflection(text, window.title, source, manual=force)
+        reaction = _reflection(text, window.title, source, manual=force, text_origin=window.text_origin)
         if force:
             if reaction:
                 return DesktopNudge(reaction[1])
             heading = _usable_text(window.title, 56)
             if heading:
-                return DesktopNudge(f"我找到了「{heading}」这个窗口，正文暂时没读到。")
-            return DesktopNudge("我找到了这个窗口，暂时没读到里面的文字。")
+                return DesktopNudge(f"我找到「{heading}」了。里面的文字还认不准，点我一下能再试。", retryable=True)
+            return DesktopNudge("我找到了窗口，里面的文字暂时认不准。点我一下能再试。", retryable=True)
         choice = (self._pick_app(text, source, settings, window.title)
                   if settings["auto_launch"] and time.time() - self._last_launch() >= _LAUNCH_INTERVAL else None)
         if not reaction and not choice:
@@ -241,10 +255,10 @@ class DesktopInteraction:
         if self._candidate != candidate:
             self._candidate, self._candidate_since = candidate, now
             return None
-        if self._last_observation == candidate or now - self._candidate_since < _STABLE_SECONDS:
+        if candidate in self._recent_observations or now - self._candidate_since < _STABLE_SECONDS:
             return None
-        self._last_observation = candidate
-        self._next_observation = now + _OBSERVATION_INTERVAL
+        self._recent_observations.append(candidate)
+        self._next_observation = now + uniform(55, 85)
         if choice:
             app_id, label, detail = choice
             nudge = (f"读到了「{detail}」，我想用计算器核一下。" if app_id == "calculator"

@@ -23,4 +23,4 @@ virtual-assistant-desktop-pet = "desktop_pet.__main__:main"
 packages = ["desktop_pet"]
 
 [tool.setuptools.package-data]
-desktop_pet = ["vendor_*.txt", "assets/*.png", "assets/*.md", "assets/*/*.json", "assets/*/*.webp", "assets/*/*.txt", "assets/*/v4/*.json", "assets/*/v4/*.webp"]
+desktop_pet = ["vendor_*.txt", "assets/*.png", "assets/*.md", "assets/*/*.json", "assets/*/*.webp", "assets/*/*.txt", "assets/*/v4/*.json", "assets/*/v4/*.webp", "assets/stickers/*.gif"]
