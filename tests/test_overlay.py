@@ -202,6 +202,24 @@ class OverlayAnimationTests(unittest.TestCase):
             self.assertEqual(actions["running-right"].ends_ms[-1], 720)
             self.assertEqual(_walk_cycle(folder, 172, Image), {})
 
+    def test_shipped_gaits_have_distinct_ground_contact_and_settle_on_landings(self):
+        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
+        walk = _walk_cycle(folder, 172, Image)["walk-right"]
+        run = _walk_cycle(folder, 172, Image, running=True)["running-right"]
+        walk_feet = [frame.getchannel("A").getbbox()[3] for frame in walk.frames]
+        run_feet = [frame.getchannel("A").getbbox()[3] for frame in run.frames]
+        self.assertLessEqual(max(walk_feet) - min(walk_feet), 1)
+        self.assertEqual(run.gait.airborne, (3, 7))
+        self.assertTrue(all(run_feet[pose] < max(walk_feet) - 10 for pose in run.gait.airborne))
+        for animation, desired in ((walk, 160), (run, 360)):
+            gait = animation.gait
+            stop = gait.stop_after(desired, desired)
+            self.assertIsNotNone(stop)
+            self.assertLessEqual(gait.distance(stop), desired)
+            self.assertIn(animation.index(stop, 1), (1, 5))
+            self.assertAlmostEqual(gait.distance(gait.cycle_seconds * 2), gait.anchors[-1] * 2)
+        self.assertGreater(run.gait.distance(0.8), walk.gait.distance(0.8) * 1.7)
+
     def test_rice_variety_occurs_independently_of_other_idle_actions(self):
         overlay = PetOverlay.__new__(PetOverlay)
         overlay.status = Mock(pet="dafeiyu")
@@ -281,6 +299,9 @@ class DesktopNoticeTests(unittest.TestCase):
         self.desktop._hide_thought = Mock()
         self.desktop.intent = None
         self.desktop.manual_at = None
+        self.desktop.manual_target = None
+        self.desktop.menu_target = None
+        self.desktop.pet = Mock()
         self.desktop.job = None
         self.desktop.closed = False
         self.desktop.manager = None
@@ -291,7 +312,7 @@ class DesktopNoticeTests(unittest.TestCase):
         self.desktop.journal_writes = deque()
         self.desktop.thought = Mock()
         self.desktop.expires_at = 900
-        self.nudge = Mock(text="我想用计算器验算一下。", app_id="calculator")
+        self.nudge = Mock(text="我想用计算器验算一下。", app_id="calculator", source_window=0)
         self.future = Future()
         self.future.set_result(self.nudge)
 
@@ -315,9 +336,41 @@ class DesktopNoticeTests(unittest.TestCase):
         self.desktop._submit.assert_called_once_with("finish", self.desktop._finish_launch, self.nudge)
 
     def test_manual_observation_never_turns_into_a_launch(self):
-        self.desktop._complete("manual", self.future, 100)
+        self.desktop.manual_target = Mock()
+        with patch("desktop_pet.overlay.desktop_screensense.target_is_current", return_value=True):
+            self.desktop._complete("manual", self.future, 100)
         self.assertIsNone(self.desktop.intent)
         self.desktop._show_thought.assert_called_once_with(self.nudge.text, cancellable=False)
+
+    def test_pending_automatic_bubble_disappears_on_window_switch(self):
+        self.nudge.source_window = 34
+        with patch("desktop_pet.overlay.desktop_screensense.window_is_current", return_value=False):
+            self.desktop._complete("observe", self.future, 100)
+        self.desktop._show_thought.assert_not_called()
+        self.assertIsNone(self.desktop.intent)
+
+    def test_context_menu_pins_the_preceding_foreground_window(self):
+        app = Mock()
+        self.desktop.thought = None
+        with (patch("desktop_pet.overlay.monotonic", return_value=100),
+              patch("desktop_pet.overlay.desktop_screensense.foreground_target", side_effect=[app, None])):
+            self.desktop.prepare_menu()
+            self.desktop.observe_now()
+        with patch("desktop_pet.overlay.monotonic", return_value=101):
+            self.desktop._tick()
+        self.desktop._submit.assert_called_once_with("manual", self.desktop.controller.observe, force=True, target=app)
+
+    def test_context_menu_does_not_reuse_target_after_another_window_takes_focus(self):
+        self.desktop.menu_target = Mock()
+        self.desktop.thought = None
+        with (patch("desktop_pet.overlay.monotonic", return_value=100),
+              patch("desktop_pet.overlay.desktop_screensense.foreground_target", return_value=None)):
+            self.desktop.prepare_menu()
+            self.desktop.observe_now()
+        with patch("desktop_pet.overlay.monotonic", return_value=101):
+            self.desktop._tick()
+        self.desktop._submit.assert_not_called()
+        self.desktop._show_thought.assert_called_once()
 
     def test_bilibili_thought_carries_its_verified_link_and_own_mood(self):
         self.desktop.thought = None

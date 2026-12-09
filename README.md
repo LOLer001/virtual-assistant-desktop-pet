@@ -37,9 +37,9 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 
 ### 桌面互动
 
-Windows 上的大肥鱼和白龙娘可以观察当前前台窗口里的文字，头顶会短暂弹出她的想法。两只共用桌面互动设置。右键「桌面互动」可以暂停观察、立即观察窗口、启停自动打开应用或选择应用范围。
+Windows 上的大肥鱼和白龙娘可以观察当前前台窗口里的文字，针对读到的具体内容在头顶冒泡。自动观察遇到无法识别的内容会保持安静。两只共用桌面互动设置，右键「桌面互动」可暂停观察、手动阅读打开菜单前的窗口、启停自动打开应用或选择应用范围。
 
-默认应用范围是「仅计算器」。可以改为「指定白名单」或「所有桌面应用」，范围以 Windows 已登记且可直接启动的本地桌面应用为准。桌宠会先在头顶提示，点击桌宠可取消尚未执行的动作。识屏截图和窗口原文留在本地识屏进程。跨渠道记忆保存实际活动和经过筛选的内容。[ScreenSense](https://github.com/marx-otto/dafeiyu-dsh-plugins)、[Microsoft UFO²](https://github.com/microsoft/UFO)
+默认应用范围是「仅计算器」。可以改为「指定白名单」或「所有桌面应用」，范围以 Windows 已登记且可直接启动的本地桌面应用为准。计算器只响应受支持的编辑窗口中的明确计算请求，例如独立一行「验算 24 + 39」。桌宠会先在头顶提示，打开前再次核对当前窗口和原请求，点击桌宠可取消。识屏截图和窗口原文保留在本机。跨渠道记忆保存实际活动和经过筛选的内容。[ScreenSense](https://github.com/marx-otto/dafeiyu-dsh-plugins)、[Microsoft UFO²](https://github.com/microsoft/UFO)
 
 空闲时，桌宠偶尔会在头顶用一句话或一张自己的表情图表达心情。她从 B 站找到有趣的作品时，气泡可以带原作品链接。同一条发现也能接到 QQ 私聊里继续聊。
 

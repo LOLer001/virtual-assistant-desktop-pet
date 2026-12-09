@@ -1,4 +1,4 @@
-"""ScreenSense's change detection over the active Windows client's in-memory OCR."""
+"""ScreenSense's change detection over the active Windows client's local text and OCR."""
 
 from __future__ import annotations
 
@@ -35,6 +35,10 @@ if sys.platform == "win32":
     _WINDOW_AFFINITY = _USER32.GetWindowDisplayAffinity
     _WINDOW_AFFINITY.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
     _WINDOW_AFFINITY.restype = wintypes.BOOL
+    _SET_THREAD_DPI_CONTEXT = getattr(_USER32, "SetThreadDpiAwarenessContext", None)
+    if _SET_THREAD_DPI_CONTEXT is not None:
+        _SET_THREAD_DPI_CONTEXT.argtypes = (wintypes.HANDLE,)
+        _SET_THREAD_DPI_CONTEXT.restype = wintypes.HANDLE
     _PROCESS_IMAGE = _KERNEL32.QueryFullProcessImageNameW
     _PROCESS_IMAGE.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
     _PROCESS_IMAGE.restype = wintypes.BOOL
@@ -58,7 +62,7 @@ class WindowObservation:
 
 
 @dataclass(frozen=True, slots=True)
-class _Target:
+class WindowTarget:
     window: int
     pid: int
     app: str
@@ -67,7 +71,7 @@ class _Target:
 
 @dataclass(frozen=True, slots=True)
 class _CachedObservation:
-    target: _Target
+    target: WindowTarget
     probe: bytes
     observed: WindowObservation
 
@@ -143,9 +147,8 @@ def _app_name(pid: int) -> str:
         process.Close()
 
 
-def _active_target() -> _Target | None:
-    window = win32gui.GetForegroundWindow()
-    if not window_is_current(window):
+def _window_target(window: int) -> WindowTarget | None:
+    if not window or not win32gui.IsWindowVisible(window) or win32gui.IsIconic(window):
         return None
     try:
         _, pid = win32process.GetWindowThreadProcessId(window)
@@ -160,22 +163,53 @@ def _active_target() -> _Target | None:
         app = _app_name(pid)
         if not app or app in _PRIVATE_APPS:
             return None
-        return _Target(window, pid, app, title)
+        return WindowTarget(window, pid, app, title)
     except (OSError, pywintypes.error):
         return None
 
 
-def _capture_client(target: _Target) -> Image.Image | None:
+def _active_target() -> WindowTarget | None:
+    if not _on_user_desktop():
+        return None
+    try:
+        window = win32gui.GetForegroundWindow()
+        target = _window_target(window)
+        return target if win32gui.GetForegroundWindow() == window else None
+    except (OSError, pywintypes.error):
+        return None
+
+
+def foreground_target() -> WindowTarget | None:
+    """Remember the eligible foreground client before the pet's menu takes focus."""
+    return _active_target() if sys.platform == "win32" else None
+
+
+def _is_own_window(window: int) -> bool:
+    return bool(window) and win32process.GetWindowThreadProcessId(window)[1] == os.getpid()
+
+
+def target_is_current(target: WindowTarget) -> bool:
+    """Permit the pinned client while it or the pet's own menu holds focus."""
+    if sys.platform != "win32" or not _on_user_desktop():
+        return False
+    try:
+        focused = win32gui.GetForegroundWindow()
+        return (focused == target.window or _is_own_window(focused)) and _window_target(target.window) == target
+    except (OSError, pywintypes.error):
+        return False
+
+
+def _capture_client(target: WindowTarget, still_current) -> Image.Image | None:
     """Render the target client to a private GDI device context."""
     window = target.window
-    if not window_is_current(window):
-        return None
     try:
         _, _, width, height = win32gui.GetClientRect(window)
         if width < 24 or height < 24 or width * height > 16_000_000:
             return None
         # Probe responsiveness before invoking synchronous PrintWindow on a background thread.
         win32gui.SendMessageTimeout(window, win32con.WM_NULL, 0, 0, win32con.SMTO_ABORTIFHUNG, 180)
+        if not still_current():
+            return None
         window_dc = win32gui.GetDC(window)
         try:
             screen = win32ui.CreateDCFromHandle(window_dc)
@@ -247,49 +281,159 @@ try {
 """
 
 
-def _recognize(frame: Image.Image) -> str | None:
-    with io.BytesIO() as buffer:
-        frame.save(buffer, format="PNG")
-        data = base64.b64encode(buffer.getvalue())
-    command = base64.b64encode(_OCR_SCRIPT.encode("utf-16-le")).decode("ascii")
+_UIA_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -Namespace DesktopPet -Name Foreground -MemberDefinition @'
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern System.IntPtr GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(System.IntPtr window, out uint process);
+'@
+$window, $process, $petProcess, $left, $top, $right, $bottom = [Console]::ReadLine().Split(' ') | ForEach-Object { [long]$_ }
+function Test-Target {
+    [uint32]$targetOwner = 0
+    $null = [DesktopPet.Foreground]::GetWindowThreadProcessId([IntPtr]::new($window), [ref]$targetOwner)
+    if ($targetOwner -ne $process) { return $false }
+    $focused = [DesktopPet.Foreground]::GetForegroundWindow()
+    if ($focused.ToInt64() -eq $window) { return $true }
+    if ($focused -eq [IntPtr]::Zero -or !$petProcess) { return $false }
+    [uint32]$focusedOwner = 0
+    $null = [DesktopPet.Foreground]::GetWindowThreadProcessId($focused, [ref]$focusedOwner)
+    return $focusedOwner -eq $petProcess
+}
+if (!(Test-Target)) { exit 2 }
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($window))
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$remaining = 1400
+$visited = 0
+$seen = [Collections.Generic.HashSet[string]]::new()
+function Write-VisibleText([string]$value) {
+    $value = $value.Trim()
+    if ($value -and $seen.Add($value)) {
+        $value = $value.Substring(0, [Math]::Min($value.Length, $script:remaining))
+        [Console]::WriteLine($value)
+        $script:remaining -= $value.Length
+    }
+}
+function Read-Children($parent, [int]$depth) {
+    if ($depth -gt 12) { return }
+    $node = $walker.GetFirstChild($parent)
+    while ($node -and $script:visited -lt 120 -and $script:remaining -gt 0) {
+        if (!(Test-Target)) { exit 2 }
+        $script:visited++
+        $info = $node.Current
+        $rect = $info.BoundingRectangle
+        if (!$info.IsPassword -and !$info.IsOffscreen -and !$rect.IsEmpty -and
+            $rect.Right -gt $left -and $rect.Bottom -gt $top -and $rect.Left -lt $right -and $rect.Top -lt $bottom) {
+            $type = $info.ControlType
+            if ($type -eq [System.Windows.Automation.ControlType]::Text) {
+                Write-VisibleText $info.Name
+            } elseif ($type -eq [System.Windows.Automation.ControlType]::Document) {
+                $pattern = $null
+                if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+                    foreach ($range in $pattern.GetVisibleRanges()) {
+                        if ($script:remaining -le 0) { break }
+                        Write-VisibleText ($range.GetText($script:remaining))
+                    }
+                }
+            }
+            Read-Children $node ($depth + 1)
+        }
+        $node = $walker.GetNextSibling($node)
+    }
+}
+if ($root -and !$root.Current.IsPassword) { Read-Children $root 1 }
+"""
+
+
+def _powershell_text(script: str, data: bytes, timeout: int) -> str | None:
+    command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     powershell = Path(win32api.GetSystemDirectory()) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     try:
         run = subprocess.run(
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
             input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=8, check=False,
+            timeout=timeout, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
     return _clean_text(run.stdout.decode("utf-8", errors="replace"), _OCR_LIMIT) if run.returncode == 0 else None
 
 
-def observe_window() -> WindowObservation | None:
-    """Observe the active local client. Call from a worker thread, with no screenshot persisted."""
+def _recognize(frame: Image.Image) -> str | None:
+    with io.BytesIO() as buffer:
+        frame.save(buffer, format="PNG")
+        return _powershell_text(_OCR_SCRIPT, base64.b64encode(buffer.getvalue()), timeout=8)
+
+
+def _read_window_text(target: WindowTarget, *, pinned: bool) -> str | None:
+    # Query only the selected client's visible text and do not read values from editable controls.
+    # UI Automation uses physical screen coordinates even when Tk runs in DPI-virtualized coordinates.
+    previous_dpi = _SET_THREAD_DPI_CONTEXT(-4) if _SET_THREAD_DPI_CONTEXT is not None else None
+    try:
+        x0, y0, x1, y1 = win32gui.GetClientRect(target.window)
+        left, top = win32gui.ClientToScreen(target.window, (x0, y0))
+        right, bottom = win32gui.ClientToScreen(target.window, (x1, y1))
+    except (OSError, pywintypes.error):
+        return None
+    finally:
+        if previous_dpi:
+            _SET_THREAD_DPI_CONTEXT(previous_dpi)
+    pet_process = os.getpid() if pinned else 0
+    data = f"{target.window} {target.pid} {pet_process} {left} {top} {right} {bottom}\n".encode("ascii")
+    return _powershell_text(_UIA_SCRIPT, data, timeout=4)
+
+
+def observe_window(target: WindowTarget | None = None, *, fresh: bool = False) -> WindowObservation | None:
+    """Read the current client or a pinned menu target without persisting the image or text."""
     global _cache
     if sys.platform != "win32" or not _LOCK.acquire(blocking=False):
         return None
     try:
-        target = _active_target()
+        pinned = target is not None
+        if not pinned:
+            target = _active_target()
         if _cache is not None and _cache.target != target:
             _cache = None
-        if target is None:
-            return None
-        shot = _capture_client(target)
-        if shot is None or _active_target() != target:
+        if target is None or (pinned and not target_is_current(target)):
             _cache = None
             return None
-        fingerprint = _mean_hash(shot)
-        probe = _content_probe(shot)
-        if (_cache is not None and _cache.probe == probe
-                and fingerprint_distance(_cache.observed.fingerprint, fingerprint) <= _CHANGE_THRESHOLD):
-            return _cache.observed
-        recognized = _recognize(shot)
-        if recognized is None or _active_target() != target:
+
+        def still_current() -> bool:
+            return target_is_current(target) if pinned else _active_target() == target
+
+        shot = _capture_client(target, still_current)
+        if not still_current():
             _cache = None
             return None
-        observed = WindowObservation(target.app, target.title, recognized, target.window, fingerprint)
-        _cache = _CachedObservation(target, probe, observed)
-        return observed
+        if shot is not None:
+            fingerprint = _mean_hash(shot)
+            probe = _content_probe(shot)
+            if (not fresh and _cache is not None and _cache.probe == probe
+                    and fingerprint_distance(_cache.observed.fingerprint, fingerprint) <= _CHANGE_THRESHOLD):
+                return _cache.observed
+            recognized = _recognize(shot)
+            if not still_current():
+                _cache = None
+                return None
+            if recognized:
+                observed = WindowObservation(target.app, target.title, recognized, target.window, fingerprint)
+                _cache = _CachedObservation(target, probe, observed)
+                return observed
+        _cache = None
+        visible_text = _read_window_text(target, pinned=pinned)
+        if not still_current():
+            return None
+        if visible_text:
+            fingerprint = blake2s(visible_text.encode("utf-8"), digest_size=8).hexdigest()
+            return WindowObservation(target.app, target.title, visible_text, target.window, fingerprint)
+        if shot is not None:
+            return WindowObservation(target.app, target.title, "", target.window, fingerprint)
+        if pinned and target.title:
+            return WindowObservation(target.app, target.title, "", target.window, "")
+        return None
     finally:
         _LOCK.release()

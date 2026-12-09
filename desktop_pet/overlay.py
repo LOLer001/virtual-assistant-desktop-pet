@@ -22,8 +22,11 @@ import tkinter as tk
 from tkinter import ttk
 import webbrowser
 
+from . import desktop_screensense
+
 if TYPE_CHECKING:
     from .desktop_interaction import DesktopNudge
+    from .desktop_screensense import WindowTarget
 
 
 _ASSETS = Path(__file__).with_name("assets")
@@ -153,11 +156,49 @@ _TRAVEL_SPEED = {"walk": 60, "run": 110}
 
 
 @dataclass(frozen=True)
+class _Gait:
+    anchors: tuple[float, ...]
+    key_times: tuple[float, ...]
+    airborne: tuple[int, ...]
+    cycle_seconds: float
+    settle_seconds: float
+
+    def _position(self, phase: float) -> float:
+        right = bisect_right(self.key_times, phase)
+        left = right - 1
+        fraction = (phase - self.key_times[left]) / (self.key_times[right] - self.key_times[left])
+        return self.anchors[left] + (self.anchors[right] - self.anchors[left]) * fraction
+
+    def distance(self, seconds: float) -> float:
+        cycles, phase = divmod(seconds, self.cycle_seconds)
+        return self.anchors[-1] * cycles + self._position(phase) - self._position(0.0)
+
+    def stop_after(self, requested: float, available: float) -> float | None:
+        half_cycle = self.cycle_seconds / 2
+        half_stride = self.anchors[-1] / 2
+        steps = max(1, round((min(requested, available) - self.distance(self.settle_seconds)) / half_stride))
+        while steps >= 1:
+            stop = steps * half_cycle + self.settle_seconds
+            if self.distance(stop) <= available:
+                return stop
+            steps -= 1
+        return None
+
+    def sprite_shift(self, frame: int, seconds: float) -> float:
+        if frame in self.airborne:
+            return 0.0
+        # Preserve most of the ground contact while letting the heel roll during a held drawing.
+        progress = self._position(seconds % self.cycle_seconds)
+        return (self.anchors[frame + 1] - progress) * 0.65
+
+
+@dataclass(frozen=True)
 class _Animation:
     frames: tuple
     ends_ms: tuple[float, ...]
     loop: bool = True
     hold: bool = False
+    gait: _Gait | None = None
 
     def index(self, elapsed: float, playback_rate: float) -> int:
         played = elapsed * playback_rate * 1000
@@ -327,22 +368,54 @@ def _native_animations(folder: Path, art: int, image_module) -> dict[str, _Anima
 
 
 def _walk_cycle(folder: Path, art: int, image_module, *, running: bool = False) -> dict[str, _Animation]:
+    pace = "running" if running else "walk"
+    motion = _read_json(folder / "gait.json").get(pace, {})
     try:
         filename = "run-cycle.webp" if running else "walk-cycle.webp"
         with image_module.open(folder / filename) as sheet:
             if sheet.size != (192 * 8, 208) or sheet.format != "WEBP" or getattr(sheet, "n_frames", 1) != 1:
                 return {}
-            frames = tuple(_frame_image(sheet.crop((x, 0, x + 192, 208)), art, image_module)
-                           for x in range(0, sheet.width, 192))
+            frames = [sheet.crop((x, 0, x + 192, 208)).convert("RGBA") for x in range(0, sheet.width, 192)]
     except (OSError, ValueError, image_module.DecompressionBombError):
         return {}
     if any(not frame.getchannel("A").getbbox() for frame in frames):
         return {}
-    left = tuple(frame.transpose(image_module.Transpose.FLIP_LEFT_RIGHT) for frame in frames)
     frame_ms = 90 if running else 110
-    times = tuple(frame_ms * (index + 1) for index in range(8))
-    pace = "running" if running else "walk"
-    return {f"{pace}-right": _Animation(frames, times), f"{pace}-left": _Animation(left, times)}
+    times = tuple(accumulate((frame_ms,) * 8))
+    gait = None
+    if isinstance(motion, dict):
+        durations = motion.get("durations_ms", [])
+        anchors = motion.get("root_x", [])
+        soles = motion.get("sole_y", [])
+        scales = motion.get("body_scale_y", [])
+        airborne = motion.get("airborne", [])
+        if (isinstance(durations, list) and len(durations) == 4
+                and all(type(value) is int and 50 <= value <= 300 for value in durations)
+                and isinstance(anchors, list) and len(anchors) == 9
+                and all(type(value) is int and 0 <= value <= 192 for value in anchors)
+                and anchors[0] == 0 and all(a < b for a, b in zip(anchors, anchors[1:]))
+                and isinstance(soles, list) and len(soles) == 8
+                and all(type(value) is int and 150 <= value < 208 for value in soles)
+                and isinstance(scales, list) and len(scales) == 8
+                and all(type(value) in (int, float) and 0.90 <= value <= 1.10 for value in scales)
+                and isinstance(airborne, list) and all(type(index) is int and 0 <= index < 8 for index in airborne)):
+            times = tuple(accumulate(durations * 2))
+            # Each stance is pinned to the measured sole. The lift occurs only on the frame with no support leg.
+            for index, (frame, sole, scale) in enumerate(zip(frames, soles, scales)):
+                resized = frame.resize((192, round(208 * scale)), image_module.Resampling.LANCZOS)
+                target_sole = 175 if index in airborne else 193
+                grounded = image_module.new("RGBA", frame.size)
+                grounded.paste(resized, (0, round(target_sole - sole * resized.height / frame.height)))
+                frames[index] = grounded
+            centers = tuple((start + end) / 2000 for start, end in zip((0, *times), times))
+            cycle = times[-1] / 1000
+            # Add the adjacent poses on either side so position interpolates across the loop seam.
+            travel_x = tuple(value * art / 208 for value in (anchors[-2] - anchors[-1], *anchors))
+            travel_at = (centers[-1] - cycle, *centers, centers[0] + cycle)
+            gait = _Gait(travel_x, travel_at, tuple(airborne), cycle, centers[1])
+    right = tuple(_frame_image(frame, art, image_module) for frame in frames)
+    left = tuple(frame.transpose(image_module.Transpose.FLIP_LEFT_RIGHT) for frame in right)
+    return {f"{pace}-right": _Animation(right, times, gait=gait), f"{pace}-left": _Animation(left, times, gait=gait)}
 
 
 def _look_direction(dx: int, dy: int) -> int | None:
@@ -480,6 +553,42 @@ def _place(window: tk.Tk | tk.Toplevel, x: int, y: int) -> None:
         window.geometry(f"+{max(0, x)}+{max(0, y)}")
 
 
+def _keep_focus_on_right_click(root: tk.Tk, canvas: tk.Canvas):
+    """Keep the observed app active until Tk has opened the pet's context menu."""
+    import ctypes
+    from ctypes import wintypes
+
+    from win32con import MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONDOWN
+    from win32gui import GetParent
+
+    comctl = ctypes.WinDLL("comctl32")
+    pointer = ctypes.c_size_t
+    result = ctypes.c_ssize_t
+    procedure = ctypes.WINFUNCTYPE(result, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                  wintypes.LPARAM, pointer, pointer)
+    install, remove, default = comctl.SetWindowSubclass, comctl.RemoveWindowSubclass, comctl.DefSubclassProc
+    install.argtypes = (wintypes.HWND, procedure, pointer, pointer)
+    install.restype = wintypes.BOOL
+    remove.argtypes = (wintypes.HWND, procedure, pointer)
+    remove.restype = wintypes.BOOL
+    default.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    default.restype = result
+
+    @procedure
+    def preserve(window, message, wparam, lparam, subclass_id, _reference):
+        if message == WM_MOUSEACTIVATE and ((lparam >> 16) & 0xffff) == WM_RBUTTONDOWN:
+            return MA_NOACTIVATE
+        if message == WM_NCDESTROY:
+            remove(window, preserve, subclass_id)
+        return default(window, message, wparam, lparam)
+
+    inner = root.winfo_id()
+    for window in {canvas.winfo_id(), inner, GetParent(inner)} - {0}:
+        install(window, preserve, 1, 0)
+    # The native callback must stay alive until all these windows are destroyed.
+    return preserve
+
+
 class PetOverlay:
     WIDTH = 208
     HEIGHT = 226
@@ -504,6 +613,8 @@ class PetOverlay:
         self.travel_direction = "left"
         self.travel_pace = "walk"
         self.travel_remainder = 0.0
+        self.travel_phase = 0.0
+        self.travel_stop_phase = 0.0
         self.manual_travel = False
         self.hovered = False
         self.preview: tuple[str, float] | None = None
@@ -567,6 +678,8 @@ class PetOverlay:
         self._load_portrait()
         self._draw_status()
         root.update_idletasks()
+        if self.desktop is not None:
+            self._context_menu_focus = _keep_focus_on_right_click(root, self.canvas)
         _, _, right, bottom = _work_area(root, 0, 0)
         _place(root, right - self.WIDTH - 22, bottom - self.HEIGHT - 16)
         self._poll_status()
@@ -681,17 +794,37 @@ class PetOverlay:
         x, y = self.root.winfo_x(), self.root.winfo_y()
         left, _, right, _ = _work_area(self.root, x + self.WIDTH // 2, y + self.HEIGHT // 2)
         max_x = max(left, right - self.WIDTH)
-        destinations = [delta for delta in (left - x, max_x - x) if abs(delta) >= 24]
+        distance = uniform(125, 235) if pace == "walk" else uniform(290, 440)
+        destinations = []
+        for direction, room, sign in (("left", x - left, -1), ("right", max_x - x, 1)):
+            if room < 24:
+                continue
+            pose, _ = self._travel_animation(pace, direction)
+            gait = self.animations[pose].gait
+            if isinstance(gait, _Gait):
+                stop_phase = gait.stop_after(distance, room)
+                if stop_phase is None:
+                    continue
+                travel = round(gait.distance(stop_phase))
+            else:
+                stop_phase = 0.0
+                travel = min(room, round(distance))
+            destinations.append((direction, sign * travel, stop_phase))
         if not destinations:
             self.next_roam = monotonic() + 10
             return
-        delta = choice(destinations)
-        distance = uniform(125, 235) if pace == "walk" else uniform(290, 440)
-        self.travel_target = x + (min(delta, round(distance)) if delta > 0 else max(delta, -round(distance)))
+        self.travel_direction, delta, self.travel_stop_phase = choice(destinations)
+        self.travel_target = x + delta
         self.travel_pace = pace
-        self.travel_direction = "right" if delta > 0 else "left"
         self.travel_remainder = 0.0
+        self.travel_phase = 0.0
         self.manual_travel = manual
+
+    def _travel_animation(self, pace: str, direction: str) -> tuple[str, float]:
+        walk = f"walk-{direction}"
+        if pace == "walk" and walk in self.animations:
+            return walk, 1.0
+        return f"running-{direction}", 0.78 if pace == "walk" else 1.25
 
     def _travel_step(self, now: float, elapsed: float) -> tuple[str, float] | None:
         if (self.drag is not None or self.bubble is not None or (self.desktop is not None and self.desktop.visible)
@@ -708,16 +841,25 @@ class PetOverlay:
 
         x, y = self.root.winfo_x(), self.root.winfo_y()
         delta = self.travel_target - x
-        step, self.travel_remainder = _advance_walk(delta, _TRAVEL_SPEED[self.travel_pace] * elapsed,
-                                                     self.travel_remainder)
+        pose, rate = self._travel_animation(self.travel_pace, self.travel_direction)
+        gait = self.animations[pose].gait
+        if isinstance(gait, _Gait):
+            previous_phase = self.travel_phase
+            self.travel_phase = min(previous_phase + elapsed, self.travel_stop_phase)
+            if self.travel_phase == self.travel_stop_phase:
+                step = delta
+                self._finish_travel(now)
+            else:
+                distance = gait.distance(self.travel_phase) - gait.distance(previous_phase)
+                step, self.travel_remainder = _advance_walk(delta, distance, self.travel_remainder)
+        else:
+            distance = _TRAVEL_SPEED[self.travel_pace] * elapsed
+            step, self.travel_remainder = _advance_walk(delta, distance, self.travel_remainder)
+            if step == delta:
+                self._finish_travel(now)
         if step:
             _place(self.root, x + step, y)
-        if step == delta:
-            self._finish_travel(now)
-        walk = f"walk-{self.travel_direction}"
-        if self.travel_pace == "walk" and walk in self.animations:
-            return walk, 1.0
-        return f"running-{self.travel_direction}", 0.78 if self.travel_pace == "walk" else 1.25
+        return pose, rate
 
     def _hover(self, hovered: bool) -> None:
         self.hovered = hovered
@@ -793,14 +935,21 @@ class PetOverlay:
             return
         if self.last_sprite is None or self.last_sprite[0] != pose:
             self.animation_started = now
-        frame = animation.index(now - self.animation_started, rate)
+        if animation.gait is None:
+            frame = animation.index(now - self.animation_started, rate)
+        else:
+            frame = animation.index(self.travel_phase, 1.0)
+            direction = -1 if pose.endswith("-left") else 1
+            shift = animation.gait.sprite_shift(frame, self.travel_phase)
+            self.canvas.coords(self.sprite, self.WIDTH / 2 + direction * shift, 94)
         sprite = (pose, frame)
         if sprite == self.last_sprite:
             return
         if sprite not in self.photo_cache:
             self.photo_cache[sprite] = self.photo_module.PhotoImage(animation.frames[frame], master=self.root)
         self.canvas.itemconfigure(self.sprite, image=self.photo_cache[sprite])
-        self.canvas.coords(self.sprite, self.WIDTH / 2, 94)
+        if animation.gait is None:
+            self.canvas.coords(self.sprite, self.WIDTH / 2, 94)
         self.last_sprite = sprite
 
     def _animate(self) -> None:
@@ -883,7 +1032,7 @@ class PetOverlay:
 
     def _menu_at(self, event) -> None:
         if self.desktop is not None:
-            self.desktop.cancel()
+            self.desktop.prepare_menu()
         try:
             self.menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -993,6 +1142,8 @@ class _DesktopOverlay:
         self.last_local_event: dict[str, float] = {}
         self.journal_writes = deque(maxlen=16)
         self.manual_at: float | None = None
+        self.manual_target: WindowTarget | None = None
+        self.menu_target: WindowTarget | None = None
         self.thought: tk.Toplevel | None = None
         self.expires_at = 0.0
         self.manager: tk.Toplevel | None = None
@@ -1039,14 +1190,20 @@ class _DesktopOverlay:
         self.epoch += 1
         self.intent = None
         self.manual_at = None
+        self.manual_target = None
         if self.job is not None and self.job[0] != "journal-write":
             self.job[2].cancel()
         self._hide_thought()
 
+    def prepare_menu(self) -> None:
+        self.menu_target = desktop_screensense.foreground_target()
+        self.cancel()
+
     def observe_now(self) -> None:
         self.cancel()
         self.pet._hide_bubble()
-        # Give the native context menu time to return focus to the chosen app.
+        self.manual_target, self.menu_target = self.menu_target, None
+        # Let the native menu finish closing before starting the observation.
         self.manual_at = monotonic() + 0.6
 
     def _submit(self, kind: str, action, *args, **kwargs) -> None:
@@ -1123,7 +1280,10 @@ class _DesktopOverlay:
             elif self._ready():
                 if self.manual_at is not None and now >= self.manual_at:
                     self.manual_at = None
-                    self._submit("manual", self.controller.observe, force=True)
+                    if self.manual_target is not None:
+                        self._submit("manual", self.controller.observe, force=True, target=self.manual_target)
+                    else:
+                        self._show_thought("没读到要观察的窗口，先切回那个软件，再点一次我。")
                 elif self.manual_at is None and now >= self.next_notice:
                     self.next_notice = now + 1.5
                     self._submit("journal", self._read_notice, self._idle_thought_ready(now))
@@ -1137,6 +1297,13 @@ class _DesktopOverlay:
             result = future.result()
         except Exception:
             # Capture errors can contain text or paths from the observed window.
+            result = None
+        if kind == "manual":
+            target, self.manual_target = self.manual_target, None
+            if target is None or not desktop_screensense.target_is_current(target):
+                result = None
+        elif (kind == "observe" and result is not None and result.source_window
+              and not desktop_screensense.window_is_current(result.source_window)):
             result = None
         if kind == "catalog":
             self._populate_manager(result)
@@ -1156,9 +1323,6 @@ class _DesktopOverlay:
             shown = self._show_thought(result.text, cancellable=wants_launch)
             if wants_launch and shown:
                 self.intent = (result, now + 2.2)
-            elif kind == "observe" and shown and any(word in result.text for word in ("算式", "草图", "草稿")):
-                self._local_event("curiosity", "刚才观察桌面时留意到一个有意思的小细节。",
-                                  mood="curious", cooldown=180)
         elif kind == "manual" and self._ready():
             self._show_thought("没读到当前窗口，切回要看的软件再试试。")
 

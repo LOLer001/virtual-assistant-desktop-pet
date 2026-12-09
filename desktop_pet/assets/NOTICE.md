@@ -6,6 +6,8 @@
 
 本插件的[散步图集](dafeiyu/walk-cycle.webp)和[小跑图集](dafeiyu/run-cycle.webp)分别包含八个透明帧。使用 ImageGen 按原角色比例修订。提示词要求保留侧脸和服装，画出左右臂反向摆动、近侧手臂向前屈肘、散步时落地换脚和小跑时的腾空帧。向左播放时镜像。[Preston Blair 的走跑动作参考](https://eclass.aegean.gr/modules/document/file.php/511154/Animation%20Books/Animation%20by%20Preston%20Blair.pdf#page=27)
 
+[步态标定](dafeiyu/gait.json)沿用上述帧图姿势，按触地、下沉、经过和蹬离校准帧时长、脚底高度与桌面位移。小跑增加腾空和落地的高度差，走跑都在落地承重时结束。[Richard Williams 的步态参考](https://animation.monmouth.edu/instruct/animation/walk-cycle/)、[Jason Martinsen 的跑步演示](https://www.animationmentor.com/blog/animating-dynamic-run-cycles/)
+
 作者 YunYueSama，仓库 <https://github.com/YunYueSama/codex-deepseek-pet>。新增贡献遵循随附的[大肥鱼项目署名许可 1.0](dafeiyu/LICENSE.txt)及[上游素材使用说明](https://github.com/YunYueSama/codex-deepseek-pet/blob/f39d905e356e21362c0584cde59271c67fb40baa/ASSET_LICENSE.md)。鲸鱼娘角色原型为上善无形，蓝白女仆设计为 ZipZipPipe。相关角色设计按作者声明作非商业使用和同协议共享。 [ZipZipPipe 的角色视频](https://www.bilibili.com/video/BV1tE9XBbErS/)、[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
 
 ## 白龙娘

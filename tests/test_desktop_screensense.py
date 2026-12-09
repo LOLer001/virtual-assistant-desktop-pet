@@ -18,7 +18,7 @@ def _frame(marker: str) -> Image.Image:
 
 class ScreenSenseTests(unittest.TestCase):
     def setUp(self):
-        self.target = screensense._Target(12, 320, "demo.exe", "Fixture")
+        self.target = screensense.WindowTarget(12, 320, "demo.exe", "Fixture")
         self.platform = patch.object(screensense, "sys", SimpleNamespace(platform="win32"))
         self.cache = patch.object(screensense, "_cache", None)
         self.platform.start()
@@ -40,6 +40,15 @@ class ScreenSenseTests(unittest.TestCase):
             self.assertEqual(first.text, "payload A")
             self.assertIs(screensense.observe_window(), first)
             self.assertEqual(screensense.observe_window().text, "payload B")
+        self.assertEqual(recognize.call_count, 2)
+
+    def test_launch_revalidation_reads_fresh_text_even_if_image_probe_matches(self):
+        frame = _frame("Fixture")
+        with (patch.object(screensense, "_active_target", return_value=self.target),
+              patch.object(screensense, "_capture_client", return_value=frame),
+              patch.object(screensense, "_recognize", side_effect=["first", "updated"]) as recognize):
+            self.assertEqual(screensense.observe_window().text, "first")
+            self.assertEqual(screensense.observe_window(fresh=True).text, "updated")
         self.assertEqual(recognize.call_count, 2)
 
     def test_focus_change_during_capture_skips_ocr(self):
@@ -66,6 +75,43 @@ class ScreenSenseTests(unittest.TestCase):
         with patch.object(screensense, "_active_target", return_value=None):
             self.assertIsNone(screensense.observe_window())
         self.assertIsNone(screensense._cache)
+
+    def test_manual_target_can_be_read_only_while_app_or_pet_is_focused(self):
+        gui = Mock()
+        with (patch.object(screensense, "win32gui", gui, create=True),
+              patch.object(screensense, "_on_user_desktop", return_value=True),
+              patch.object(screensense, "_window_target", return_value=self.target) as resolve,
+              patch.object(screensense, "_is_own_window", side_effect=lambda window: window == 25)):
+            gui.GetForegroundWindow.return_value = 25
+            self.assertTrue(screensense.target_is_current(self.target))
+            resolve.assert_called_once_with(self.target.window)
+            gui.GetForegroundWindow.return_value = 31
+            self.assertFalse(screensense.target_is_current(self.target))
+            self.assertEqual(resolve.call_count, 1)
+            gui.GetForegroundWindow.return_value = self.target.window
+            resolve.return_value = screensense.WindowTarget(12, 321, "demo.exe", "Different instance")
+            self.assertFalse(screensense.target_is_current(self.target))
+
+    def test_inaccessible_image_uses_visible_text_from_same_pinned_client(self):
+        with (patch.object(screensense, "target_is_current", return_value=True),
+              patch.object(screensense, "_capture_client", return_value=None),
+              patch.object(screensense, "_read_window_text", return_value="visible paragraph") as read):
+            observed = screensense.observe_window(self.target)
+        read.assert_called_once_with(self.target, pinned=True)
+        self.assertEqual((observed.window_id, observed.text), (12, "visible paragraph"))
+
+    def test_focus_change_during_accessibility_read_discards_text(self):
+        with (patch.object(screensense, "target_is_current", side_effect=[True, True, False]),
+              patch.object(screensense, "_capture_client", return_value=None),
+              patch.object(screensense, "_read_window_text", return_value="other text")):
+            self.assertIsNone(screensense.observe_window(self.target))
+
+    def test_pinned_window_with_no_readable_contents_keeps_its_verified_title(self):
+        with (patch.object(screensense, "target_is_current", return_value=True),
+              patch.object(screensense, "_capture_client", return_value=None),
+              patch.object(screensense, "_read_window_text", return_value="")):
+            observed = screensense.observe_window(self.target)
+        self.assertEqual((observed.title, observed.text), ("Fixture", ""))
 
     def test_normalizes_winrt_chinese_word_separators(self):
         self.assertEqual(screensense._clean_text("白 龙 娘 ， 测 试\r\nHello  world", 30),

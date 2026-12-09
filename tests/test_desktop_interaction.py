@@ -29,7 +29,7 @@ class DesktopInteractionTests(unittest.TestCase):
     def test_stable_window_leads_to_intent_then_revalidated_launch(self):
         window = SimpleNamespace(app="notepad.exe", title="桌面笔记", text="验算 24 + 39", window_id=123)
         fish = self.controller()
-        with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
+        with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window) as observe,
               patch.object(interaction.desktop_screensense, "window_is_current", return_value=True) as current,
               patch.object(interaction.desktop_ufo, "available_apps", return_value={"calculator": "计算器"}),
               patch.object(interaction.desktop_ufo, "launch_allowed_app", return_value=True) as launch,
@@ -40,13 +40,18 @@ class DesktopInteractionTests(unittest.TestCase):
             clock.return_value = 105
             nudge = fish.observe()
             self.assertEqual(nudge.app_id, "calculator")
-            self.assertIn("核算", nudge.text)
+            self.assertIn("24+39", nudge.text)
             launch.assert_not_called()
             current.return_value = False
             self.assertEqual(fish.finish(nudge), "")
             launch.assert_not_called()
             current.return_value = True
+            window.text = "截屏分辨率 1920x1080"
+            self.assertEqual(fish.finish(nudge), "")
+            launch.assert_not_called()
+            window.text = "验算 24 + 39"
             self.assertEqual(fish.finish(nudge), "我打开计算器啦。")
+            observe.assert_called_with(fresh=True)
             self.assertEqual(self.controller("codex").finish(nudge), "")
             launch.assert_called_once()
 
@@ -60,6 +65,65 @@ class DesktopInteractionTests(unittest.TestCase):
             self.assertIsNone(nudge.app_id)
             self.assertNotIn("24", nudge.text)
             self.assertIsNone(fish._pick_app("下一次 2026-12-09", "notepad.exe", fish.settings()))
+
+    def test_calculator_does_not_follow_app_mentions_dimensions_or_document_examples(self):
+        fish = self.controller()
+        false_positives = (
+            "查看计算器插件帮助", "原图是 1920x1080", "2560×1440", "任务 2/15",
+            "上午 09:30-10:15", "720p 或 1080p", "文件名 tab3-4", "文件在 24+39 MB 内",
+            "计算器\n原图尺寸 2560×1440", "输入这行用来测试 24+39=？的观测效果", "进度 2/15 =",
+        )
+        with patch.object(interaction.desktop_ufo, "available_apps", return_value={"calculator": "计算器"}):
+            for text in false_positives:
+                with self.subTest(text=text):
+                    self.assertIsNone(fish._pick_app(text, "notepad.exe", fish.settings()))
+            self.assertIsNone(fish._pick_app("验算 24 + 39", "msedge.exe", fish.settings()))
+            self.assertEqual(fish._pick_app("备忘录\n24 + 39 = ?", "notepad.exe", fish.settings()),
+                             ("calculator", "计算器", "24+39"))
+            self.assertEqual(fish._pick_app(interaction._usable_text("马佥算 24 + 39 = ？"), "notepad.exe", fish.settings()),
+                             ("calculator", "计算器", "24+39"))
+
+    def test_allowlisted_app_requires_a_purpose_in_an_editor(self):
+        fish = self.controller()
+        apps = {"paint": "画图"}
+        settings = {**fish.settings(), "launch_mode": "allowlist", "allowed_apps": ["paint"]}
+        with patch.object(interaction.desktop_ufo, "available_apps", return_value=apps):
+            self.assertIsNone(fish._pick_app("这里列出了画图软件", "notepad.exe", settings))
+            self.assertIsNone(fish._pick_app("我想用画图标注尺寸", "msedge.exe", settings))
+            self.assertEqual(fish._pick_app("我想用画图标注尺寸", "notepad.exe", settings),
+                             ("paint", "画图", "我想用画图标注尺寸"))
+
+    def test_reactions_answer_from_visible_evidence_and_skip_generic_changes(self):
+        fish = self.controller()
+        window = SimpleNamespace(app="code.exe", title="工作台", text="项目列表\n工具栏", window_id=123)
+        with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
+              patch.object(interaction.desktop_screensense, "window_is_current", return_value=True),
+              patch.object(interaction.time, "monotonic") as clock):
+            clock.return_value = 25
+            self.assertIsNone(fish.observe())
+            clock.return_value = 30
+            self.assertIsNone(fish.observe())
+            manual = fish.observe(force=True)
+            self.assertIn("项目列表", manual.text)
+            self.assertIsNone(manual.app_id)
+            window.text = "窗口试验\nValueError: invalid test item"
+            self.assertIsNone(fish.observe())
+            clock.return_value = 35
+            seen = fish.observe()
+            self.assertIn("ValueError: invalid test item", seen.text)
+            self.assertIn("报错", seen.text)
+            self.assertIsNone(seen.app_id)
+            self.assertEqual(seen.source_window, 123)
+
+    def test_bilibili_tab_title_and_manual_title_survive_an_empty_client(self):
+        title = "手绘动画里角色怎么落脚_哔哩哔哩_bilibili - Microsoft Edge"
+        window = SimpleNamespace(app="msedge.exe", title=title, text="", window_id=123)
+        fish = self.controller()
+        with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
+              patch.object(interaction.desktop_screensense, "window_is_current", return_value=True)):
+            self.assertIn("手绘动画里角色怎么落脚", fish.observe(force=True).text)
+            window.title = "桌面识屏窗口"
+            self.assertIn("桌面识屏窗口", fish.observe(force=True).text)
 
 
 if __name__ == "__main__":
