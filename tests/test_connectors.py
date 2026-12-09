@@ -170,7 +170,7 @@ class BilibiliConnectorTests(unittest.TestCase):
             if path == connectors._CARD:
                 self.assertEqual(kwargs["params"], {"mid": 44})
                 return {"code": 0, "data": {"card": {"mid": 44, "name": "user_test"}}}
-            return {"code": 0, "data": {"rpid": 42}}
+            return {"code": 0, "data": {"rpid_str": "42"}}
 
         with TemporaryDirectory() as temporary:
             client = connectors.BiliClient(Path(temporary) / "session.dat", 44)
@@ -181,7 +181,7 @@ class BilibiliConnectorTests(unittest.TestCase):
                   patch.object(connectors, "_http", side_effect=response)):
                 with self.assertRaises(ValueError):
                     client.comment(video, "Pretend text @other", mention=True)
-                client.comment(video, "Interesting explanation.", mention=True)
+                self.assertEqual(client.comment(video, "Interesting explanation.", mention=True), 42)
                 with self.assertRaises(connectors.BilibiliError):
                     client.comment(video, "Interesting explanation.", mention=True)
 

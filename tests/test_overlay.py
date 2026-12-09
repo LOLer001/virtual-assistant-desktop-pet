@@ -21,9 +21,27 @@ class OverlayStatusTests(unittest.TestCase):
         (self.home / "status.json").write_text("{", encoding="utf-8")
         self.assertEqual(read_status(self.home).activity, "offline")
 
+    def test_waiting_configuration_uses_chinese_labels(self):
+        self.write_status(
+            activity="waiting_configuration",
+            detail="请先配置连接到 OneBot 的 QQ 号和配对私聊 QQ 号",
+        )
+        status = read_status(self.home)
+        self.assertEqual(status.caption, "等待配置")
+        self.assertEqual(status.detail, "请填写机器人 QQ 号和接收私聊的 QQ 号。")
+
+        self.write_status(activity="waiting_configuration", detail="缺少模型密钥 DEEPSEEK_API_KEY")
+        self.assertEqual(read_status(self.home).detail, "请先配置模型密钥。")
+
+    def test_unknown_identifier_uses_chinese_fallback(self):
+        self.write_status(activity="unexpected_internal_state")
+        status = read_status(self.home)
+        self.assertEqual(status.activity, "unknown")
+        self.assertEqual(status.caption, "状态待确认")
+
     def test_watching_state_exposes_title_and_work_link(self):
         self.write_status(
-            host="deepseekharness", activity="watching", detail="正在看一部原创短片",
+            host="deepseekharness", activity="watching", detail="My First Weekend Vlog",
             url="https://www.bilibili.com/video/BV1234567890",
             updated_at="2026-12-09T10:30:00+08:00",
         )
@@ -31,7 +49,7 @@ class OverlayStatusTests(unittest.TestCase):
         self.assertEqual(status.pet, "dafeiyu")
         self.assertEqual(status.name, "大肥鱼")
         self.assertEqual(status.caption, "正在看视频")
-        self.assertEqual(status.detail, "正在看一部原创短片")
+        self.assertEqual(status.detail, "My First Weekend Vlog")
         self.assertEqual(status.url, "https://www.bilibili.com/video/BV1234567890")
         self.assertTrue(status.updated)
 

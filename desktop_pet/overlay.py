@@ -39,9 +39,18 @@ _ACTIVITY = {
     "sharing": ("正在分享", "#adebd2"),
     "news": ("正在整理新闻", "#bfd9ff"),
     "starting": ("正在启动", "#d8dfed"),
+    "waiting_configuration": ("等待配置", "#c2cbdc"),
     "offline": ("等待连接", "#c2cbdc"),
     "stopped": ("后台已停止", "#c2cbdc"),
     "error": ("需要查看", "#ffc3bd"),
+    "unknown": ("状态待确认", "#c2cbdc"),
+}
+
+_DETAIL_LABELS = {
+    ("waiting_configuration", "请先配置连接到 OneBot 的 QQ 号和配对私聊 QQ 号"):
+        "请填写机器人 QQ 号和接收私聊的 QQ 号。",
+    ("offline", "QQ 尚未连接，等待 OneBot"): "正在等待 QQ 接入。",
+    ("news", "正在收集 RSS 新闻并整理表格"): "正在收集新闻并整理表格。",
 }
 
 _ALIASES = {
@@ -64,7 +73,7 @@ _ALIASES = {
 }
 
 _GLYPHS = {
-    "sleeping": "z",
+    "sleeping": "休",
     "thinking": "···",
     "watching": "▶",
     "commenting": "✎",
@@ -169,13 +178,22 @@ def read_status(home: Path) -> Status:
 
     action = _text(state.get("activity"), 32)
     activity = _ALIASES.get(action.casefold(), action.casefold()) or "idle"
-    caption = _ACTIVITY.get(activity, (action, ""))[0]
+    if activity in _ACTIVITY:
+        caption = _ACTIVITY[activity][0]
+    else:
+        activity = "unknown"
+        caption = action if any("\u3400" <= char <= "\u9fff" for char in action) else _ACTIVITY[activity][0]
     pid = state.get("service_pid", state.get("pid"))
     if type(pid) is int and 0 < pid <= 0xFFFFFFFF and not _process_alive(pid):
         return Status(pet, name, "stopped", _ACTIVITY["stopped"][0], "启动后台即可恢复活动状态。")
+    detail = _text(state.get("detail"), 220)
+    if activity == "waiting_configuration" and detail.startswith("缺少模型密钥"):
+        detail = "请先配置模型密钥。"
+    else:
+        detail = _DETAIL_LABELS.get((activity, detail), detail)
     return Status(
         pet, name, activity, caption,
-        _text(state.get("detail"), 220),
+        detail,
         _link(state.get("url")),
         _time_label(state.get("updated_at")),
     )
@@ -243,7 +261,7 @@ class PetOverlay:
         self.dragged = False
         self.tap = 0.0
 
-        root.title("Virtual Assistant - Desktop Pet Version")
+        root.title("虚拟助手桌宠")
         root.overrideredirect(True)
         root.attributes("-topmost", True)
         root.configure(bg=_CLEAR)
@@ -335,7 +353,7 @@ class PetOverlay:
         phase = now * 2.5
         activity = self.status.activity
         tilt, squash, bounce = 0.0, 1.0, math.sin(phase) * 2.5
-        if activity in ("sleeping", "offline", "stopped"):
+        if activity in ("sleeping", "waiting_configuration", "offline", "stopped"):
             tilt, squash, bounce = -5, 0.91 + math.sin(phase / 2) * 0.02, math.sin(phase / 2)
         elif activity == "thinking":
             tilt = math.sin(phase) * 5

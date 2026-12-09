@@ -59,8 +59,10 @@ _DISCOVERY_JSON = """
 仅当有具体且值得跟朋友说的亮点才分享，share_note 是一句有明确内容的聊天口吻理由，65 字以内。
 可跳过。评论由你另行判断，仅在有针对作品的自然观点或真诚问题时写一句 95 字以内的公开中文评论。
 标题、简介、字幕摘录和抽帧观察有各自字段。按已提供的材料判断，不要声称看过未提供的片段。
-不要写任何账号、链接、联系方式或@。当朋友可能确实关心这条评论时，
-可以用 mention=true 请求系统添加已授权的提及。本轮输入中的 can_comment、can_mention 为 false 时禁止对应操作。
+不要写任何账号、链接、联系方式或@。matched_public_interest 给出本轮匹配的公开兴趣题材。
+如果对方确实关心这个题材，评论涉及作品里值得与好友一起讨论的具体内容，且 can_mention 为 true，
+可以用 mention=true 请求系统添加已授权的提及。没有具体理由就跳过。
+本轮输入中的 can_comment、can_mention 为 false 时禁止对应操作。
 """.strip()
 _LOOKUP_JSON = """
 用 JSON object 输出 {"reply":"..."}。根据用户刚才的要求，用简短的日常中文说说这条 B 站作品。
@@ -99,6 +101,9 @@ class Store:
                 kind TEXT NOT NULL, target TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(kind, target)
             );
+            CREATE TABLE IF NOT EXISTS comment_receipt (
+                target TEXT PRIMARY KEY, rpid INTEGER NOT NULL, mention_requested INTEGER NOT NULL
+            );
         """)
 
     def get(self, key: str, default=None):
@@ -135,6 +140,15 @@ class Store:
     def confirm(self, kind: str, target: str) -> None:
         with self.db:
             self.db.execute("UPDATE action SET confirmed=1 WHERE kind=? AND target=?", (kind, target))
+
+    def confirm_comment(self, target: str, rpid: int, *, mention_requested: bool) -> None:
+        with self.db:
+            updated = self.db.execute(
+                "UPDATE action SET confirmed=1 WHERE kind='comment' AND target=? AND confirmed=0", (target,)
+            )
+            if updated.rowcount:
+                self.db.execute("INSERT INTO comment_receipt VALUES (?, ?, ?)",
+                                (target, rpid, int(mention_requested)))
 
     def close(self) -> None:
         self.db.close()
@@ -425,7 +439,8 @@ class Service:
         can_comment = self._enabled("comments") and item["kind"] == "video"
         allow_mention = can_comment and self._enabled("mentions")
         observation = json.dumps(
-            {**item, "visual_sample": visual, "can_comment": can_comment, "can_mention": allow_mention},
+            {**item, "visual_sample": visual, "can_comment": can_comment, "can_mention": allow_mention,
+             "matched_public_interest": public_topic(topics[0]) if topics else None},
             ensure_ascii=False
         )
         decision = await self.model.json(_DISCOVERY_JSON, [{"role": "user", "content": observation}])
@@ -436,12 +451,15 @@ class Service:
             mention = allow_mention and self._enabled("mentions") and decision.get("mention") is True
             self.display.write("commenting", item["title"], item["url"])
             try:
-                await asyncio.to_thread(self.bili.comment, item, comment, mention=mention)
+                rpid = await asyncio.to_thread(self.bili.comment, item, comment, mention=mention)
             except Exception as exc:
                 log.warning("B 站评论未确认：%s", type(exc).__name__)
                 self.display.write("error", "B 站评论未确认", item["url"])
             else:
-                self.store.confirm("comment", item["id"])
+                if rpid is None:
+                    self.store.confirm("comment", item["id"])
+                else:
+                    self.store.confirm_comment(item["id"], rpid, mention_requested=mention)
         share_note = safe_public_line(decision.get("share_note"), 65)
         if (share_note and decision.get("share") is True and self._enabled("sharing")
                 and self._background_ready() and self.store.get("topics", []) == initial_topics

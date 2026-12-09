@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -55,6 +56,7 @@ class _Bili:
         self.comments = []
         self.items = [_WORK]
         self.caption = ""
+        self.comment_id = None
 
     def discover(self, topics):
         self.queries.append(topics)
@@ -66,6 +68,7 @@ class _Bili:
 
     def comment(self, item, text, *, mention):
         self.comments.append((item, text, mention))
+        return self.comment_id
 
 
 class CoreTests(unittest.IsolatedAsyncioTestCase):
@@ -159,6 +162,44 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.qq.sent), 1)
         self.assertNotIn("private", repr(self.model.calls))
         self.assertIn(self.bili.caption, repr(self.model.calls))
+        self.assertEqual(self.store.db.execute("SELECT * FROM comment_receipt").fetchall(), [])
+
+    async def test_confirmed_comment_receipt_keeps_only_platform_id_and_mention_intent(self):
+        self.bili.comment_id = 54321
+        self.model.responses = [{"comment": "声库切换会不会影响尾音？", "mention": True}]
+        await self.service.browse()
+        reopened = Store(self.home / "core.sqlite3")
+        try:
+            self.assertEqual(reopened.db.execute("SELECT * FROM comment_receipt").fetchall(),
+                             [(_WORK["id"], 54321, 1)])
+            self.assertEqual(reopened.db.execute(
+                "SELECT confirmed FROM action WHERE kind='comment' AND target=?", (_WORK["id"],)
+            ).fetchone(), (1,))
+        finally:
+            reopened.close()
+
+    def test_existing_database_keeps_old_comment_attempts_and_receipts_are_atomic(self):
+        path = self.home / "old-core.sqlite3"
+        with sqlite3.connect(path) as old:
+            old.execute("CREATE TABLE action (kind TEXT, target TEXT, confirmed INTEGER DEFAULT 0, "
+                        "PRIMARY KEY(kind, target))")
+            old.execute("INSERT INTO action VALUES ('comment','prior',1)")
+        old.close()
+        migrated = Store(path)
+        try:
+            self.assertFalse(migrated.reserve("comment", "prior"))
+            migrated.confirm_comment("prior", 55, mention_requested=False)
+            migrated.confirm_comment("unreserved", 56, mention_requested=False)
+            self.assertEqual(migrated.db.execute("SELECT * FROM comment_receipt").fetchall(), [])
+            self.assertTrue(migrated.reserve("comment", "new"))
+            with self.assertRaises(sqlite3.IntegrityError):
+                migrated.confirm_comment("new", None, mention_requested=False)
+            self.assertEqual(migrated.db.execute("SELECT confirmed FROM action WHERE target='new'").fetchone(), (0,))
+            migrated.confirm_comment("new", 57, mention_requested=False)
+            migrated.confirm_comment("new", 58, mention_requested=True)
+            self.assertEqual(migrated.db.execute("SELECT * FROM comment_receipt").fetchall(), [("new", 57, 0)])
+        finally:
+            migrated.close()
 
     async def test_background_uses_verified_frame_samples_separately_from_subtitles(self):
         self.bili.items = [{**_WORK, "cid": 451, "part": 2, "duration_seconds": 47}]

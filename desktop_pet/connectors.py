@@ -613,7 +613,7 @@ class BiliClient:
                 break
         return result
 
-    def comment(self, item: dict, text: str, *, mention: bool = False) -> None:
+    def comment(self, item: dict, text: str, *, mention: bool = False) -> int:
         bvid = item.get("id")
         if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or item.get("url") != f"{_PUBLIC_BASE}/video/{bvid}":
             raise ValueError("Bilibili comments require a verified canonical video.")
@@ -663,8 +663,10 @@ class BiliClient:
         if result.get("need_captcha"):
             self._pause_comments(session_id)
             raise BilibiliError("Bilibili requires account verification. Sign in again before commenting.")
-        if _account(result.get("rpid") or result.get("rpid_str")) is None:
+        rpid = _account(result.get("rpid")) or _account(result.get("rpid_str"))
+        if rpid is None:
             raise DeliveryUncertain("Bilibili did not confirm the posted comment ID.")
+        return rpid
 
     def _reserve_comment(self, user_id: str, session_id: str, bvid: str) -> None:
         with closing(sqlite3.connect(self.session_path.parent / "bilibili-actions.sqlite3")) as db, db:
