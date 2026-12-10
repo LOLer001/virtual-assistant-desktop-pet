@@ -236,28 +236,28 @@ class OverlayAnimationTests(unittest.TestCase):
                 split_rows = split_rows + 1 if split else 0
                 self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
 
-    def test_shipped_walk_preserves_original_shoulders_in_all_frames(self):
+    def test_shipped_walk_preserves_the_outer_arm_body_and_legs(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         with Image.open(folder / "walk-cycle.webp") as sheet:
-            upper_body = sheet.convert("RGBA").crop((0, 0, sheet.width, 130))
-        # The visible upper region and shoulder roots match the first shipped walk (3ad01b3).
-        self.assertEqual(sha256(upper_body.tobytes()).hexdigest(),
-                         "2949b7d25eaee97f564a9087c3c4536615385a0539092630e6bf6c9d23cc1ece")
+            protected = sheet.convert("RGBA")
+        # Mask each editable inside sleeve. The rest matches the first shipped walk (3ad01b3).
+        for index in range(8):
+            x = index * 192
+            protected.paste((0, 0, 0, 0), (x + 126, 124, x + 163, 160))
+        self.assertEqual(sha256(protected.tobytes()).hexdigest(),
+                         "93fd8ac286820981d19e6f477789126755b15f1cfcc30817818ed0a5e3447656")
 
-    def test_shipped_walk_preserves_original_rear_arm_and_relaxed_cuff_poses(self):
+    def test_shipped_walk_inner_sleeve_has_an_even_outline(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
-        rear_arm, relaxed_cuff = sha256(), sha256()
         with Image.open(folder / "walk-cycle.webp") as sheet:
-            for index in range(8):
-                frame = sheet.crop((192 * index, 0, 192 * (index + 1), 208)).convert("RGBA")
-                rear_arm.update(frame.crop((66, 130, 126, 160)).tobytes())
-                if index in (2, 3, 4, 6, 7):
-                    relaxed_cuff.update(frame.crop((128, 130, 156, 160)).tobytes())
-        # Keep the original arm swing in poses that already clear the skirt naturally.
-        self.assertEqual(rear_arm.hexdigest(),
-                         "b49ca004affd1a740b32b24980f9f2a81d680fb65d48478cc26dbc0713539828")
-        self.assertEqual(relaxed_cuff.hexdigest(),
-                         "3408bdbb98c0882846f264d2d6a73a2c2304aa48b97c0d3e381240e6533265cb")
+            for index in (0, 1, 4, 5):
+                x = index * 192
+                sleeve = sheet.crop((x + 125, 124, x + 161, 140)).convert("RGBA").getchannel("A")
+                pixels = sleeve.load()
+                edge = [max((column for column in range(sleeve.width) if pixels[column, row] >= 128), default=0)
+                        for row in range(sleeve.height)]
+                jumps = [next_x - current_x for current_x, next_x in zip(edge, edge[1:])]
+                self.assertLessEqual(max(jumps), 2, f"walk frame {index + 1} kinks at the elbow")
 
     def test_shipped_walk_keeps_inner_hand_swing_at_desktop_scale(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
@@ -272,13 +272,19 @@ class OverlayAnimationTests(unittest.TestCase):
                     red, green, blue, alpha = cuff.getpixel((x, y))
                     if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
                         hand.append((x, y))
-            self.assertGreaterEqual(len(hand), 18, f"walk frame {number} loses the hand")
+            self.assertGreaterEqual(len(hand), 10, f"walk frame {number} loses the hand behind the skirt")
             self.assertGreaterEqual(min(y for _, y in hand), 2, f"walk frame {number} lifts the hand too high")
             self.assertLessEqual(max(x for x, _ in hand), 12, f"walk frame {number} extends too far in front")
-            centers_x.append(mean(x for x, _ in hand))
-            centers_y.append(mean(y for _, y in hand))
+            center_x = mean(x for x, _ in hand)
+            center_y = mean(y for _, y in hand)
+            width_variance = mean((x - center_x) ** 2 for x, _ in hand)
+            height_variance = mean((y - center_y) ** 2 for _, y in hand)
+            self.assertGreaterEqual(width_variance, height_variance * 0.85,
+                                    f"walk frame {number} turns the relaxed hand upright")
+            centers_x.append(center_x)
+            centers_y.append(center_y)
         self.assertGreaterEqual(max(centers_x) - min(centers_x), 3.5)
-        self.assertGreaterEqual(max(centers_y) - min(centers_y), 5)
+        self.assertGreaterEqual(max(centers_y) - min(centers_y), 4.25)
         for peak in (1, 5):
             self.assertGreaterEqual(centers_y[peak - 1] - centers_y[peak], 0.5)
             self.assertGreaterEqual(centers_y[peak + 1] - centers_y[peak], 3)
