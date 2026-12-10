@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from collections import deque
 from hashlib import sha256
 from pathlib import Path
+from statistics import mean
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -239,11 +240,9 @@ class OverlayAnimationTests(unittest.TestCase):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         with Image.open(folder / "walk-cycle.webp") as sheet:
             upper_body = sheet.convert("RGBA").crop((0, 0, sheet.width, 130))
-        # The second frame rounds the forward sleeve edge just below the original shoulder.
-        upper_body.paste((0, 0, 0, 0), (192 + 134, 129, 192 + 147, 130))
-        # The rest of the upper region matches the first shipped walk (3ad01b3).
+        # The visible upper region and shoulder roots match the first shipped walk (3ad01b3).
         self.assertEqual(sha256(upper_body.tobytes()).hexdigest(),
-                         "ddf5d511614405586b09840f9148096c4dce2af62f157b208b7fa56a4ed1121a")
+                         "2949b7d25eaee97f564a9087c3c4536615385a0539092630e6bf6c9d23cc1ece")
 
     def test_shipped_walk_preserves_original_rear_arm_and_relaxed_cuff_poses(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
@@ -252,31 +251,37 @@ class OverlayAnimationTests(unittest.TestCase):
             for index in range(8):
                 frame = sheet.crop((192 * index, 0, 192 * (index + 1), 208)).convert("RGBA")
                 rear_arm.update(frame.crop((66, 130, 126, 160)).tobytes())
-                if index in (2, 3, 6, 7):
+                if index in (2, 3, 4, 6, 7):
                     relaxed_cuff.update(frame.crop((128, 130, 156, 160)).tobytes())
         # Keep the original arm swing in poses that already clear the skirt naturally.
         self.assertEqual(rear_arm.hexdigest(),
                          "b49ca004affd1a740b32b24980f9f2a81d680fb65d48478cc26dbc0713539828")
         self.assertEqual(relaxed_cuff.hexdigest(),
-                         "4a2ee2a883d41466e1e45d80b7a52121bc0aac8c941f6c1e0b98b76e89e71085")
+                         "3408bdbb98c0882846f264d2d6a73a2c2304aa48b97c0d3e381240e6533265cb")
 
-    def test_shipped_walk_keeps_the_forward_hand_close_to_the_skirt(self):
+    def test_shipped_walk_keeps_inner_hand_swing_at_desktop_scale(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
-        with Image.open(folder / "walk-cycle.webp") as sheet:
-            for index in (0, 1, 4, 5):
-                cuff = sheet.crop((192 * index + 132, 133, 192 * index + 152, 153)).convert("RGBA")
-                raised_pixels = 0
-                visible_pixels = 0
-                for y in range(cuff.height):
-                    for x in range(cuff.width):
-                        red, green, blue, alpha = cuff.getpixel((x, y))
-                        if alpha < 160 or red < 150 or red - green < 12 or green - blue < 3:
-                            continue
-                        visible_pixels += 1
-                        raised_pixels += y < 7
-                        self.assertLessEqual(x, 12, f"walk frame {index + 1} extends too far in front")
-                self.assertGreaterEqual(visible_pixels, 25, f"walk frame {index + 1} loses the moving hand")
-                self.assertLessEqual(raised_pixels, 16, f"walk frame {index + 1} raises the hand too high")
+        walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
+        centers_x, centers_y = [], []
+        for number, frame in enumerate(walk.frames, start=1):
+            # Track the skin-colored part of the inner hand in the live sprite's skirt-side area.
+            cuff = frame.crop((109, 110, 126, 128))
+            hand = []
+            for y in range(cuff.height):
+                for x in range(cuff.width):
+                    red, green, blue, alpha = cuff.getpixel((x, y))
+                    if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
+                        hand.append((x, y))
+            self.assertGreaterEqual(len(hand), 18, f"walk frame {number} loses the hand")
+            self.assertGreaterEqual(min(y for _, y in hand), 2, f"walk frame {number} lifts the hand too high")
+            self.assertLessEqual(max(x for x, _ in hand), 12, f"walk frame {number} extends too far in front")
+            centers_x.append(mean(x for x, _ in hand))
+            centers_y.append(mean(y for _, y in hand))
+        self.assertGreaterEqual(max(centers_x) - min(centers_x), 3.5)
+        self.assertGreaterEqual(max(centers_y) - min(centers_y), 5)
+        for peak in (1, 5):
+            self.assertGreaterEqual(centers_y[peak - 1] - centers_y[peak], 0.5)
+            self.assertGreaterEqual(centers_y[peak + 1] - centers_y[peak], 3)
 
     def test_shipped_walk_renders_original_upper_body_positions_at_original_cadence(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
