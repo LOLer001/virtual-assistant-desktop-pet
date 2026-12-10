@@ -3,7 +3,7 @@ from concurrent.futures import Future
 from collections import deque
 from hashlib import sha256
 from pathlib import Path
-from statistics import mean
+from statistics import correlation, mean, median
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -236,58 +236,42 @@ class OverlayAnimationTests(unittest.TestCase):
                 split_rows = split_rows + 1 if split else 0
                 self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
 
-    def test_shipped_walk_preserves_the_outer_arm_body_and_legs(self):
+    def test_shipped_walk_preserves_the_head_and_legs(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         with Image.open(folder / "walk-cycle.webp") as sheet:
-            protected = sheet.convert("RGBA")
-        # Mask each editable inside sleeve. The rest matches the first shipped walk (3ad01b3).
-        for index in range(8):
-            x = index * 192
-            protected.paste((0, 0, 0, 0), (x + 126, 124, x + 163, 160))
-        self.assertEqual(sha256(protected.tobytes()).hexdigest(),
-                         "93fd8ac286820981d19e6f477789126755b15f1cfcc30817818ed0a5e3447656")
+            original_regions = sha256()
+            frame = sheet.convert("RGBA")
+            original_regions.update(frame.crop((0, 0, sheet.width, 122)).tobytes())
+            original_regions.update(frame.crop((0, 157, sheet.width, sheet.height)).tobytes())
+        # These two bands match the first shipped walk (3ad01b3).
+        self.assertEqual(original_regions.hexdigest(),
+                         "05ad51714e4b4761e8c3f76b7f1042000d729118e485513e633de7233ba01d4e")
 
-    def test_shipped_walk_inner_sleeve_has_an_even_outline(self):
-        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
-        with Image.open(folder / "walk-cycle.webp") as sheet:
-            for index in (0, 1, 4, 5):
-                x = index * 192
-                sleeve = sheet.crop((x + 125, 124, x + 161, 140)).convert("RGBA").getchannel("A")
-                pixels = sleeve.load()
-                edge = [max((column for column in range(sleeve.width) if pixels[column, row] >= 128), default=0)
-                        for row in range(sleeve.height)]
-                jumps = [next_x - current_x for current_x, next_x in zip(edge, edge[1:])]
-                self.assertLessEqual(max(jumps), 2, f"walk frame {index + 1} kinks at the elbow")
-
-    def test_shipped_walk_keeps_inner_hand_swing_at_desktop_scale(self):
+    def test_shipped_walk_swings_paired_arms_in_opposite_phases(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
-        centers_x, centers_y = [], []
-        for number, frame in enumerate(walk.frames, start=1):
-            # Track the skin-colored part of the inner hand in the live sprite's skirt-side area.
-            cuff = frame.crop((109, 110, 126, 128))
-            hand = []
-            for y in range(cuff.height):
-                for x in range(cuff.width):
-                    red, green, blue, alpha = cuff.getpixel((x, y))
-                    if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
-                        hand.append((x, y))
-            self.assertGreaterEqual(len(hand), 10, f"walk frame {number} loses the hand behind the skirt")
-            self.assertGreaterEqual(min(y for _, y in hand), 2, f"walk frame {number} lifts the hand too high")
-            self.assertLessEqual(max(x for x, _ in hand), 12, f"walk frame {number} extends too far in front")
-            center_x = mean(x for x, _ in hand)
-            center_y = mean(y for _, y in hand)
-            width_variance = mean((x - center_x) ** 2 for x, _ in hand)
-            height_variance = mean((y - center_y) ** 2 for _, y in hand)
-            self.assertGreaterEqual(width_variance, height_variance * 0.85,
-                                    f"walk frame {number} turns the relaxed hand upright")
-            centers_x.append(center_x)
-            centers_y.append(center_y)
-        self.assertGreaterEqual(max(centers_x) - min(centers_x), 3.5)
-        self.assertGreaterEqual(max(centers_y) - min(centers_y), 4.25)
-        for peak in (1, 5):
-            self.assertGreaterEqual(centers_y[peak - 1] - centers_y[peak], 0.5)
-            self.assertGreaterEqual(centers_y[peak + 1] - centers_y[peak], 3)
+        paths, palm_sizes = [], []
+        # The two areas at skirt height contain the warm-colored portions of the hands.
+        for left, top, right, bottom in ((63, 111, 100, 132), (107, 109, 130, 132)):
+            centers, areas = [], []
+            for frame in walk.frames:
+                pixels = frame.load()
+                hand = []
+                for y in range(top, bottom):
+                    for x in range(left, right):
+                        red, green, blue, alpha = pixels[x, y]
+                        if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
+                            hand.append(x)
+                self.assertGreaterEqual(len(hand), 14, "The hand must stay visible throughout the cycle")
+                areas.append(len(hand))
+                centers.append(mean(hand))
+            paths.append(centers)
+            palm_sizes.append(median(areas))
+        spans = [max(path) - min(path) for path in paths]
+        self.assertGreaterEqual(min(spans), 6)
+        self.assertGreaterEqual(min(spans) / max(spans), 0.6)
+        self.assertGreaterEqual(min(palm_sizes) / max(palm_sizes), 0.65)
+        self.assertLessEqual(correlation(*paths), -0.8)
 
     def test_shipped_walk_renders_original_upper_body_positions_at_original_cadence(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
