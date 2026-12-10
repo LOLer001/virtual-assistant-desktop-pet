@@ -235,16 +235,56 @@ class OverlayAnimationTests(unittest.TestCase):
                 split_rows = split_rows + 1 if split else 0
                 self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
 
-    def test_shipped_walk_preserves_the_pose_and_original_cuff_around_the_rear_shoulder(self):
+    def test_shipped_walk_preserves_the_inner_arm_and_body_when_retiming_the_outer_arm(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         with Image.open(folder / "walk-cycle.webp") as sheet:
             protected = sheet.convert("RGBA")
-        # The visible sleeve from shoulder to cuff is the only edit to the 5316a18 walk.
-        for index in range(2, 7):
+        # Mask the outer arm. The rest of each pose matches the f7422c4 walk.
+        for index in range(8):
             x = index * 192
-            protected.paste((0, 0, 0, 0), (x + 126, 122, x + 163, 143))
+            protected.paste((0, 0, 0, 0), (x + 70, 122, x + 126, 157))
         self.assertEqual(sha256(protected.tobytes()).hexdigest(),
-                         "35ddaa6d533c35d5a0f81aba81e8eda270c2574f6df6660c80a7a9aec0a6a965")
+                         "7b0c36b678d2769e516ecdfa345f84fa2b047885a6bda14299f18c9d90961816")
+
+    def test_shipped_walk_swings_the_two_visible_hands_in_opposite_directions(self):
+        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
+        walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
+
+        def palm_middle_x(pixels, box):
+            left, top, right, bottom = box
+            remaining = set()
+            for y in range(top, bottom):
+                for x in range(left, right):
+                    red, green, blue, alpha = pixels[x, y]
+                    if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
+                        remaining.add((x, y))
+            largest = []
+            # Isolate the main patch of skin from similarly colored dress trim.
+            while remaining:
+                region = [remaining.pop()]
+                queue = deque(region)
+                while queue:
+                    x, y = queue.popleft()
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            neighbor = x + dx, y + dy
+                            if neighbor in remaining:
+                                remaining.remove(neighbor)
+                                region.append(neighbor)
+                                queue.append(neighbor)
+                if len(region) > len(largest):
+                    largest = region
+            self.assertTrue(largest, "Both palms should be visible in these frames")
+            return sum(x for x, _ in largest) / len(largest)
+
+        hands = []
+        for frame in walk.frames[2:7]:
+            pixels = frame.load()
+            hands.append((palm_middle_x(pixels, (63, 111, 100, 133)),
+                          palm_middle_x(pixels, (109, 115, 126, 124))))
+        for number, ((outer, inner), (next_outer, next_inner)) in enumerate(zip(hands, hands[1:]), start=3):
+            self.assertLess((next_outer - outer) * (next_inner - inner), 0,
+                            f"walk frames {number} and {number + 1} must show opposite wrist sweeps")
 
     def test_shipped_walk_restores_the_historical_far_cuff_sequence(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
