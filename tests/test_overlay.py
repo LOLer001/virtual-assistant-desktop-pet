@@ -235,28 +235,28 @@ class OverlayAnimationTests(unittest.TestCase):
                 split_rows = split_rows + 1 if split else 0
                 self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
 
-    def test_shipped_walk_preserves_the_inner_arm_and_body_when_retiming_the_outer_arm(self):
+    def test_shipped_walk_preserves_the_pose_outside_the_visible_far_palm(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         with Image.open(folder / "walk-cycle.webp") as sheet:
             protected = sheet.convert("RGBA")
-        # Mask the outer arm. The rest of each pose matches the f7422c4 walk.
-        for index in range(8):
+        # Each pose matches 2a9387f outside the far hand's local patch.
+        for index in range(2, 7):
             x = index * 192
-            protected.paste((0, 0, 0, 0), (x + 70, 122, x + 126, 157))
+            protected.paste((0, 0, 0, 0), (x + 126, 141, x + 149, 155))
         self.assertEqual(sha256(protected.tobytes()).hexdigest(),
-                         "7b0c36b678d2769e516ecdfa345f84fa2b047885a6bda14299f18c9d90961816")
+                         "09b3e4c7ef18dcd7a84e1060ff5097bfc83ef4b03affc63aec3422b2b309526e")
 
-    def test_shipped_walk_swings_the_two_visible_hands_in_opposite_directions(self):
+    def test_shipped_walk_balances_visible_palm_sizes_and_keeps_opposing_sweeps(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
 
-        def palm_middle_x(pixels, box):
+        def palm(pixels, box, red_green, green_blue):
             left, top, right, bottom = box
             remaining = set()
             for y in range(top, bottom):
                 for x in range(left, right):
                     red, green, blue, alpha = pixels[x, y]
-                    if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
+                    if alpha >= 160 and red >= 150 and red - green >= red_green and green - blue >= green_blue:
                         remaining.add((x, y))
             largest = []
             # Isolate the main patch of skin from similarly colored dress trim.
@@ -275,13 +275,21 @@ class OverlayAnimationTests(unittest.TestCase):
                 if len(region) > len(largest):
                     largest = region
             self.assertTrue(largest, "Both palms should be visible in these frames")
-            return sum(x for x, _ in largest) / len(largest)
+            return largest
 
         hands = []
-        for frame in walk.frames[2:7]:
+        for index, frame in enumerate(walk.frames[2:7], start=2):
             pixels = frame.load()
-            hands.append((palm_middle_x(pixels, (63, 111, 100, 133)),
-                          palm_middle_x(pixels, (109, 115, 126, 124))))
+            outer = palm(pixels, (63, 111, 100, 133), 12, 3)
+            # The original far palm has a paler skin tone than the outside hand.
+            inner = palm(pixels, (109, 115, 126, 124), 8, 2)
+            if index in (3, 4, 5):
+                self.assertGreaterEqual(len(inner), len(outer) * 0.4, f"walk frame {index + 1} has a tiny far palm")
+                self.assertLessEqual(len(inner), len(outer) * 0.75, f"walk frame {index + 1} has an oversized far palm")
+            hem = max(x for x in range(107, 133) for y in range(126, 134) if pixels[x, y][3] >= 128)
+            self.assertLessEqual(max(x for x, _ in inner), hem + 2)
+            hands.append((sum(x for x, _ in outer) / len(outer),
+                          sum(x for x, _ in inner) / len(inner)))
         for number, ((outer, inner), (next_outer, next_inner)) in enumerate(zip(hands, hands[1:]), start=3):
             self.assertLess((next_outer - outer) * (next_inner - inner), 0,
                             f"walk frames {number} and {number + 1} must show opposite wrist sweeps")
