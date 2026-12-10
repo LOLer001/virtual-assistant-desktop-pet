@@ -234,6 +234,19 @@ class OverlayAnimationTests(unittest.TestCase):
                 split_rows = split_rows + 1 if split else 0
                 self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
 
+    def test_shipped_walk_keeps_bulk_of_far_sleeve_inside_torso_outline(self):
+        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
+        frames = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"].frames
+        for number, frame in enumerate(frames, start=1):
+            # Compare the front contour below the shoulder, above the area where a cuff can peek out.
+            solid = frame.getchannel("A").point(lambda alpha: 255 if alpha >= 128 else 0)
+            shoulder = solid.crop((83, 95, 123, 98)).getbbox()
+            upper_arm = solid.crop((83, 103, 123, 111)).getbbox()
+            self.assertIsNotNone(shoulder)
+            self.assertIsNotNone(upper_arm)
+            self.assertLessEqual(upper_arm[2] - shoulder[2], 5,
+                                 f"walk frame {number} pushes the far upper sleeve out in front")
+
     def test_rice_variety_occurs_independently_of_other_idle_actions(self):
         overlay = PetOverlay.__new__(PetOverlay)
         overlay.status = Mock(pet="dafeiyu")
