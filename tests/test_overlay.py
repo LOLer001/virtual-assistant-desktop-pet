@@ -247,36 +247,71 @@ class OverlayAnimationTests(unittest.TestCase):
         self.assertEqual(original_regions.hexdigest(),
                          "05ad51714e4b4761e8c3f76b7f1042000d729118e485513e633de7233ba01d4e")
 
-    def test_shipped_walk_swings_paired_arms_in_opposite_phases(self):
+    def test_shipped_walk_keeps_the_far_arm_small_and_moves_it_from_the_shoulder(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
-        paths_x, paths_y, palm_sizes = [], [], []
-        # The two areas at skirt height contain the warm-colored portions of the hands.
-        for left, top, right, bottom in ((63, 111, 100, 132), (107, 109, 130, 132)):
-            centers_x, centers_y, areas = [], [], []
-            for frame in walk.frames:
-                pixels = frame.load()
-                hand = []
-                for y in range(top, bottom):
-                    for x in range(left, right):
-                        red, green, blue, alpha = pixels[x, y]
-                        if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
-                            hand.append((x, y))
-                self.assertGreaterEqual(len(hand), 14, "The hand must stay visible throughout the cycle")
-                areas.append(len(hand))
-                centers_x.append(mean(x for x, _ in hand))
-                centers_y.append(mean(y for _, y in hand))
-            paths_x.append(centers_x)
-            paths_y.append(centers_y)
-            palm_sizes.append(median(areas))
-        spans = [max(path) - min(path) for path in paths_x]
-        self.assertGreaterEqual(min(spans), 6)
-        self.assertGreaterEqual(min(spans) / max(spans), 0.6)
-        self.assertGreaterEqual(min(palm_sizes) / max(palm_sizes), 0.65)
-        # The inner wrist follows the outer wrist from the opposing step on both axes.
-        for paths, required in ((paths_x, 0.9), (paths_y, 0.75)):
-            outer, inner = paths
-            self.assertGreaterEqual(correlation(outer[4:] + outer[:4], inner), required)
+
+        def palm(pixels, box):
+            left, top, right, bottom = box
+            remaining = set()
+            for y in range(top, bottom):
+                for x in range(left, right):
+                    red, green, blue, alpha = pixels[x, y]
+                    if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
+                        remaining.add((x, y))
+            largest = []
+            # Select the main palm so warm apron trim does not count toward its size.
+            while remaining:
+                region = [remaining.pop()]
+                queue = deque(region)
+                while queue:
+                    x, y = queue.popleft()
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            neighbor = x + dx, y + dy
+                            if neighbor in remaining:
+                                remaining.remove(neighbor)
+                                region.append(neighbor)
+                                queue.append(neighbor)
+                if len(region) > len(largest):
+                    largest = region
+            return largest
+
+        near_x, far_x, near_y, far_y, far_upper_x = [], [], [], [], []
+        near_area, far_area = [], []
+        for index, frame in enumerate(walk.frames):
+            pixels = frame.load()
+            near = palm(pixels, (63, 111, 100, 133))
+            far = palm(pixels, (106, 108, 130, 132))
+            self.assertTrue(near)
+            self.assertGreaterEqual(len(far), 10, "The far hand should peek out throughout the cycle")
+            near_area.append(len(near))
+            far_area.append(len(far))
+            near_x.append(mean(x for x, _ in near))
+            far_x.append(mean(x for x, _ in far))
+            near_y.append(mean(y for _, y in near))
+            far_y.append(mean(y for _, y in far))
+            far_upper_x.append(mean(max(x for x in range(106, 130) if pixels[x, y][3] >= 128)
+                                    for y in range(105, 111)))
+            hem_edge = max(x for x in range(107, 133) for y in range(126, 134) if pixels[x, y][3] >= 128)
+            self.assertLessEqual(max(x for x, _ in far), hem_edge + 2)
+            if index not in (0, 1, 7):  # The palm is exposed along the forward part of the swing.
+                continue
+            palm_middle = round(far_y[-1])
+            for y in range(palm_middle - 1, palm_middle + 2):
+                skin_edge = max((x for x, row in far if row == y), default=0)
+                rim_edge = max((x for x in range(106, 130) if pixels[x, y][3] >= 128), default=0)
+                if not 0 < rim_edge - skin_edge <= 3:
+                    continue
+                dark_rim = sum(max(pixels[x, y][:2]) < 40 for x in range(skin_edge + 1, rim_edge + 1))
+                self.assertLessEqual(dark_rim, 1, "The exposed palm should have a thin edge")
+
+        self.assertLessEqual(median(far_area), median(near_area) * 0.9)
+        self.assertGreaterEqual(correlation(near_x[4:] + near_x[:4], far_x), 0.85)
+        self.assertGreaterEqual(correlation(near_y[4:] + near_y[:4], far_y), 0.6)
+        self.assertGreaterEqual(max(far_x) - min(far_x), 3.5)
+        self.assertGreaterEqual(max(far_upper_x) - min(far_upper_x), 1)
+        self.assertGreaterEqual(correlation(far_upper_x, far_x), 0.75)
 
     def test_shipped_walk_inner_sleeve_edge_keeps_its_navy_color(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
