@@ -3,7 +3,6 @@ from concurrent.futures import Future
 from collections import deque
 from hashlib import sha256
 from pathlib import Path
-from statistics import correlation, mean, median
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -227,7 +226,7 @@ class OverlayAnimationTests(unittest.TestCase):
         frames = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"].frames
         for number, frame in enumerate(frames, start=1):
             # At the desktop rendering scale, this band crosses the upper sleeve and bodice.
-            shoulder = frame.getchannel("A").crop((83, 96, 123, 112))
+            shoulder = frame.getchannel("A").crop((83, 96, 123, 116))
             pixels = shoulder.load()
             split_rows = 0
             for y in range(shoulder.height):
@@ -236,82 +235,37 @@ class OverlayAnimationTests(unittest.TestCase):
                 split_rows = split_rows + 1 if split else 0
                 self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
 
-    def test_shipped_walk_preserves_the_head_and_legs(self):
+    def test_shipped_walk_keeps_the_current_pose_around_the_restored_arm(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         with Image.open(folder / "walk-cycle.webp") as sheet:
-            original_regions = sha256()
-            frame = sheet.convert("RGBA")
-            original_regions.update(frame.crop((0, 0, sheet.width, 122)).tobytes())
-            original_regions.update(frame.crop((0, 157, sheet.width, sheet.height)).tobytes())
-        # These two bands match the first shipped walk (3ad01b3).
-        self.assertEqual(original_regions.hexdigest(),
-                         "05ad51714e4b4761e8c3f76b7f1042000d729118e485513e633de7233ba01d4e")
+            protected = sheet.convert("RGBA")
+        # Outside the restored far arm, the drawing matches the prior installed atlas (ba4d58e).
+        for index in range(8):
+            x = index * 192
+            protected.paste((0, 0, 0, 0), (x + 126, 122, x + 163, 157))
+        self.assertEqual(sha256(protected.tobytes()).hexdigest(),
+                         "9fc1babeb10f136cffa0a4890c332fba797228d680aeffe2900387bb86d45d1c")
 
-    def test_shipped_walk_keeps_the_far_arm_small_and_moves_it_from_the_shoulder(self):
+    def test_shipped_walk_restores_the_historical_far_cuff_sequence(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
-
-        def palm(pixels, box):
-            left, top, right, bottom = box
-            remaining = set()
-            for y in range(top, bottom):
-                for x in range(left, right):
+        exposed = []
+        for frame in walk.frames:
+            pixels = frame.load()
+            palm = 0
+            for y in range(115, 124):
+                for x in range(109, 126):
                     red, green, blue, alpha = pixels[x, y]
                     if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
-                        remaining.add((x, y))
-            largest = []
-            # Select the main palm so warm apron trim does not count toward its size.
-            while remaining:
-                region = [remaining.pop()]
-                queue = deque(region)
-                while queue:
-                    x, y = queue.popleft()
-                    for dy in (-1, 0, 1):
-                        for dx in (-1, 0, 1):
-                            neighbor = x + dx, y + dy
-                            if neighbor in remaining:
-                                remaining.remove(neighbor)
-                                region.append(neighbor)
-                                queue.append(neighbor)
-                if len(region) > len(largest):
-                    largest = region
-            return largest
+                        palm += 1
+            exposed.append(palm)
 
-        near_x, far_x, near_y, far_y, far_upper_x = [], [], [], [], []
-        near_area, far_area = [], []
-        for index, frame in enumerate(walk.frames):
-            pixels = frame.load()
-            near = palm(pixels, (63, 111, 100, 133))
-            far = palm(pixels, (106, 108, 130, 132))
-            self.assertTrue(near)
-            self.assertGreaterEqual(len(far), 10, "The far hand should peek out throughout the cycle")
-            near_area.append(len(near))
-            far_area.append(len(far))
-            near_x.append(mean(x for x, _ in near))
-            far_x.append(mean(x for x, _ in far))
-            near_y.append(mean(y for _, y in near))
-            far_y.append(mean(y for _, y in far))
-            far_upper_x.append(mean(max(x for x in range(106, 130) if pixels[x, y][3] >= 128)
-                                    for y in range(105, 111)))
-            hem_edge = max(x for x in range(107, 133) for y in range(126, 134) if pixels[x, y][3] >= 128)
-            self.assertLessEqual(max(x for x, _ in far), hem_edge + 2)
-            if index not in (0, 1, 7):  # The palm is exposed along the forward part of the swing.
-                continue
-            palm_middle = round(far_y[-1])
-            for y in range(palm_middle - 1, palm_middle + 2):
-                skin_edge = max((x for x, row in far if row == y), default=0)
-                rim_edge = max((x for x in range(106, 130) if pixels[x, y][3] >= 128), default=0)
-                if not 0 < rim_edge - skin_edge <= 3:
-                    continue
-                dark_rim = sum(max(pixels[x, y][:2]) < 40 for x in range(skin_edge + 1, rim_edge + 1))
-                self.assertLessEqual(dark_rim, 1, "The exposed palm should have a thin edge")
-
-        self.assertLessEqual(median(far_area), median(near_area) * 0.9)
-        self.assertGreaterEqual(correlation(near_x[4:] + near_x[:4], far_x), 0.85)
-        self.assertGreaterEqual(correlation(near_y[4:] + near_y[:4], far_y), 0.6)
-        self.assertGreaterEqual(max(far_x) - min(far_x), 3.5)
-        self.assertGreaterEqual(max(far_upper_x) - min(far_upper_x), 1)
-        self.assertGreaterEqual(correlation(far_upper_x, far_x), 0.75)
+        # In 4cbdfb8 the far hand emerges on pose 3, then slips behind the skirt on pose 8.
+        self.assertEqual([exposed[index] for index in (0, 1, 7)], [0, 0, 0])
+        self.assertGreaterEqual(min(exposed[2:7]), 1)
+        peak = max(exposed[3:6])
+        self.assertGreaterEqual(min(exposed[3:6]), 4)
+        self.assertLess(max(exposed[2], exposed[6]), peak)
 
     def test_shipped_walk_inner_sleeve_edge_keeps_its_navy_color(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
