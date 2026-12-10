@@ -220,6 +220,20 @@ class OverlayAnimationTests(unittest.TestCase):
             self.assertAlmostEqual(gait.distance(gait.cycle_seconds * 2), gait.anchors[-1] * 2)
         self.assertGreater(run.gait.distance(0.8), walk.gait.distance(0.8) * 1.7)
 
+    def test_shipped_walk_has_no_transparent_slit_at_the_far_shoulder(self):
+        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
+        frames = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"].frames
+        for number, frame in enumerate(frames, start=1):
+            # At the desktop rendering scale, this band crosses the upper sleeve and bodice.
+            shoulder = frame.getchannel("A").crop((83, 96, 123, 112))
+            pixels = shoulder.load()
+            split_rows = 0
+            for y in range(shoulder.height):
+                solid = [x for x in range(shoulder.width) if pixels[x, y] >= 128]
+                split = any(right - left > 1 for left, right in zip(solid, solid[1:]))
+                split_rows = split_rows + 1 if split else 0
+                self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
+
     def test_rice_variety_occurs_independently_of_other_idle_actions(self):
         overlay = PetOverlay.__new__(PetOverlay)
         overlay.status = Mock(pet="dafeiyu")
