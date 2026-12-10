@@ -23,6 +23,7 @@ from tkinter import ttk
 import webbrowser
 
 from . import desktop_screensense
+from .bubble_surface import BUBBLE_INSET, BubbleSurface
 
 if TYPE_CHECKING:
     from .desktop_interaction import DesktopNudge
@@ -33,6 +34,7 @@ _ASSETS = Path(__file__).with_name("assets")
 _CLEAR = "#ff01fd"
 _PANEL = "#182132"
 _PANEL_EDGE = "#374459"
+_BUBBLE_BORDER = "#7185a1"
 _TEXT = "#f4f7fb"
 _MUTED = "#bac7d9"
 _FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "TkDefaultFont"
@@ -553,26 +555,36 @@ def _place(window: tk.Tk | tk.Toplevel, x: int, y: int) -> None:
         window.geometry(f"+{max(0, x)}+{max(0, y)}")
 
 
-def _round_bubble(window: tk.Toplevel, diameter: int = 34) -> None:
-    if sys.platform != "win32":
+def _show_bubble_at(window: tk.Toplevel, width: int, height: int, x: int, y: int) -> None:
+    # The Tk window contains live controls. Its separate surface supplies only the rim and corners.
+    window.geometry(f"{width}x{height}")
+    window.update_idletasks()
+    inset = BUBBLE_INSET if sys.platform == "win32" else 0
+    position = x + inset, y + inset
+    if not window.winfo_ismapped():
+        _place(window, *position)
+        window.deiconify()
+        window.update_idletasks()
+    _place(window, *position)
+    if sys.platform != "win32" or getattr(window, "_bubble_border_fallback", False):
         return
-    import pywintypes
-    from win32gui import CreateRoundRectRgn, DeleteObject, GetParent, GetWindowRect, SetWindowRgn
 
-    wrapper = GetParent(window.winfo_id()) or window.winfo_id()
-    left, top, right, bottom = GetWindowRect(wrapper)
-    width, height = right - left, bottom - top
-    diameter = min(diameter, width, height)
-    if diameter < 3 or getattr(window, "_bubble_region_size", ()) == (width, height):
-        return
-    region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter)
+    import pywintypes
+    from win32gui import GetParent
+
+    surface = getattr(window, "_bubble_surface", None)
     try:
-        SetWindowRgn(wrapper, region, True)
-    except pywintypes.error:
-        DeleteObject(region)
-    else:
-        # Win32 owns the region after a successful SetWindowRgn.
-        window._bubble_region_size = (width, height)
+        if surface is None:
+            wrapper = GetParent(window.winfo_id()) or window.winfo_id()
+            surface = BubbleSurface(wrapper, _PANEL, _BUBBLE_BORDER)
+            window._bubble_surface = surface
+            window.bind("<Destroy>", lambda event: surface.close() if event.widget is window else None, add="+")
+        surface.show()
+    except (OSError, pywintypes.error):
+        if surface is not None:
+            surface.close()
+        window._bubble_border_fallback = True
+        window.configure(highlightthickness=1, highlightbackground=_BUBBLE_BORDER, highlightcolor=_BUBBLE_BORDER)
 
 
 def _preserve_observation_focus(root: tk.Tk, canvas: tk.Canvas, retry_pending):
@@ -1077,7 +1089,7 @@ class PetOverlay:
             bubble.bind("<Escape>", lambda _event: self._hide_bubble())
             self.bubble = bubble
 
-            body = tk.Frame(bubble, bg=_PANEL, padx=16, pady=13)
+            body = tk.Frame(bubble, bg=_PANEL, padx=11, pady=7)
             body.pack(fill="both", expand=True)
             heading = tk.Frame(body, bg=_PANEL)
             heading.pack(fill="x", pady=(0, 9))
@@ -1091,7 +1103,7 @@ class PetOverlay:
                                         anchor="w")
             self.state_label.pack(anchor="w")
             self.detail_label = tk.Label(body, bg=_PANEL, fg=_TEXT, font=(_FONT, 10), anchor="w",
-                                         justify="left", wraplength=276)
+                                         justify="left", wraplength=274)
             self.detail_label.pack(anchor="w", pady=(5, 9))
             footer = tk.Frame(body, bg=_PANEL)
             footer.pack(fill="x")
@@ -1115,20 +1127,17 @@ class PetOverlay:
         else:
             self.link_button.pack_forget()
         self.bubble.update_idletasks()
-        width = 312
-        height = self.bubble.winfo_reqheight()
+        inset = BUBBLE_INSET if sys.platform == "win32" else 0
+        content_width = 312 - 2 * inset
+        content_height = self.bubble.winfo_reqheight()
+        width, height = content_width + 2 * inset, content_height + 2 * inset
         pet_x, pet_y = self.root.winfo_x(), self.root.winfo_y()
         left, top, right, bottom = _work_area(self.root, pet_x + self.WIDTH // 2, pet_y + 2)
         x = max(left + 6, min(right - width - 6, pet_x + self.WIDTH // 2 - width // 2))
         y = pet_y - height - 8
         if y < top + 6:
             y = min(pet_y + self.HEIGHT + 8, bottom - height - 6)
-        self.bubble.geometry(f"{width}x{height}")
-        self.bubble.deiconify()
-        self.bubble.update_idletasks()
-        _place(self.bubble, x, y)
-        _round_bubble(self.bubble)
-        self.bubble.lift()
+        _show_bubble_at(self.bubble, content_width, content_height, x, y)
 
     def _open_link(self) -> None:
         if self.status.url:
@@ -1382,7 +1391,7 @@ class _DesktopOverlay:
         popup.bind("<Button-1>", lambda _event: self.cancel())
         if mood:
             self._add_thought_sticker(popup, mood)
-        tk.Label(popup, text=text, bg=_PANEL, fg=_TEXT, font=(_FONT, 10), padx=15, pady=10,
+        tk.Label(popup, text=text, bg=_PANEL, fg=_TEXT, font=(_FONT, 10), padx=9, pady=5,
                  wraplength=236, justify="left").pack()
         if url:
             button = tk.Button(popup, text="打开 B 站作品 ↗", command=lambda: self._open_thought_link(url),
@@ -1400,7 +1409,8 @@ class _DesktopOverlay:
         except Exception:
             popup.destroy()
             return False
-        width, height = popup.winfo_reqwidth(), popup.winfo_reqheight()
+        content_width, content_height = popup.winfo_reqwidth(), popup.winfo_reqheight()
+        width, height = content_width + 2 * BUBBLE_INSET, content_height + 2 * BUBBLE_INSET
         pet_x, pet_y = self.root.winfo_x(), self.root.winfo_y()
         center_x = pet_x + self.pet.WIDTH // 2
         left, top, right, bottom = _work_area(self.root, center_x, pet_y)
@@ -1408,10 +1418,7 @@ class _DesktopOverlay:
         y = pet_y + 5 - height
         if y < top + 4:
             y = max(top + 4, min(bottom - height - 4, pet_y + self.pet.HEIGHT + 4))
-        popup.deiconify()
-        _place(popup, x, y)
-        popup.update_idletasks()
-        _round_bubble(popup)
+        _show_bubble_at(popup, content_width, content_height, x, y)
         self.thought = popup
         self.expires_at = monotonic() + (10 if url else 8 if cancellable else 6)
         return True
@@ -1440,7 +1447,7 @@ class _DesktopOverlay:
         self._last_sticker = image_id
         label = tk.Label(popup, image=frames[0][0], bg=_PANEL, borderwidth=0)
         label.frames = frames
-        label.pack(padx=13, pady=(10, 0))
+        label.pack(padx=7, pady=(4, 0))
         if len(frames) > 1:
             token = None
 
