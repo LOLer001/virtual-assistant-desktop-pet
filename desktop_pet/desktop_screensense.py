@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import blake2s
 from pathlib import Path
@@ -42,6 +43,9 @@ if sys.platform == "win32":
     _PROCESS_IMAGE = _KERNEL32.QueryFullProcessImageNameW
     _PROCESS_IMAGE.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
     _PROCESS_IMAGE.restype = wintypes.BOOL
+    _DWM_ATTRIBUTE = ctypes.WinDLL("dwmapi").DwmGetWindowAttribute
+    _DWM_ATTRIBUTE.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+    _DWM_ATTRIBUTE.restype = wintypes.LONG
 
 
 _PRIVATE_APPS = {"lockapp.exe", "logonui.exe", "consent.exe", "credentialuibroker.exe", "authhost.exe"}
@@ -200,44 +204,138 @@ def target_is_current(target: WindowTarget) -> bool:
         return False
 
 
-def _capture_client(target: WindowTarget, still_current) -> Image.Image | None:
-    """Render the target client to a private GDI device context."""
-    window = target.window
+def _render_gdi(window: int, width: int, height: int, paint, *, max_side: int = 1280) -> Image.Image | None:
+    if width < 24 or height < 24 or width * height > 16_000_000:
+        return None
+    window_dc = win32gui.GetDC(window)
     try:
-        _, _, width, height = win32gui.GetClientRect(window)
-        if width < 24 or height < 24 or width * height > 16_000_000:
-            return None
-        # Probe responsiveness before invoking synchronous PrintWindow on a background thread.
-        win32gui.SendMessageTimeout(window, win32con.WM_NULL, 0, 0, win32con.SMTO_ABORTIFHUNG, 180)
-        if not still_current():
-            return None
-        window_dc = win32gui.GetDC(window)
+        screen = win32ui.CreateDCFromHandle(window_dc)
+        memory = screen.CreateCompatibleDC()
         try:
-            screen = win32ui.CreateDCFromHandle(window_dc)
-            memory = screen.CreateCompatibleDC()
+            bitmap = win32ui.CreateBitmap()
+            bitmap.CreateCompatibleBitmap(screen, width, height)
             try:
-                bitmap = win32ui.CreateBitmap()
-                bitmap.CreateCompatibleBitmap(screen, width, height)
                 previous = memory.SelectObject(bitmap)
                 try:
-                    # PW_CLIENTONLY | PW_RENDERFULLCONTENT. No desktop BitBlt fallback.
                     memory.PatBlt((0, 0), (width, height), win32con.BLACKNESS)
-                    if not (_PRINT_WINDOW(window, memory.GetSafeHdc(), 3)
-                            or _PRINT_WINDOW(window, memory.GetSafeHdc(), 1)):
+                    if not paint(memory, screen):
                         return None
                     pixels = bitmap.GetBitmapBits(True)
                     frame = Image.frombytes("RGB", (width, height), pixels, "raw", "BGRX", 0, 1)
                 finally:
                     memory.SelectObject(previous)
-                    win32gui.DeleteObject(bitmap.GetHandle())
             finally:
-                memory.DeleteDC()
+                win32gui.DeleteObject(bitmap.GetHandle())
         finally:
-            win32gui.ReleaseDC(window, window_dc)
+            memory.DeleteDC()
+    finally:
+        win32gui.ReleaseDC(window, window_dc)
+    frame.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return frame if any(low != high for low, high in frame.getextrema()) else None
+
+
+def _capture_client(target: WindowTarget, still_current) -> Image.Image | None:
+    """Render the selected client into memory, including supported GPU-rendered clients."""
+    window = target.window
+    try:
+        _, _, width, height = win32gui.GetClientRect(window)
+        win32gui.SendMessageTimeout(window, win32con.WM_NULL, 0, 0, win32con.SMTO_ABORTIFHUNG, 180)
+        if not still_current():
+            return None
+
+        def paint(memory, _screen):
+            dc = memory.GetSafeHdc()
+            return _PRINT_WINDOW(window, dc, 3) or _PRINT_WINDOW(window, dc, 1)
+
+        return _render_gdi(window, width, height, paint)
     except (OSError, ValueError, RuntimeError, pywintypes.error, win32ui.error):
         return None
-    frame.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
-    return frame if any(low != high for low, high in frame.getextrema()) else None
+
+
+@contextmanager
+def _physical_coordinates():
+    previous_dpi = _SET_THREAD_DPI_CONTEXT(-4) if _SET_THREAD_DPI_CONTEXT is not None else None
+    try:
+        yield
+    finally:
+        if previous_dpi:
+            _SET_THREAD_DPI_CONTEXT(previous_dpi)
+
+
+def _client_box(window: int) -> tuple[int, int, int, int]:
+    x0, y0, x1, y1 = win32gui.GetClientRect(window)
+    left, top = win32gui.ClientToScreen(window, (x0, y0))
+    right, bottom = win32gui.ClientToScreen(window, (x1, y1))
+    return left, top, right, bottom
+
+
+def _box_intersection(first: tuple[int, int, int, int], second: tuple[int, int, int, int]):
+    left, top = max(first[0], second[0]), max(first[1], second[1])
+    right, bottom = min(first[2], second[2]), min(first[3], second[3])
+    return (left, top, right, bottom) if left < right and top < bottom else None
+
+
+def _trim_overlap(box: tuple[int, int, int, int], obstacle: tuple[int, int, int, int]):
+    overlap = _box_intersection(box, obstacle)
+    if overlap is None:
+        return box
+    left, top, right, bottom = box
+    cut_left, cut_top, cut_right, cut_bottom = overlap
+    visible = ((left, top, cut_left, bottom), (cut_right, top, right, bottom),
+               (left, top, right, cut_top), (left, cut_bottom, right, bottom))
+    return max((part for part in visible if part[2] - part[0] >= 24 and part[3] - part[1] >= 24),
+               key=lambda part: (part[2] - part[0]) * (part[3] - part[1]), default=None)
+
+
+def _visible_client_box(window: int):
+    style = win32gui.GetWindowLong(window, win32con.GWL_EXSTYLE)
+    if style & win32con.WS_EX_LAYERED:
+        return None
+    left, top, right, bottom = _client_box(window)
+    monitor = win32api.MonitorFromWindow(window, win32con.MONITOR_DEFAULTTONEAREST)
+    box = _box_intersection((left + 8, top + 8, right - 8, bottom - 8), win32api.GetMonitorInfo(monitor)["Monitor"])
+    covering = window
+    for _ in range(160):
+        if box is None:
+            return None
+        covering = win32gui.GetWindow(covering, win32con.GW_HWNDPREV)
+        if not covering:
+            break
+        if win32gui.IsWindowVisible(covering) and not win32gui.IsIconic(covering):
+            cloaked = wintypes.DWORD()
+            if _DWM_ATTRIBUTE(covering, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                continue
+            # Trim the full covering bounds, including the invisible resize border.
+            box = _trim_overlap(box, win32gui.GetWindowRect(covering))
+    else:
+        return None
+    left, top, right, bottom = box
+    points = ((left, top), (right - 1, top), (left, bottom - 1), (right - 1, bottom - 1),
+              ((left + right) // 2, (top + bottom) // 2))
+    return box if all(win32gui.GetAncestor(win32gui.WindowFromPoint(point), win32con.GA_ROOT) == window
+                      for point in points) else None
+
+
+def _capture_visible_client(target: WindowTarget, still_current) -> Image.Image | None:
+    """For manual reads, copy only one unoccluded rectangle inside the foreground client."""
+    try:
+        with _physical_coordinates():
+            if not window_is_current(target.window) or (box := _visible_client_box(target.window)) is None:
+                return None
+            left, top, right, bottom = box
+            width, height = right - left, bottom - top
+
+            def paint(memory, screen):
+                memory.BitBlt((0, 0), (width, height), screen, (left, top), win32con.SRCCOPY)
+                return True
+
+            shot = _render_gdi(0, width, height, paint, max_side=1800)
+            if (window_is_current(target.window) and still_current()
+                    and _visible_client_box(target.window) == box):
+                return shot
+    except (OSError, ValueError, RuntimeError, pywintypes.error, win32ui.error):
+        pass
+    return None
 
 
 _OCR_SCRIPT = r"""
@@ -307,7 +405,9 @@ function Test-Target {
 }
 if (!(Test-Target)) { exit 2 }
 $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($window))
-$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+$c = [System.Windows.Automation.ControlType]
+$textControls = @($c::Document, $c::Text, $c::Edit, $c::Pane, $c::Custom, $c::ListItem)
 $remaining = 1400
 $visited = 0
 $seen = [Collections.Generic.HashSet[string]]::new()
@@ -319,27 +419,40 @@ function Write-VisibleText([string]$value) {
         $script:remaining -= $value.Length
     }
 }
+function Test-ClientRect($rect) {
+    !$rect.IsEmpty -and $rect.Right -gt $left -and $rect.Bottom -gt $top -and
+        $rect.Left -lt $right -and $rect.Top -lt $bottom
+}
+function Read-ElementText($node, $info) {
+    $type = $info.ControlType
+    if ($type -eq $c::Text -or $type -eq $c::ListItem) {
+        Write-VisibleText $info.Name
+    }
+    if ($type -notin $textControls) { return }
+    $pattern = $null
+    if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+        foreach ($range in $pattern.GetVisibleRanges()) {
+            if (!(Test-Target)) { exit 2 }
+            if ($script:remaining -le 0) { break }
+            foreach ($rect in $range.GetBoundingRectangles()) {
+                if (Test-ClientRect $rect) {
+                    Write-VisibleText ($range.GetText($script:remaining))
+                    break
+                }
+            }
+        }
+    }
+}
 function Read-Children($parent, [int]$depth) {
-    if ($depth -gt 12) { return }
+    if ($depth -gt 18) { return }
     $node = $walker.GetFirstChild($parent)
-    while ($node -and $script:visited -lt 120 -and $script:remaining -gt 0) {
+    while ($node -and $script:visited -lt 160 -and $script:remaining -gt 0) {
         if (!(Test-Target)) { exit 2 }
         $script:visited++
         $info = $node.Current
-        $rect = $info.BoundingRectangle
-        if (!$info.IsPassword -and !$info.IsOffscreen -and !$rect.IsEmpty -and
-            $rect.Right -gt $left -and $rect.Bottom -gt $top -and $rect.Left -lt $right -and $rect.Top -lt $bottom) {
-            $type = $info.ControlType
-            if ($type -eq [System.Windows.Automation.ControlType]::Text) {
-                Write-VisibleText $info.Name
-            } elseif ($type -eq [System.Windows.Automation.ControlType]::Document) {
-                $pattern = $null
-                if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
-                    foreach ($range in $pattern.GetVisibleRanges()) {
-                        if ($script:remaining -le 0) { break }
-                        Write-VisibleText ($range.GetText($script:remaining))
-                    }
-                }
+        if (!$info.IsPassword -and !$info.IsOffscreen) {
+            if (Test-ClientRect $info.BoundingRectangle) {
+                Read-ElementText $node $info
             }
             Read-Children $node ($depth + 1)
         }
@@ -371,21 +484,27 @@ def _recognize(frame: Image.Image) -> str | None:
 
 
 def _read_window_text(target: WindowTarget, *, pinned: bool) -> str | None:
-    # Query only the selected client's visible text and do not read values from editable controls.
+    # Query visible text ranges and skip password controls. Never use editable ValuePattern values.
     # UI Automation uses physical screen coordinates even when Tk runs in DPI-virtualized coordinates.
-    previous_dpi = _SET_THREAD_DPI_CONTEXT(-4) if _SET_THREAD_DPI_CONTEXT is not None else None
     try:
-        x0, y0, x1, y1 = win32gui.GetClientRect(target.window)
-        left, top = win32gui.ClientToScreen(target.window, (x0, y0))
-        right, bottom = win32gui.ClientToScreen(target.window, (x1, y1))
+        with _physical_coordinates():
+            left, top, right, bottom = _client_box(target.window)
     except (OSError, pywintypes.error):
         return None
-    finally:
-        if previous_dpi:
-            _SET_THREAD_DPI_CONTEXT(previous_dpi)
     pet_process = os.getpid() if pinned else 0
     data = f"{target.window} {target.pid} {pet_process} {left} {top} {right} {bottom}\n".encode("ascii")
     return _powershell_text(_UIA_SCRIPT, data, timeout=4)
+
+
+def _has_body_text(text: str | None) -> bool:
+    return bool(text and any(len(re.findall(r"[\u3400-\u9fff]", line)) >= 9
+                             or len(re.findall(r"[A-Za-z]{2,}", line)) >= 3
+                             for line in text.splitlines()))
+
+
+def _text_observation(target: WindowTarget, text: str, origin: str, fingerprint: str = "") -> WindowObservation:
+    return WindowObservation(target.app, target.title, text, target.window,
+                             fingerprint or blake2s(text.encode("utf-8"), digest_size=8).hexdigest(), origin)
 
 
 def observe_window(target: WindowTarget | None = None, *, fresh: bool = False) -> WindowObservation | None:
@@ -406,43 +525,54 @@ def observe_window(target: WindowTarget | None = None, *, fresh: bool = False) -
         def still_current() -> bool:
             return target_is_current(target) if pinned else _active_target() == target
 
+        accessible = ""
         if pinned:
-            visible_text = _read_window_text(target, pinned=True)
+            accessible = _read_window_text(target, pinned=True) or ""
             if not still_current():
                 _cache = None
                 return None
-            if visible_text:
-                fingerprint = blake2s(visible_text.encode("utf-8"), digest_size=8).hexdigest()
-                return WindowObservation(target.app, target.title, visible_text, target.window, fingerprint, "uia")
+            if _has_body_text(accessible):
+                return _text_observation(target, accessible, "uia")
         shot = _capture_client(target, still_current)
         if not still_current():
             _cache = None
             return None
+        recognized = None
+        fingerprint = ""
         if shot is not None:
             fingerprint = _mean_hash(shot)
             probe = _content_probe(shot)
             if (not fresh and _cache is not None and _cache.probe == probe
                     and fingerprint_distance(_cache.observed.fingerprint, fingerprint) <= _CHANGE_THRESHOLD):
-                return _cache.observed
-            recognized = _recognize(shot)
-            if not still_current():
+                recognized = _cache.observed
+            elif text := _recognize(shot):
+                recognized = _text_observation(target, text, "ocr", fingerprint)
+                _cache = _CachedObservation(target, probe, recognized)
+            if recognized is not None and (not pinned or _has_body_text(recognized.text)):
+                if still_current():
+                    return recognized
                 _cache = None
                 return None
-            if recognized:
-                observed = WindowObservation(target.app, target.title, recognized, target.window, fingerprint)
-                _cache = _CachedObservation(target, probe, observed)
-                return observed
         _cache = None
-        if not pinned:
-            visible_text = _read_window_text(target, pinned=False)
-            if not still_current():
-                return None
-            if visible_text:
-                fingerprint = blake2s(visible_text.encode("utf-8"), digest_size=8).hexdigest()
-                return WindowObservation(target.app, target.title, visible_text, target.window, fingerprint, "uia")
+        if not still_current():
+            return None
+        if pinned:
+            if visible := _capture_visible_client(target, still_current):
+                text = _recognize(visible)
+                if not still_current():
+                    return None
+                if text and (recognized is None or _has_body_text(text)):
+                    return _text_observation(target, text, "ocr", _mean_hash(visible))
+        else:
+            accessible = _read_window_text(target, pinned=False) or ""
+        if not still_current():
+            return None
+        if recognized is not None:
+            return recognized
+        if accessible:
+            return _text_observation(target, accessible, "uia")
         if shot is not None or target.title:
-            return WindowObservation(target.app, target.title, "", target.window,
-                                     fingerprint if shot is not None else "", "title")
+            return WindowObservation(target.app, target.title, "", target.window, fingerprint, "title")
         return None
     finally:
         _LOCK.release()

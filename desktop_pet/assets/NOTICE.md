@@ -4,7 +4,7 @@
 
 蓝色大肥鱼桌宠 V2.0.4 的透明图集及原生动作由 YunYueSama 创作。本项目使用 [`codex-deepseek-pet` 的 `f39d905`](https://github.com/YunYueSama/codex-deepseek-pet/tree/f39d905e356e21362c0584cde59271c67fb40baa)，按原 `manifest.v4.json` 的时长和顺序播放原生动作。桌面移动参考了该项目的 `packages/core/walk.cjs`。
 
-本插件的[散步图集](dafeiyu/walk-cycle.webp)和[小跑图集](dafeiyu/run-cycle.webp)分别包含八个透明帧。使用 ImageGen 按原角色比例修订。散步时手臂放松交替摆动，后摆的手收在髋旁。小跑时前臂屈肘，后摆的手收在腰旁。向左播放时镜像。[Preston Blair 的走跑动作参考](https://eclass.aegean.gr/modules/document/file.php/511154/Animation%20Books/Animation%20by%20Preston%20Blair.pdf#page=27)、[人走路时的摆臂实验](https://pmc.ncbi.nlm.nih.gov/articles/PMC2817299/)
+本插件的[散步图集](dafeiyu/walk-cycle.webp)和[小跑图集](dafeiyu/run-cycle.webp)分别包含八个透明帧。使用 ImageGen 按原角色比例修订。散步时双臂从肩旁放松垂下，手腕在裙摆附近小幅交替前后摆动。小跑时前臂屈肘，后摆的手收在腰旁。向左播放时镜像。[Preston Blair 的走跑动作参考](https://eclass.aegean.gr/modules/document/file.php/511154/Animation%20Books/Animation%20by%20Preston%20Blair.pdf#page=27)、[人走路时的摆臂实验](https://pmc.ncbi.nlm.nih.gov/articles/PMC2817299/)
 
 [步态标定](dafeiyu/gait.json)沿用上述帧图姿势，按触地、下沉、经过和蹬离校准帧时长、脚底高度与桌面位移。小跑增加腾空和落地的高度差，走跑都在落地承重时结束。[Richard Williams 的步态参考](https://animation.monmouth.edu/instruct/animation/walk-cycle/)、[Jason Martinsen 的跑步演示](https://www.animationmentor.com/blog/animating-dynamic-run-cycles/)
 

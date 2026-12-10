@@ -302,6 +302,7 @@ class DesktopNoticeTests(unittest.TestCase):
         self.desktop.manual_target = None
         self.desktop.menu_target = None
         self.desktop.retry_observation = False
+        self.desktop.manual_retry = False
         self.desktop.pet = Mock()
         self.desktop.job = None
         self.desktop.closed = False
@@ -391,6 +392,15 @@ class DesktopNoticeTests(unittest.TestCase):
             self.desktop._tick()
         overlay._show_bubble.assert_not_called()
         self.desktop._submit.assert_called_once_with("manual", self.desktop.controller.observe, force=True, target=target)
+
+    def test_losing_the_foreground_twice_releases_click_retry(self):
+        self.desktop.manual_retry = True
+        self.desktop.manual_target = Mock()
+        with patch("desktop_pet.overlay.desktop_screensense.target_is_current", return_value=False):
+            self.desktop._complete("manual", self.future, 100)
+        self.assertFalse(self.desktop.retry_observation)
+        self.assertFalse(self.desktop.manual_retry)
+        self.assertNotIn("再点", self.desktop._show_thought.call_args.args[0])
 
     def test_auto_observation_runs_when_both_observation_and_journal_are_due(self):
         self.desktop.thought = None

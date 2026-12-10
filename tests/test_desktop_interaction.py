@@ -106,7 +106,7 @@ class DesktopInteractionTests(unittest.TestCase):
             manual = fish.observe(force=True)
             self.assertIn("工作台", manual.text)
             self.assertNotIn("项目列表", manual.text)
-            self.assertTrue(manual.retryable)
+            self.assertFalse(manual.retryable)
             self.assertIsNone(manual.app_id)
             window.text = "窗口试验\nValueError: invalid test item"
             self.assertIsNone(fish.observe())
@@ -140,6 +140,23 @@ class DesktopInteractionTests(unittest.TestCase):
         self.assertIn("8 个测试", result[1])
         self.assertIn("都通过", result[1])
         self.assertNotIn("失败", result[1])
+
+    def test_manual_wechat_observation_reacts_to_an_ocr_topic_without_echoing_fragments(self):
+        window = SimpleNamespace(app="weixin.exe", title="微信", window_id=123, text_origin="ocr",
+                                 text="程序的授权在本地目录\n原来的缓存文件可以先备份，换盘后再验证")
+        fish = self.controller()
+        with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
+              patch.object(interaction.desktop_screensense, "window_is_current", return_value=True)):
+            result = fish.observe(force=True)
+        self.assertIn("软件授权", result.text)
+        self.assertNotIn("程序的授权在本地目录", result.text)
+        self.assertFalse(result.retryable)
+        self.assertIsNone(result.app_id)
+
+    def test_manual_accessibility_reads_a_body_line_without_requiring_punctuation(self):
+        result = interaction._reflection("文件\n工具栏\n拿到资料后我们一起看剩下的几页", "微信", "weixin.exe",
+                                         manual=True, text_origin="uia")
+        self.assertIn("一起看剩下的几页", result[1])
 
     def test_automatic_reaction_uses_exact_window_title_and_does_not_repeat(self):
         window = SimpleNamespace(app="msedge.exe", title="角色动作参考教程 - Microsoft Edge", text="",

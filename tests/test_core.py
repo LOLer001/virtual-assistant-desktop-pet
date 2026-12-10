@@ -159,6 +159,36 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         await service.on_message("恢复默认性格")
         self.assertIsNone(reopened.get("tone"))
 
+    async def test_chat_feeling_survives_restart_then_yields_to_present_context(self):
+        self.model.responses = [
+            {"reply": "哈哈，原来是桌宠自己被桌面绊了一跤。"},
+            {"reply": "那个急刹确实有点好笑。"},
+            {"reply": "忙了一天还碰上这事，确实挺累的。"},
+        ]
+        await self.service.on_message("笑死，刚才它在屏幕边上急刹")
+        reopened = Store(self.home / "state.sqlite3")
+        self.addCleanup(reopened.close)
+        service = Service(self.home, self.settings, reopened, self.display, self.model, self.qq, self.bili)
+        self.assertEqual(reopened.get("conversation_feeling")["mode"], "amused")
+        await service.on_message("就是那一下")
+        self.assertIn("上一轮的气氛可以淡淡延续", self.model.calls[-1][0])
+        await service.on_message("不过我今天其实好累")
+        self.assertIn("先接住对方这句里的难处", self.model.calls[-1][0])
+        self.assertEqual(reopened.get("conversation_feeling")["mode"], "care")
+
+    async def test_duplicate_draft_rewrites_prose_without_applying_rewrite_changes(self):
+        old = "它这个急刹车怪好笑的。"
+        self.store.record_turn("这个桌宠会突然停下", old)
+        self.model.responses = [
+            {"reply": "它这个急刹车怪好笑的！"},
+            {"reply": "停在边上那一下，像差点坐过站。",
+             "changes": [{"kind": "topic_add", "value": "科技", "evidence": "再回我刚才那句"}]},
+        ]
+        await self.service.on_message("再回我刚才那句")
+        self.assertEqual(self.qq.sent, ["停在边上那一下，像差点坐过站。"])
+        self.assertIn("把草稿重说一遍", self.model.calls[-1][0])
+        self.assertIsNone(self.store.get("topics"))
+
     async def test_desktop_and_bili_context_feed_private_chat_and_same_thought_is_shared(self):
         self.settings["bilibili"]["allow_comments"] = False
         self.service.journal.record("desktop", "thought", "我刚给那个示波器研究小软件打了个招呼。")
@@ -247,7 +277,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.store.record_turn("private user turn", "private assistant turn")
         self.bili.caption = "先给合成器输入音高。"
         self.model.responses = [{"share": True, "share_note": "这段把音高说得挺直观。",
-                                 "comment": "声库切换会不会影响尾音？", "mention": True}]
+                                 "comment": "声库切换会不会影响尾音？", "comment_basis": "声库", "mention": True}]
         await self.service.browse()
         state = json.loads((self.home / "status.json").read_text(encoding="utf-8"))
         self.assertEqual((state["activity"], state["url"]), ("sharing", _WORK["url"]))
@@ -262,7 +292,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmed_comment_receipt_keeps_only_platform_id_and_mention_intent(self):
         self.bili.comment_id = 54321
-        self.model.responses = [{"comment": "声库切换会不会影响尾音？", "mention": True}]
+        self.model.responses = [{"comment": "声库切换会不会影响尾音？", "comment_basis": "声库", "mention": True}]
         await self.service.browse()
         reopened = Store(self.home / "state.sqlite3")
         try:
@@ -277,23 +307,42 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_topic_share_with_a_specific_question_invites_the_friend(self):
         self.store.set("topics", ["二次元"])
         self.model.responses = [{"share": True, "share_note": "这段比较了两种声库的尾音。",
-                                 "comment": "声库换成气声之后，副歌尾音会变得更短吗？", "mention": False}]
+                                 "comment": "声库换成气声之后，副歌尾音会变得更短吗？",
+                                 "comment_basis": "音高与声库", "mention": False}]
         await self.service.browse()
         self.assertEqual(len(self.qq.sent), 1)
         self.assertTrue(self.bili.comments[0][-1])
+
+    async def test_public_comment_uses_detail_fallback_and_avoids_recent_repeat(self):
+        self.bili.comment_id = 54321
+        self.model.responses = [
+            {"thought": "有点想试一试。", "share": True, "share_note": "这段用了音高控制来合成歌声。",
+             "comment": "生成一段歌声，合成器这回兼任歌手。", "mood": "amused"},
+            {"comment": "生成一段歌声，合成器这回兼任歌手！"},
+            {"comment": "高能反转，我的下巴掉了。", "comment_basis": "天降主角"},
+        ]
+        for identifier in (_WORK["id"], "BV1r2yPYwEwV", "BV1eU4y1Y7EF"):
+            self.bili.items = [{**_WORK, "id": identifier, "url": f"https://www.bilibili.com/video/{identifier}"}]
+            await self.service.browse()
+        self.assertEqual([entry[1] for entry in self.bili.comments], ["生成一段歌声，合成器这回兼任歌手。"])
+        self.assertTrue((self.qq.sent + [item[1] for item in self.qq.stickers])[0].startswith("有点想试一试。"))
+        second_context = json.loads(self.model.calls[1][1][0]["content"])
+        self.assertEqual(second_context["recent_public_comments"], ["生成一段歌声，合成器这回兼任歌手。"])
 
     async def test_bili_reply_uses_public_thread_context_and_continues_after_restart(self):
         self.store.reserve("comment", _WORK["id"])
         self.store.confirm_comment(_WORK["id"], 42, mention_requested=True)
         self.store.record_turn("只在 QQ 中显示的材料", "记住啦")
+        self.store.set("last_seen_work", {**_WORK, "subtitle_excerpt": "副歌测试了声库自带的尾音。"})
         now = int(time.time())
         self.bili.notices = [BiliCommentReply(_WORK["id"], 77, 42, 42, 53, 22, now,
                                               "音高实验", "尾音很特别", "尾音很特别", "用了哪种声库？")]
-        self.model.responses = [{"reply": "我先去辨辨这个尾音。"}]
+        self.model.responses = [{"reply": "我只辨出了这个尾音，具体声库还真没听准。", "reply_basis": "哪种声库"}]
         self.qq.connected = False
         self.assertTrue(await self.service.reply_on_bilibili())
-        self.assertEqual(self.bili.replies, [(53, "我先去辨辨这个尾音。")])
+        self.assertEqual(self.bili.replies, [(53, "我只辨出了这个尾音，具体声库还真没听准。")])
         self.assertIn("用了哪种声库", self.model.calls[0][1][0]["content"])
+        self.assertIn("副歌测试了声库自带的尾音", self.model.calls[0][1][0]["content"])
         self.assertNotIn("只在 QQ 中显示的材料", self.model.calls[0][1][0]["content"])
         reopened = Store(self.home / "state.sqlite3")
         try:
@@ -305,10 +354,10 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
             reopened.set("comments", False)
             self.assertFalse(await service.reply_on_bilibili())
             reopened.set("comments", True)
-            self.model.responses = [{"reply": "怪不得尾音接得这么自然。"}]
+            self.model.responses = [{"reply": "怪不得尾音接得这么自然。", "reply_basis": "固有效果"}]
             self.assertTrue(await service.reply_on_bilibili())
             self.assertEqual(self.bili.replies[-1], (62, "怪不得尾音接得这么自然。"))
-            self.assertIn("我先去辨辨这个尾音。", self.model.calls[-1][1][0]["content"])
+            self.assertIn("我只辨出了这个尾音，具体声库还真没听准。", self.model.calls[-1][1][0]["content"])
         finally:
             reopened.close()
 
@@ -320,7 +369,8 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
                                               "音高实验", "尾音很特别", "尾音很特别", "用了哪种声库？")
                              for incoming in (53, 54)]
         self.bili.fail_comment_reply = True
-        self.model.responses = [{"reply": "听着像同一个声库的音高处理。"}, {"reply": "试试这个 https://example.com"}]
+        self.model.responses = [{"reply": "听着像同一个声库的音高处理。", "reply_basis": "哪种声库"},
+                                {"reply": "试试这个 https://example.com", "reply_basis": "哪种声库"}]
         with self.assertLogs("desktop_pet.core", level="WARNING"):
             self.assertFalse(await self.service.reply_on_bilibili())
         self.assertFalse(await self.service.reply_on_bilibili())
@@ -329,6 +379,28 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.has_attempt("comment_reply", "53"))
         self.assertTrue(self.store.has_attempt("comment_reply_skipped", "54"))
         self.assertEqual(self.store.comment_targets(), {42: (_WORK["id"], 42)})
+
+    async def test_public_reply_can_use_latest_phrase_without_separate_basis(self):
+        self.store.reserve("comment", _WORK["id"])
+        self.store.confirm_comment(_WORK["id"], 42, mention_requested=True)
+        now = int(time.time())
+        self.bili.notices = [BiliCommentReply(
+            _WORK["id"], 77, 42, 42, 53, 22, now,
+            "音高实验", "尾音很特别", "尾音很特别", "能加长副歌尾音吗？",
+        )]
+        self.model.responses = [{"reply": "副歌尾音可以先试试调释放，实在不行再换声库。"}]
+        self.assertTrue(await self.service.reply_on_bilibili())
+        self.assertEqual(self.bili.replies, [(53, "副歌尾音可以先试试调释放，实在不行再换声库。")])
+
+    async def test_public_comment_rewrites_invented_hands_on_experience(self):
+        self.model.responses = [
+            {"comment": "我装过这种声库，换音高的时候还踩过坑。", "comment_basis": "音高"},
+            {"reply": "先改音高再挑声库，有点像台词都写完了才找配音。"},
+        ]
+        await self.service.browse()
+        self.assertEqual(len(self.bili.comments), 1)
+        self.assertEqual(self.bili.comments[0][1], "先改音高再挑声库，有点像台词都写完了才找配音。")
+        self.assertIn("围绕作品或对方留言", self.model.calls[-1][0])
 
     def test_existing_database_keeps_old_comment_attempts_and_receipts_are_atomic(self):
         path = self.home / "old-core.sqlite3"

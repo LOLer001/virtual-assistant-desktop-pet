@@ -50,6 +50,23 @@ _DOC_SUBJECTS = (
      "如果是第一次跟着做，我会先翻翻它的环境要求。"),
     (re.compile(r"对比|测评|评测|实测|实验结果|研究报告"), "对比结果我会先看看是不是在同样的条件下测的。"),
 )
+_VISIBLE_TOPICS = (
+    ("软件授权", re.compile(r"授权|许可证|激活"), re.compile(r"缓存|备份|迁移|到期|恢复|安装|旧授权"),
+     "这段在讲软件授权。我会先弄清旧授权还能不能用，再决定动哪些文件。"),
+    ("文件迁移", re.compile(r"备份|迁移|导出|复制"), re.compile(r"文件|目录|数据|记录"),
+     "这段在讲怎么搬或备份文件。我习惯先留一份原件，再确认新地方能打开。"),
+    ("故障排查", re.compile(r"报错|失败|异常|超时|排查"), re.compile(r"版本|启动|服务|连接|复现|日志"),
+     "看起来在排查故障。我会先看它出现在什么操作之后，这比光看报错更容易找原因。"),
+    ("软件安装", re.compile(r"安装|更新|升级"), re.compile(r"版本|依赖|重启|重装|下载"),
+     "这里在说软件的安装或更新。我会先对一下版本，免得跟着另一版的步骤跑。"),
+    ("计划安排", re.compile(r"方案|计划|待办|安排"), re.compile(r"这周|今天|明天|下周|完成|负责人"),
+     "这里在讨论安排。把最先要做的那件事单拎出来，回来看会省一点时间。"),
+    ("画面动作", re.compile(r"动画|分镜|画面"), re.compile(r"节奏|运镜|落脚|镜头|帧|摆臂"),
+     "这段在聊画面或动作节奏。我想先看看它是在哪一帧换重心的。"),
+    ("出行安排", re.compile(r"车票|车次|订房|行程"), re.compile(r"酒店|出发|到达|提前"),
+     "看起来在对行程。我会给换乘或从车站到住处留一点空当。"),
+)
+_UI_LABEL = re.compile(r"^(?:文件|编辑|查看|设置|帮助|菜单|搜索|返回|消息|通讯录|收藏|打开|关闭)(?:\s|$)")
 
 
 @dataclass(frozen=True)
@@ -133,10 +150,18 @@ def _reflection(text: str, title: str, source: str, *, manual: bool, text_origin
                     return subject, f"你在看「{subject[:45]}」呀。{thought}"
             if source in {"excel.exe", "et.exe"} and any(line in {"合计", "汇总", "金额", "总计"} for line in lines):
                 return subject, f"你在看「{subject[:45]}」的汇总。对比几项前，我会先看它们用的是不是同一个单位。"
+    for topic, subject, detail, thought in _VISIBLE_TOPICS:
+        for index, line in enumerate(lines):
+            excerpt = line + "\n" + lines[index + 1] if index + 1 < len(lines) else line
+            if subject.search(line) and detail.search(excerpt):
+                return topic, thought
     if manual and text_origin == "uia":
-        readable = next((line for line in lines if len(line) >= 18 and re.search(r"[。？！.!?]$", line)), "")
+        candidates = [line for line in lines if 10 <= len(line) <= 260 and not _UI_LABEL.match(line)
+                      and sum(char.isalpha() for char in line) >= 8]
+        readable = max(candidates, key=lambda line: min(len(line), 42), default="")
         if readable:
-            return readable, f"我读到这一段「{readable[:58]}」。"
+            fragment = readable if len(readable) <= 55 else f"{readable[:54]}…"
+            return readable, f"看到这一段了：「{fragment}」"
     return None
 
 
@@ -243,8 +268,8 @@ class DesktopInteraction:
                 return DesktopNudge(reaction[1])
             heading = _usable_text(window.title, 56)
             if heading:
-                return DesktopNudge(f"我找到「{heading}」了。里面的文字还认不准，点我一下能再试。", retryable=True)
-            return DesktopNudge("我找到了窗口，里面的文字暂时认不准。点我一下能再试。", retryable=True)
+                return DesktopNudge(f"我看到「{heading}」了。这次只读到了窗口标题。")
+            return DesktopNudge("窗口找到了，这次没有读到可用的内容。")
         choice = (self._pick_app(text, source, settings, window.title)
                   if settings["auto_launch"] and time.time() - self._last_launch() >= _LAUNCH_INTERVAL else None)
         if not reaction and not choice:

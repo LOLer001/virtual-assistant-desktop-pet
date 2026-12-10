@@ -1182,6 +1182,7 @@ class _DesktopOverlay:
         self.manual_target: WindowTarget | None = None
         self.menu_target: WindowTarget | None = None
         self.retry_observation = False
+        self.manual_retry = False
         self.thought: tk.Toplevel | None = None
         self.expires_at = 0.0
         self.manager: tk.Toplevel | None = None
@@ -1229,6 +1230,7 @@ class _DesktopOverlay:
         self.intent = None
         self.manual_at = None
         self.manual_target = None
+        self.manual_retry = False
         if self.job is not None and self.job[0] != "journal-write":
             self.job[2].cancel()
         self._hide_thought()
@@ -1243,6 +1245,7 @@ class _DesktopOverlay:
         self.pet._hide_bubble()
         self.manual_target, self.menu_target = target, None
         self.retry_observation = False
+        self.manual_retry = retry
         # Let the native menu finish closing before starting the observation.
         self.manual_at = monotonic() + (0.15 if retry else 0.45)
 
@@ -1335,6 +1338,11 @@ class _DesktopOverlay:
         self.root.after(200, self._tick)
 
     def _offer_observation_retry(self, text: str = "") -> None:
+        if self.manual_retry:
+            self.manual_retry = False
+            self.retry_observation = False
+            self._show_thought("这次也没连上前台窗口，我先收起来啦。")
+            return
         self.retry_observation = True
         self._show_thought(text or "切回想让我看的窗口，再点我一下。我会接着看。")
 
@@ -1372,6 +1380,8 @@ class _DesktopOverlay:
             shown = self._show_thought(result.text, cancellable=wants_launch)
             if wants_launch and shown:
                 self.intent = (result, now + 2.2)
+        if kind == "manual":
+            self.manual_retry = False
 
     def _show_thought(self, text: str, *, cancellable: bool = False, url: str = "", mood: str = "") -> bool:
         from win32con import GWL_EXSTYLE, WS_EX_NOACTIVATE

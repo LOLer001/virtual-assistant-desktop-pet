@@ -95,11 +95,49 @@ class ScreenSenseTests(unittest.TestCase):
     def test_inaccessible_image_uses_visible_text_from_same_pinned_client(self):
         with (patch.object(screensense, "target_is_current", return_value=True),
               patch.object(screensense, "_capture_client", return_value=None) as capture,
-              patch.object(screensense, "_read_window_text", return_value="visible paragraph") as read):
+              patch.object(screensense, "_read_window_text", return_value="This is a visible paragraph") as read):
             observed = screensense.observe_window(self.target)
         read.assert_called_once_with(self.target, pinned=True)
         capture.assert_not_called()
-        self.assertEqual((observed.window_id, observed.text, observed.text_origin), (12, "visible paragraph", "uia"))
+        self.assertEqual((observed.window_id, observed.text, observed.text_origin), (12, "This is a visible paragraph", "uia"))
+
+    def test_short_control_labels_do_not_preempt_ocr(self):
+        body = "这是窗口里显示的完整测试正文"
+        with (patch.object(screensense, "target_is_current", return_value=True),
+              patch.object(screensense, "_read_window_text", return_value="发送\n设置"),
+              patch.object(screensense, "_capture_client", return_value=_frame("Fixture")),
+              patch.object(screensense, "_recognize", return_value=body),
+              patch.object(screensense, "_capture_visible_client") as visible):
+            result = screensense.observe_window(self.target)
+        self.assertEqual((result.text, result.text_origin), (body, "ocr"))
+        visible.assert_not_called()
+
+    def test_visible_screen_fallback_is_manual_only_and_never_reuses_a_screenshot(self):
+        body = "客户端屏幕里确实能读到测试正文"
+        with (patch.object(screensense, "target_is_current", return_value=True),
+              patch.object(screensense, "_active_target", return_value=self.target),
+              patch.object(screensense, "_read_window_text", return_value="菜单"),
+              patch.object(screensense, "_capture_client", return_value=None),
+              patch.object(screensense, "_capture_visible_client", return_value=_frame("Fixture")) as visible,
+              patch.object(screensense, "_recognize", return_value=body)):
+            self.assertEqual(screensense.observe_window().text, "菜单")
+            visible.assert_not_called()
+            self.assertEqual(screensense.observe_window(self.target).text, body)
+            visible.assert_called_once()
+        self.assertIsNone(screensense._cache)
+
+    def test_visible_client_capture_discards_result_when_occlusion_changes(self):
+        with (patch.object(screensense, "_physical_coordinates"),
+              patch.object(screensense, "window_is_current", return_value=True),
+              patch.object(screensense, "_visible_client_box", side_effect=[(0, 0, 100, 60), (0, 0, 70, 60)]),
+              patch.object(screensense, "_render_gdi", return_value=_frame("Fixture")) as render):
+            self.assertIsNone(screensense._capture_visible_client(self.target, lambda: True))
+        self.assertEqual(render.call_args.args[:3], (0, 100, 60))
+
+    def test_visible_client_trim_never_includes_the_covering_rectangle(self):
+        box = screensense._trim_overlap((0, 0, 200, 120), (140, 80, 240, 170))
+        self.assertEqual(box, (0, 0, 140, 120))
+        self.assertIsNone(screensense._trim_overlap((0, 0, 60, 60), (10, 10, 70, 70)))
 
     def test_focus_change_during_accessibility_read_discards_text(self):
         with (patch.object(screensense, "target_is_current", side_effect=[True, False]),
@@ -110,6 +148,7 @@ class ScreenSenseTests(unittest.TestCase):
     def test_pinned_window_with_no_readable_contents_keeps_its_verified_title(self):
         with (patch.object(screensense, "target_is_current", return_value=True),
               patch.object(screensense, "_capture_client", return_value=None),
+              patch.object(screensense, "_capture_visible_client", return_value=None),
               patch.object(screensense, "_read_window_text", return_value="")):
             observed = screensense.observe_window(self.target)
         self.assertEqual((observed.title, observed.text), ("Fixture", ""))
