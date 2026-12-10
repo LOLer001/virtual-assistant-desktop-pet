@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import re
 import subprocess
 import sys
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import blake2s
 from pathlib import Path
+from statistics import median
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageOps
 
 if sys.platform == "win32":
     import ctypes
@@ -52,8 +54,21 @@ _PRIVATE_APPS = {"lockapp.exe", "logonui.exe", "consent.exe", "credentialuibroke
 _OWN_TITLES = {"虚拟助手桌宠", "大肥鱼桌宠", "白龙娘桌宠"}
 _HAN_SPACES = re.compile(r"(?<=[\u3400-\u9fff，。！？、：]) +(?=[\u3400-\u9fff，。！？、：])")
 _OCR_LIMIT = 1400
+_CHAT_APPS = {"weixin.exe", "wechat.exe", "wechatappex.exe"}
 _CHANGE_THRESHOLD = 6
 _LOCK = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class VisualLine:
+    """An OCR fragment and its normalized position within the visible client."""
+
+    text: str = field(repr=False)
+    x: float
+    y: float
+    width: float
+    height: float
+    lane: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +79,8 @@ class WindowObservation:
     window_id: int
     fingerprint: str
     text_origin: str = "ocr"
+    visual_lines: tuple[VisualLine, ...] = field(default=(), repr=False)
+    image: bytes | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,28 +292,37 @@ def _box_intersection(first: tuple[int, int, int, int], second: tuple[int, int, 
     return (left, top, right, bottom) if left < right and top < bottom else None
 
 
-def _trim_overlap(box: tuple[int, int, int, int], obstacle: tuple[int, int, int, int]):
+def _exclude_overlap(box: tuple[int, int, int, int], obstacle: tuple[int, int, int, int]):
     overlap = _box_intersection(box, obstacle)
     if overlap is None:
-        return box
+        return (box,)
     left, top, right, bottom = box
     cut_left, cut_top, cut_right, cut_bottom = overlap
-    visible = ((left, top, cut_left, bottom), (cut_right, top, right, bottom),
-               (left, top, right, cut_top), (left, cut_bottom, right, bottom))
-    return max((part for part in visible if part[2] - part[0] >= 24 and part[3] - part[1] >= 24),
-               key=lambda part: (part[2] - part[0]) * (part[3] - part[1]), default=None)
+    visible = ((left, top, right, cut_top), (left, cut_bottom, right, bottom),
+               (left, cut_top, cut_left, cut_bottom), (cut_right, cut_top, right, cut_bottom))
+    return tuple(part for part in visible if part[2] - part[0] >= 24 and part[3] - part[1] >= 24)
 
 
-def _visible_client_box(window: int):
+def _region_belongs_to(window: int, box: tuple[int, int, int, int]) -> bool:
+    left, top, right, bottom = box
+    points = ((left, top), (right - 1, top), (left, bottom - 1), (right - 1, bottom - 1),
+              ((left + right) // 2, (top + bottom) // 2))
+    return all(win32gui.GetAncestor(win32gui.WindowFromPoint(point), win32con.GA_ROOT) == window for point in points)
+
+
+def _visible_client_view(window: int):
     style = win32gui.GetWindowLong(window, win32con.GWL_EXSTYLE)
     if style & win32con.WS_EX_LAYERED:
         return None
     left, top, right, bottom = _client_box(window)
-    monitor = win32api.MonitorFromWindow(window, win32con.MONITOR_DEFAULTTONEAREST)
-    box = _box_intersection((left + 8, top + 8, right - 8, bottom - 8), win32api.GetMonitorInfo(monitor)["Monitor"])
+    client = left + 5, top + 5, right - 5, bottom - 5
+    if client[2] <= client[0] or client[3] <= client[1]:
+        return None
+    regions = [part for _, _, monitor in win32api.EnumDisplayMonitors()
+               if (part := _box_intersection(client, monitor))]
     covering = window
     for _ in range(160):
-        if box is None:
+        if not regions or len(regions) > 64:
             return None
         covering = win32gui.GetWindow(covering, win32con.GW_HWNDPREV)
         if not covering:
@@ -306,32 +332,36 @@ def _visible_client_box(window: int):
             if _DWM_ATTRIBUTE(covering, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
                 continue
             # Trim the full covering bounds, including the invisible resize border.
-            box = _trim_overlap(box, win32gui.GetWindowRect(covering))
+            obstacle = win32gui.GetWindowRect(covering)
+            regions = [part for box in regions for part in _exclude_overlap(box, obstacle)]
     else:
         return None
-    left, top, right, bottom = box
-    points = ((left, top), (right - 1, top), (left, bottom - 1), (right - 1, bottom - 1),
-              ((left + right) // 2, (top + bottom) // 2))
-    return box if all(win32gui.GetAncestor(win32gui.WindowFromPoint(point), win32con.GA_ROOT) == window
-                      for point in points) else None
+    visible = tuple(box for box in regions if _region_belongs_to(window, box))
+    return (client, visible) if visible else None
 
 
 def _capture_visible_client(target: WindowTarget, still_current) -> Image.Image | None:
-    """For manual reads, copy only one unoccluded rectangle inside the foreground client."""
+    """Copy visible portions of the chosen client without sampling covering windows."""
     try:
         with _physical_coordinates():
-            if not window_is_current(target.window) or (box := _visible_client_box(target.window)) is None:
+            if not still_current() or (view := _visible_client_view(target.window)) is None:
                 return None
+            box, regions = view
             left, top, right, bottom = box
             width, height = right - left, bottom - top
+            if width < 24 or height < 24 or width * height > 16_000_000:
+                return None
 
             def paint(memory, screen):
-                memory.BitBlt((0, 0), (width, height), screen, (left, top), win32con.SRCCOPY)
+                memory.PatBlt((0, 0), (width, height), win32con.WHITENESS)
+                for x0, y0, x1, y1 in regions:
+                    if not still_current() or not _region_belongs_to(target.window, (x0, y0, x1, y1)):
+                        return False
+                    memory.BitBlt((x0 - left, y0 - top), (x1 - x0, y1 - y0), screen, (x0, y0), win32con.SRCCOPY)
                 return True
 
-            shot = _render_gdi(0, width, height, paint, max_side=1800)
-            if (window_is_current(target.window) and still_current()
-                    and _visible_client_box(target.window) == box):
+            shot = _render_gdi(0, width, height, paint, max_side=2000)
+            if still_current() and _visible_client_view(target.window) == view:
                 return shot
     except (OSError, ValueError, RuntimeError, pywintypes.error, win32ui.error):
         pass
@@ -371,7 +401,14 @@ try {
         $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
         if ($null -eq $engine) { exit 2 }
         $result = Read-Result ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-        [Console]::WriteLine(($result.Lines | ForEach-Object { $_.Text }) -join "`n")
+        $lines = @(foreach ($line in ($result.Lines | Select-Object -First 180)) {
+            $words = @(foreach ($word in ($line.Words | Select-Object -First 80)) {
+                $rect = $word.BoundingRect
+                [pscustomobject]@{ text = $word.Text; x = $rect.X; y = $rect.Y; w = $rect.Width; h = $rect.Height }
+            })
+            [pscustomobject]@{ words = $words }
+        })
+        [Console]::WriteLine((ConvertTo-Json -InputObject $lines -Depth 4 -Compress))
     } finally { $bitmap.Dispose() }
 } finally {
     $writer.Dispose()
@@ -463,7 +500,7 @@ if ($root -and !$root.Current.IsPassword) { Read-Children $root 1 }
 """
 
 
-def _powershell_text(script: str, data: bytes, timeout: int) -> str | None:
+def _powershell_output(script: str, data: bytes, timeout: int) -> str | None:
     command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     powershell = Path(win32api.GetSystemDirectory()) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     try:
@@ -474,13 +511,189 @@ def _powershell_text(script: str, data: bytes, timeout: int) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return _clean_text(run.stdout.decode("utf-8", errors="replace"), _OCR_LIMIT) if run.returncode == 0 else None
+    if run.returncode == 0 and len(run.stdout) <= 256_000:
+        return run.stdout.decode("utf-8", errors="replace")
+    return None
+
+
+def _fragment_bounds(words):
+    return (min(word[1] for word in words), min(word[2] for word in words),
+            max(word[1] + word[3] for word in words), max(word[2] + word[4] for word in words))
+
+
+def _chat_lane(frame: Image.Image, box: tuple[int, int, int, int]) -> str:
+    left, top, right, bottom = box
+    w, h = frame.size
+    mid_x, mid_y = (left + right) // 2, (top + bottom) // 2
+    if top < h * .12 or left < w * .13:
+        return ""
+    inset = max(2, (bottom - top) // 5)
+    points = ((left - inset, mid_y), (right + inset, mid_y), (mid_x, top - inset), (mid_x, bottom + inset))
+    pixels = [frame.getpixel((x, y)) for x, y in points if 0 <= x < w and 0 <= y < h]
+    green = sum(g - r >= 15 and g - b >= 13 for r, g, b in pixels)
+    if mid_x > w * .40 and green >= 2:
+        return "outgoing"
+    outer_y = max(0, top - (bottom - top) * 2)
+    inside = [r for r, g, b in pixels if max(r, g, b) - min(r, g, b) <= 7]
+    outside = frame.getpixel((mid_x, outer_y))
+    if mid_x < w * .72 and len(inside) >= 3 and max(outside) - min(outside) <= 7:
+        delta = abs(median(inside) - median(outside))
+        if 5 <= delta <= 65:
+            return "incoming"
+    return ""
+
+
+def _ocr_lines(payload: str, frame: Image.Image, *, chat: bool) -> tuple[VisualLine, ...]:
+    try:
+        records = json.loads(payload)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(records, list):
+        return ()
+    w, h = frame.size
+    if chat and frame.mode != "RGB":
+        frame = frame.convert("RGB")
+    lines = []
+    for record in records[:180]:
+        if not isinstance(record, dict) or not isinstance(record.get("words"), list):
+            continue
+        words = []
+        for word in record["words"][:80]:
+            if not isinstance(word, dict) or not isinstance(word.get("text"), str):
+                continue
+            numbers = tuple(word.get(key) for key in ("x", "y", "w", "h"))
+            if any(type(value) not in {int, float} or not 0 <= value <= max(w, h) for value in numbers):
+                continue
+            x, y, ww, hh = (round(value) for value in numbers)
+            if x + ww <= w + 1 and y + hh <= h + 1 and ww and hh:
+                words.append((word["text"], x, y, ww, hh))
+        words.sort(key=lambda word: word[1])
+        fragments = []
+        for word in words:
+            if chat and fragments:
+                prior = fragments[-1][-1]
+                if word[1] - prior[1] - prior[3] > max(word[4], prior[4]) * 1.35:
+                    fragments.append([])
+            if not fragments:
+                fragments.append([])
+            fragments[-1].append(word)
+        for fragment in fragments:
+            text = _clean_text(" ".join(word[0] for word in fragment), 400)
+            if text:
+                left, top, right, bottom = _fragment_bounds(fragment)
+                lane = _chat_lane(frame, (left, top, right, bottom)) if chat else ""
+                lines.append(VisualLine(text, left / w, top / h, (right - left) / w, (bottom - top) / h, lane))
+    if chat:
+        lines.sort(key=lambda line: (line.y, line.x))
+    return tuple(lines)
+
+
+def _recognize_visual(frame: Image.Image, *, chat: bool = False) -> tuple[VisualLine, ...]:
+    with io.BytesIO() as buffer:
+        frame.save(buffer, format="PNG")
+        payload = _powershell_output(_OCR_SCRIPT, base64.b64encode(buffer.getvalue()), timeout=8)
+    return _ocr_lines(payload, frame, chat=chat) if payload else ()
+
+
+def _chat_bubble_boxes(frame: Image.Image):
+    """Find solid message backgrounds so sparse text can be read at a useful size."""
+    w, h = frame.size
+    area = w * h
+    palette = sorted(frame.getcolors(maxcolors=262_144) or (), reverse=True)
+    rgb = frame.split()
+    boxes = []
+    for lane in ("outgoing", "incoming"):
+        x0, x1 = (w * 4 // 10, w - 1) if lane == "outgoing" else (w // 8, w * 7 // 10)
+        y0 = h * 13 // 100
+        for count, color in palette[:34]:
+            r, g, b = color
+            if count < area * .00016 or count > area * .30:
+                continue
+            green = g - r >= 15 and g - b >= 13 and r >= 25
+            grey = max(color) - min(color) <= 6 and 40 < r < 248
+            if not (green if lane == "outgoing" else grey):
+                continue
+            masks = [channel.crop((x0, y0, x1, h)).point([255 if x == value else 0 for x in range(256)])
+                     for channel, value in zip(rgb, color)]
+            mask = ImageChops.multiply(ImageChops.multiply(masks[0], masks[1]), masks[2])
+            _, rows = mask.getprojection()
+            start = None
+            for y, present in enumerate([*rows, 0]):
+                if present:
+                    if start is None:
+                        start = y
+                    continue
+                if start is not None and max(14, h // 60) <= y - start <= h // 4:
+                    band = mask.crop((0, start, mask.width, y))
+                    left, top, right, bottom = band.getbbox()
+                    bw, bh = right - left, bottom - top
+                    density = band.histogram()[255] / (bw * bh)
+                    if max(24, w // 35) <= bw <= w * .58 and density >= .47 and bw >= bh * .75:
+                        box = (x0 + left, y0 + start + top, x0 + right, y0 + start + bottom)
+                        if not any(_box_intersection(box, old) for old, _, _ in boxes):
+                            boxes.append((box, lane, color))
+                start = None
+    return sorted(boxes, key=lambda entry: (entry[0][1], entry[0][0]))[-16:]
+
+
+def _chat_bubble_lines(frame: Image.Image) -> tuple[VisualLine, ...]:
+    boxes = _chat_bubble_boxes(frame)
+    if not boxes:
+        return ()
+    w, h = frame.size
+    scale = min(3, 1750 / sum(bottom - top for (_, top, _, bottom), _, _ in boxes))
+    rendered = []
+    for box, lane, (r, g, b) in boxes:
+        left, top, right, bottom = box
+        inset = max(2, (bottom - top) // 10)
+        tile = frame.crop((left + inset, top + inset, right - inset, bottom - 1)).convert("L")
+        background = round(.299 * r + .587 * g + .114 * b)
+        if background < 115:
+            tile = ImageOps.invert(tile)
+            background = 255 - background
+        threshold = max(85, background - 30)
+        tile = tile.point(lambda pixel: 255 if pixel >= threshold else min(255, round(pixel * 1.4)))
+        tile = tile.resize((round(tile.width * scale), round(tile.height * scale)), Image.Resampling.LANCZOS)
+        rendered.append((tile, box, lane))
+    montage = Image.new("L", (max(tile.width for tile, _, _ in rendered) + 20,
+                             sum(tile.height + 36 for tile, _, _ in rendered)), 255)
+    slots = []
+    y = 18
+    for tile, box, lane in rendered:
+        montage.paste(tile, (10, y))
+        slots.append((y, y + tile.height, box, lane))
+        y += tile.height + 36
+    analyzed = _recognize_visual(montage)
+    new_lines = []
+    for y0, y1, (left, top, right, bottom), lane in slots:
+        fragments = [line.text for line in analyzed if y0 <= (line.y + line.height / 2) * montage.height < y1]
+        if fragments:
+            new_lines.append(VisualLine("\n".join(fragments), left / w, top / h,
+                                        (right - left) / w, (bottom - top) / h, lane))
+    return tuple(new_lines)
+
+
+def _read_visual_frame(frame: Image.Image, *, chat: bool) -> tuple[VisualLine, ...]:
+    lines = _recognize_visual(frame, chat=chat)
+    if not chat:
+        return lines
+    bubbles = _chat_bubble_lines(frame.convert("RGB"))
+    if not bubbles:
+        return lines
+
+    def bounds(line: VisualLine):
+        return line.x, line.y, line.x + line.width, line.y + line.height
+
+    rest = [line for line in lines if not any(_box_intersection(bounds(line), bounds(bubble)) for bubble in bubbles)]
+    return tuple(sorted([*rest, *bubbles], key=lambda line: (line.y, line.x)))
+
+
+def _recognized_text(lines: tuple[VisualLine, ...]) -> str:
+    return _clean_text("\n".join(line.text for line in lines), _OCR_LIMIT)
 
 
 def _recognize(frame: Image.Image) -> str | None:
-    with io.BytesIO() as buffer:
-        frame.save(buffer, format="PNG")
-        return _powershell_text(_OCR_SCRIPT, base64.b64encode(buffer.getvalue()), timeout=8)
+    return _recognized_text(_recognize_visual(frame)) or None
 
 
 def _read_window_text(target: WindowTarget, *, pinned: bool) -> str | None:
@@ -493,7 +706,8 @@ def _read_window_text(target: WindowTarget, *, pinned: bool) -> str | None:
         return None
     pet_process = os.getpid() if pinned else 0
     data = f"{target.window} {target.pid} {pet_process} {left} {top} {right} {bottom}\n".encode("ascii")
-    return _powershell_text(_UIA_SCRIPT, data, timeout=4)
+    result = _powershell_output(_UIA_SCRIPT, data, timeout=4)
+    return _clean_text(result, _OCR_LIMIT) if result else None
 
 
 def _has_body_text(text: str | None) -> bool:
@@ -502,12 +716,22 @@ def _has_body_text(text: str | None) -> bool:
                              for line in text.splitlines()))
 
 
-def _text_observation(target: WindowTarget, text: str, origin: str, fingerprint: str = "") -> WindowObservation:
+def _text_observation(target: WindowTarget, text: str, origin: str, fingerprint: str = "",
+                      lines: tuple[VisualLine, ...] = ()) -> WindowObservation:
     return WindowObservation(target.app, target.title, text, target.window,
-                             fingerprint or blake2s(text.encode("utf-8"), digest_size=8).hexdigest(), origin)
+                             fingerprint or blake2s(text.encode("utf-8"), digest_size=8).hexdigest(), origin, lines)
 
 
-def observe_window(target: WindowTarget | None = None, *, fresh: bool = False) -> WindowObservation | None:
+def _jpeg(frame: Image.Image) -> bytes:
+    preview = frame.convert("RGB")
+    preview.thumbnail((1100, 1100), Image.Resampling.LANCZOS)
+    with io.BytesIO() as buffer:
+        preview.save(buffer, format="JPEG", quality=88, subsampling=0)
+        return buffer.getvalue()
+
+
+def observe_window(target: WindowTarget | None = None, *, fresh: bool = False,
+                   include_image: bool = False) -> WindowObservation | None:
     """Read the current client or a pinned menu target without persisting the image or text."""
     global _cache
     if sys.platform != "win32" or not _LOCK.acquire(blocking=False):
@@ -525,15 +749,23 @@ def observe_window(target: WindowTarget | None = None, *, fresh: bool = False) -
         def still_current() -> bool:
             return target_is_current(target) if pinned else _active_target() == target
 
+        def finish(observation: WindowObservation, frame: Image.Image | None) -> WindowObservation | None:
+            if pinned and include_image and frame is not None:
+                observation = replace(observation, image=_jpeg(frame))
+            return observation if still_current() else None
+
+        chat = target.app in _CHAT_APPS
         accessible = ""
-        if pinned:
+        if pinned and not chat:
             accessible = _read_window_text(target, pinned=True) or ""
             if not still_current():
                 _cache = None
                 return None
-            if _has_body_text(accessible):
+            if _has_body_text(accessible) and not include_image:
                 return _text_observation(target, accessible, "uia")
-        shot = _capture_client(target, still_current)
+        prefer_visible = pinned and (chat or include_image)
+        visible = _capture_visible_client(target, still_current) if prefer_visible else None
+        shot = visible if visible is not None else _capture_client(target, still_current)
         if not still_current():
             _cache = None
             return None
@@ -542,37 +774,40 @@ def observe_window(target: WindowTarget | None = None, *, fresh: bool = False) -
         if shot is not None:
             fingerprint = _mean_hash(shot)
             probe = _content_probe(shot)
-            if (not fresh and _cache is not None and _cache.probe == probe
+            if (visible is None and not fresh and _cache is not None and _cache.probe == probe
                     and fingerprint_distance(_cache.observed.fingerprint, fingerprint) <= _CHANGE_THRESHOLD):
                 recognized = _cache.observed
-            elif text := _recognize(shot):
-                recognized = _text_observation(target, text, "ocr", fingerprint)
-                _cache = _CachedObservation(target, probe, recognized)
-            if recognized is not None and (not pinned or _has_body_text(recognized.text)):
-                if still_current():
-                    return recognized
+            elif lines := _read_visual_frame(shot, chat=chat):
+                recognized = _text_observation(target, _recognized_text(lines), "ocr", fingerprint, lines)
+                if visible is None:
+                    _cache = _CachedObservation(target, probe, recognized)
+            if recognized is not None and (not pinned or chat or _has_body_text(recognized.text)):
+                observation = finish(recognized, shot)
+                if observation is not None:
+                    return observation
                 _cache = None
                 return None
         _cache = None
         if not still_current():
             return None
-        if pinned:
-            if visible := _capture_visible_client(target, still_current):
-                text = _recognize(visible)
-                if not still_current():
-                    return None
+        if pinned and not prefer_visible:
+            if fallback := _capture_visible_client(target, still_current):
+                lines = _read_visual_frame(fallback, chat=False)
+                text = _recognized_text(lines)
                 if text and (recognized is None or _has_body_text(text)):
-                    return _text_observation(target, text, "ocr", _mean_hash(visible))
-        else:
-            accessible = _read_window_text(target, pinned=False) or ""
+                    return finish(_text_observation(target, text, "ocr", _mean_hash(fallback), lines), fallback)
+        if chat or not pinned:
+            accessible = _read_window_text(target, pinned=pinned) or ""
         if not still_current():
             return None
+        if _has_body_text(accessible):
+            return finish(_text_observation(target, accessible, "uia"), shot)
         if recognized is not None:
-            return recognized
+            return finish(recognized, shot)
         if accessible:
-            return _text_observation(target, accessible, "uia")
+            return finish(_text_observation(target, accessible, "uia"), shot)
         if shot is not None or target.title:
-            return WindowObservation(target.app, target.title, "", target.window, fingerprint, "title")
+            return finish(WindowObservation(target.app, target.title, "", target.window, fingerprint, "title"), shot)
         return None
     finally:
         _LOCK.release()

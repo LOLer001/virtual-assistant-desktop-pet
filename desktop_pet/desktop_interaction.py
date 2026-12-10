@@ -14,6 +14,7 @@ import time
 import unicodedata
 
 from . import desktop_screensense, desktop_ufo
+from .local_window_reader import LocalWindowReader
 from .settings import read_json, write_json
 
 
@@ -67,6 +68,10 @@ _VISIBLE_TOPICS = (
      "看起来在对行程。我会给换乘或从车站到住处留一点空当。"),
 )
 _UI_LABEL = re.compile(r"^(?:文件|编辑|查看|设置|帮助|菜单|搜索|返回|消息|通讯录|收藏|打开|关闭)(?:\s|$)")
+_UNHELPFUL_READ = re.compile(
+    r"只读到了窗口标题|只看到窗口标题|点我.{0,5}再试|无法读取窗口"
+    r"|^(?:我)?(?:看到|看见)了?(?:一个|这个)?(?:微信)?(?:聊天窗口|聊天界面)[。！!\s]*$",
+)
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,39 @@ def _usable_text(value: str, limit: int = 900) -> str:
     normalized = unicodedata.normalize("NFKC", value[:4000])
     lines = [" ".join(line.split()) for line in normalized.splitlines() if not _PRIVATE.search(line)]
     return "\n".join(filter(None, lines))[:limit]
+
+
+def _visible_reading(window: desktop_screensense.WindowObservation) -> list[dict[str, str]]:
+    chat = []
+    for line in getattr(window, "visual_lines", ()):
+        if line.lane not in {"incoming", "outgoing"}:
+            continue
+        if text := _usable_text(line.text, 180):
+            chat.append({"位置": "对方（左侧）" if line.lane == "incoming" else "当前账号（右侧）", "文字": text})
+    if chat:
+        return chat
+    return [{"文字": line} for line in _usable_text(window.text, 3200).splitlines()]
+
+
+def _chat_exchange(rows: list[dict[str, str]], *, manual: bool) -> tuple[str, str] | None:
+    if not rows or "位置" not in rows[0]:
+        return None
+    messages = [row["文字"] for row in rows if sum(character.isalnum() for character in row["文字"]) >= 2]
+    if not messages:
+        return None
+    recent = "\n".join(messages[-8:])
+    if re.search(r"断魂刀|急跌|暴跌|跌停|砸盘", recent) or "跳水" in recent and re.search(r"完了|坏了|糟了", recent):
+        return recent, ("前面还在惊呼突然往下掉，后面已经在说不妙了。这一下挺让人措手不及。"
+                        if re.search(r"完了|坏了|糟了|不妙|没了", messages[-1])
+                        else "这几句像是在感叹突然往下掉，光看语气都觉得挺猝不及防。")
+    if not manual:
+        return None
+    reply = messages[-1]
+    if re.search(r"所以|是说|对吧|是不是|吗[？?]?$|[？?]$", reply):
+        return recent, f"最后这句在确认「{reply[:32]}」，这儿像是还等着接一句。"
+    if len(messages) >= 2 and re.search(r"哈哈|好笑|笑死|绷不住|乐死", recent):
+        return recent, "这几句已经聊到笑点上了，短短几句还来回接得挺快。"
+    return recent, f"我跟到了这段对话。最后一句是「{reply[:35]}」。"
 
 
 def _calculation(text: str) -> str:
@@ -198,10 +236,15 @@ class DesktopInteraction:
         self.settings_path = self.directory / "desktop-interaction.json"
         self.launch_path = self.directory / "desktop-launch.json"
         self.guard_path = self.directory / "desktop-launch.lock"
+        self.reader_path = self.directory / "screen-reader.json"
+        self.reader = LocalWindowReader(self.reader_path)
         self._candidate: tuple[int, bytes] | None = None
         self._candidate_since = 0.0
         self._recent_observations: deque[tuple[int, bytes]] = deque(maxlen=12)
         self._next_observation = 0.0
+
+    def close(self) -> None:
+        self.reader.close()
 
     def settings(self) -> dict:
         try:
@@ -252,25 +295,46 @@ class DesktopInteraction:
             return None
         if not force and now < self._next_observation:
             return None
-        window = desktop_screensense.observe_window(target) if target else desktop_screensense.observe_window()
-        if window is None or not (desktop_screensense.target_is_current(target) if target
-                                  else desktop_screensense.window_is_current(window.window_id)):
+        local_reading = force and target is not None and self.reader_path.is_file()
+        if local_reading:
+            window = desktop_screensense.observe_window(target, include_image=True)
+        else:
+            window = desktop_screensense.observe_window(target) if target else desktop_screensense.observe_window()
+
+        def still_current() -> bool:
+            if window is None:
+                return False
+            return (desktop_screensense.target_is_current(target) if target
+                    else desktop_screensense.window_is_current(window.window_id))
+
+        if not still_current():
             self._candidate = None
             return DesktopNudge("我没跟上刚才的窗口。切回去再点我一下，我再看看。", retryable=True) if force else None
         source = window.app.casefold()
         if any(name in source for name in _PRIVATE_APPS) or _PRIVATE.search(window.title):
             self._candidate = None
             return DesktopNudge("这个窗口我先跳过。") if force else None
-        text = _usable_text(window.text)
-        reaction = _reflection(text, window.title, source, manual=force, text_origin=window.text_origin)
+        rows = _visible_reading(window)
+        text = "\n".join(row["文字"] for row in rows)
+        reaction = (_chat_exchange(rows, manual=force)
+                    or _reflection(text, window.title, source, manual=force, text_origin=window.text_origin))
         if force:
+            if local_reading:
+                image = getattr(window, "image", None)
+                note = self.reader.react(_usable_text(window.title, 80), rows, image, still_current)
+                if not still_current():
+                    return DesktopNudge("窗口切走了，刚才那段我先收起来。")
+                if note and (reply := _usable_text(note, 108)) and not _UNHELPFUL_READ.search(reply):
+                    return DesktopNudge(reply)
             if reaction:
                 return DesktopNudge(reaction[1])
             heading = _usable_text(window.title, 56)
+            if text and heading:
+                return DesktopNudge(f"「{heading}」里有几段断开的字，我还拼不成一句可靠的反应。")
             if heading:
                 return DesktopNudge(f"我看到「{heading}」了。这次只读到了窗口标题。")
             return DesktopNudge("窗口找到了，这次没有读到可用的内容。")
-        choice = (self._pick_app(text, source, settings, window.title)
+        choice = (self._pick_app(_usable_text(window.text), source, settings, window.title)
                   if settings["auto_launch"] and time.time() - self._last_launch() >= _LAUNCH_INTERVAL else None)
         if not reaction and not choice:
             self._candidate = None

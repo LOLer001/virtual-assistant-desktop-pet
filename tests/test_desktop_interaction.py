@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from desktop_pet import desktop_interaction as interaction
 
@@ -157,6 +157,48 @@ class DesktopInteractionTests(unittest.TestCase):
         result = interaction._reflection("文件\n工具栏\n拿到资料后我们一起看剩下的几页", "微信", "weixin.exe",
                                          manual=True, text_origin="uia")
         self.assertIn("一起看剩下的几页", result[1])
+
+    def test_short_chat_bubbles_are_context_even_without_a_long_ocr_line(self):
+        lines = (
+            SimpleNamespace(text="边栏假内容", lane=""),
+            SimpleNamespace(text="跳水了！！！", lane="outgoing"),
+            SimpleNamespace(text="一字断魂刀", lane="outgoing"),
+            SimpleNamespace(text="这下完了", lane="incoming"),
+        )
+        window = SimpleNamespace(app="weixin.exe", title="微信", window_id=123, text_origin="ocr",
+                                 text="边栏假内容\n微信\n只读到了窗口标题", visual_lines=lines)
+        fish = self.controller()
+        with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window),
+              patch.object(interaction.desktop_screensense, "window_is_current", return_value=True)):
+            result = fish.observe(force=True)
+        self.assertIn("突然往下掉", result.text)
+        self.assertIn("不妙", result.text)
+        self.assertNotIn("边栏", result.text)
+        self.assertIsNone(result.app_id)
+
+    def test_manual_local_read_uses_layout_and_bounds_result_to_current_window(self):
+        target = Mock()
+        lines = (SimpleNamespace(text="明天见", lane="outgoing"), SimpleNamespace(text="几点呀", lane="incoming"))
+        window = SimpleNamespace(app="weixin.exe", title="微信", window_id=123, text_origin="ocr",
+                                 text="边栏", visual_lines=lines, image=b"fixture pixels")
+        fish = self.controller()
+        fish.reader_path.write_text("{}", encoding="utf-8")
+        fish.reader = Mock()
+        fish.reader.react.return_value = "对方在等你确认明天几点碰面。"
+        with (patch.object(interaction.desktop_screensense, "observe_window", return_value=window) as capture,
+              patch.object(interaction.desktop_screensense, "target_is_current", return_value=True) as current):
+            result = fish.observe(force=True, target=target)
+            capture.assert_called_once_with(target, include_image=True)
+            title, rows, image, guard = fish.reader.react.call_args.args
+            self.assertTrue(guard())
+            self.assertEqual(title, "微信")
+            self.assertEqual([row["文字"] for row in rows], ["明天见", "几点呀"])
+            self.assertEqual(image, b"fixture pixels")
+            self.assertIn("明天几点", result.text)
+            current.side_effect = [True, False]
+            stale = fish.observe(force=True, target=target)
+            self.assertNotIn("明天几点", stale.text)
+
 
     def test_automatic_reaction_uses_exact_window_title_and_does_not_repeat(self):
         window = SimpleNamespace(app="msedge.exe", title="角色动作参考教程 - Microsoft Edge", text="",

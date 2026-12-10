@@ -783,7 +783,8 @@ class PetOverlay:
             self.extra_motion_menus.append(menu)
 
     def _draw_status(self) -> None:
-        caption = _text(self.status.caption, 14)
+        scanning = self.desktop is not None and self.desktop.scanning
+        caption = _text("观察窗口" if scanning else self.status.caption, 14)
         self.canvas.itemconfigure(self.caption, text=caption)
         left, _, right, _ = self.canvas.bbox(self.caption)
         left -= 25
@@ -1212,6 +1213,10 @@ class _DesktopOverlay:
     def visible(self) -> bool:
         return self.thought is not None
 
+    @property
+    def scanning(self) -> bool:
+        return self.job is not None and self.job[:2] == ("manual", self.epoch)
+
     def _read_switches(self) -> None:
         settings = self.controller.settings()
         self.enabled.set(settings["enabled"])
@@ -1226,6 +1231,7 @@ class _DesktopOverlay:
         self._read_switches()
 
     def cancel(self) -> None:
+        scanning = self.scanning
         self.epoch += 1
         self.intent = None
         self.manual_at = None
@@ -1234,6 +1240,8 @@ class _DesktopOverlay:
         if self.job is not None and self.job[0] != "journal-write":
             self.job[2].cancel()
         self._hide_thought()
+        if scanning:
+            self.pet._draw_status()
 
     def prepare_menu(self) -> None:
         self.menu_target = desktop_screensense.foreground_target()
@@ -1251,6 +1259,8 @@ class _DesktopOverlay:
 
     def _submit(self, kind: str, action, *args, **kwargs) -> None:
         self.job = kind, self.epoch, self.pool.submit(action, *args, **kwargs)
+        if kind == "manual":
+            self.pet._draw_status()
 
     def _ready(self) -> bool:
         return (self.manager is None and self.pet.bubble is None and self.pet.drag is None
@@ -1304,6 +1314,8 @@ class _DesktopOverlay:
             kind, epoch, future = self.job
             self.job = None
             if epoch == self.epoch and not future.cancelled():
+                if kind == "manual":
+                    self.pet._draw_status()
                 self._complete(kind, future, now)
         if self.visible and now >= self.expires_at:
             self.cancel()
@@ -1551,6 +1563,7 @@ class _DesktopOverlay:
             self.closed = True
             self.intent = None
             self.pool.shutdown(wait=False, cancel_futures=True)
+            self.controller.close()
 
 
 def run(home: Path, host: str | None = None) -> None:

@@ -16,6 +16,10 @@ def _frame(marker: str) -> Image.Image:
     return frame
 
 
+def _lines(text: str, lane: str = ""):
+    return (screensense.VisualLine(text, .3, .5, .3, .08, lane),)
+
+
 class ScreenSenseTests(unittest.TestCase):
     def setUp(self):
         self.target = screensense.WindowTarget(12, 320, "demo.exe", "Fixture")
@@ -32,10 +36,10 @@ class ScreenSenseTests(unittest.TestCase):
         hash_a = screensense._mean_hash(marker_a)
         hash_b = screensense._mean_hash(marker_b)
         self.assertLessEqual(screensense.fingerprint_distance(hash_a, hash_b), 6)
-        recognize = Mock(side_effect=["payload A", "payload B"])
+        recognize = Mock(side_effect=[_lines("payload A"), _lines("payload B")])
         with (patch.object(screensense, "_active_target", return_value=self.target),
               patch.object(screensense, "_capture_client", side_effect=[marker_a, marker_a, marker_b]),
-              patch.object(screensense, "_recognize", recognize)):
+              patch.object(screensense, "_read_visual_frame", recognize)):
             first = screensense.observe_window()
             self.assertEqual(first.text, "payload A")
             self.assertIs(screensense.observe_window(), first)
@@ -46,7 +50,7 @@ class ScreenSenseTests(unittest.TestCase):
         frame = _frame("Fixture")
         with (patch.object(screensense, "_active_target", return_value=self.target),
               patch.object(screensense, "_capture_client", return_value=frame),
-              patch.object(screensense, "_recognize", side_effect=["first", "updated"]) as recognize):
+              patch.object(screensense, "_read_visual_frame", side_effect=[_lines("first"), _lines("updated")]) as recognize):
             self.assertEqual(screensense.observe_window().text, "first")
             self.assertEqual(screensense.observe_window(fresh=True).text, "updated")
         self.assertEqual(recognize.call_count, 2)
@@ -54,21 +58,21 @@ class ScreenSenseTests(unittest.TestCase):
     def test_focus_change_during_capture_skips_ocr(self):
         with (patch.object(screensense, "_active_target", side_effect=[self.target, None]),
               patch.object(screensense, "_capture_client", return_value=_frame("Fixture")),
-              patch.object(screensense, "_recognize") as recognize):
+              patch.object(screensense, "_read_visual_frame") as recognize):
             self.assertIsNone(screensense.observe_window())
         recognize.assert_not_called()
 
     def test_focus_change_during_ocr_discards_result_and_cache(self):
         with (patch.object(screensense, "_active_target", side_effect=[self.target, self.target, None]),
               patch.object(screensense, "_capture_client", return_value=_frame("Fixture")),
-              patch.object(screensense, "_recognize", return_value="fixture text")):
+              patch.object(screensense, "_read_visual_frame", return_value=_lines("fixture text"))):
             self.assertIsNone(screensense.observe_window())
         self.assertIsNone(screensense._cache)
 
     def test_focus_loss_clears_cached_window_text(self):
         with (patch.object(screensense, "_active_target", return_value=self.target),
               patch.object(screensense, "_capture_client", return_value=_frame("Fixture")),
-              patch.object(screensense, "_recognize", return_value="fixture text")):
+              patch.object(screensense, "_read_visual_frame", return_value=_lines("fixture text"))):
             observation = screensense.observe_window()
             self.assertEqual(observation.text, "fixture text")
             self.assertNotIn("fixture text", repr(observation))
@@ -106,7 +110,7 @@ class ScreenSenseTests(unittest.TestCase):
         with (patch.object(screensense, "target_is_current", return_value=True),
               patch.object(screensense, "_read_window_text", return_value="发送\n设置"),
               patch.object(screensense, "_capture_client", return_value=_frame("Fixture")),
-              patch.object(screensense, "_recognize", return_value=body),
+              patch.object(screensense, "_read_visual_frame", return_value=_lines(body)),
               patch.object(screensense, "_capture_visible_client") as visible):
             result = screensense.observe_window(self.target)
         self.assertEqual((result.text, result.text_origin), (body, "ocr"))
@@ -119,7 +123,7 @@ class ScreenSenseTests(unittest.TestCase):
               patch.object(screensense, "_read_window_text", return_value="菜单"),
               patch.object(screensense, "_capture_client", return_value=None),
               patch.object(screensense, "_capture_visible_client", return_value=_frame("Fixture")) as visible,
-              patch.object(screensense, "_recognize", return_value=body)):
+              patch.object(screensense, "_read_visual_frame", return_value=_lines(body))):
             self.assertEqual(screensense.observe_window().text, "菜单")
             visible.assert_not_called()
             self.assertEqual(screensense.observe_window(self.target).text, body)
@@ -127,17 +131,42 @@ class ScreenSenseTests(unittest.TestCase):
         self.assertIsNone(screensense._cache)
 
     def test_visible_client_capture_discards_result_when_occlusion_changes(self):
+        view = (0, 0, 100, 60), ((0, 0, 75, 60),)
+        occluded = (0, 0, 100, 60), ((0, 0, 70, 60),)
         with (patch.object(screensense, "_physical_coordinates"),
-              patch.object(screensense, "window_is_current", return_value=True),
-              patch.object(screensense, "_visible_client_box", side_effect=[(0, 0, 100, 60), (0, 0, 70, 60)]),
+              patch.object(screensense, "_visible_client_view", side_effect=[view, occluded]),
               patch.object(screensense, "_render_gdi", return_value=_frame("Fixture")) as render):
             self.assertIsNone(screensense._capture_visible_client(self.target, lambda: True))
         self.assertEqual(render.call_args.args[:3], (0, 100, 60))
 
-    def test_visible_client_trim_never_includes_the_covering_rectangle(self):
-        box = screensense._trim_overlap((0, 0, 200, 120), (140, 80, 240, 170))
-        self.assertEqual(box, (0, 0, 140, 120))
-        self.assertIsNone(screensense._trim_overlap((0, 0, 60, 60), (10, 10, 70, 70)))
+    def test_visible_client_keeps_both_sides_of_pet_without_copying_it(self):
+        covering = 85, 65, 140, 145
+        boxes = screensense._exclude_overlap((0, 0, 200, 220), covering)
+        self.assertCountEqual(boxes, ((0, 0, 200, 65), (0, 145, 200, 220), (0, 65, 85, 145), (140, 65, 200, 145)))
+        self.assertFalse(any(screensense._box_intersection(box, covering) for box in boxes))
+
+    def test_wechat_short_visible_messages_take_priority_over_window_toolbar(self):
+        target = screensense.WindowTarget(22, 401, "weixin.exe", "微信")
+        with (patch.object(screensense, "target_is_current", return_value=True),
+              patch.object(screensense, "_read_window_text", return_value="窗口顶部的菜单和其他会话名称") as uia,
+              patch.object(screensense, "_capture_visible_client", return_value=_frame("Fixture")),
+              patch.object(screensense, "_capture_client") as direct,
+              patch.object(screensense, "_read_visual_frame", return_value=_lines("掉线了", "incoming"))):
+            result = screensense.observe_window(target, include_image=True)
+        self.assertEqual((result.text, result.text_origin, result.visual_lines[0].lane), ("掉线了", "ocr", "incoming"))
+        self.assertTrue(result.image.startswith(b"\xff\xd8"))
+        self.assertNotIn("掉线了", repr(result))
+        self.assertNotIn("image=", repr(result))
+        self.assertIsNone(screensense._cache)
+        direct.assert_not_called()
+        uia.assert_not_called()
+
+    def test_automatic_pass_cannot_return_image_bytes(self):
+        with (patch.object(screensense, "_active_target", return_value=self.target),
+              patch.object(screensense, "_capture_client", return_value=_frame("Fixture")),
+              patch.object(screensense, "_read_visual_frame", return_value=_lines("Visible on this window"))):
+            result = screensense.observe_window(include_image=True)
+        self.assertIsNone(result.image)
 
     def test_focus_change_during_accessibility_read_discards_text(self):
         with (patch.object(screensense, "target_is_current", side_effect=[True, False]),
@@ -156,6 +185,17 @@ class ScreenSenseTests(unittest.TestCase):
     def test_normalizes_winrt_chinese_word_separators(self):
         self.assertEqual(screensense._clean_text("白 龙 娘 ， 测 试\r\nHello  world", 30),
                          "白龙娘，测试\nHello world")
+
+    def test_wechat_color_boxes_capture_short_lines_in_transcript_order(self):
+        frame = Image.new("RGB", (600, 450), (245, 245, 245))
+        draw = ImageDraw.Draw(frame)
+        draw.rounded_rectangle((460, 80, 540, 118), 6, fill=(157, 242, 159))
+        draw.rounded_rectangle((160, 150, 300, 188), 6, fill=(238, 238, 240))
+        draw.text((478, 94), "yes", fill=(0, 0, 0))
+        draw.text((178, 164), "almost there", fill=(0, 0, 0))
+        boxes = screensense._chat_bubble_boxes(frame)
+        self.assertEqual([lane for _, lane, _ in boxes], ["outgoing", "incoming"])
+        self.assertLess(boxes[0][0][1], boxes[1][0][1])
 
 
 if __name__ == "__main__":

@@ -39,6 +39,10 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 
 Windows 上的大肥鱼和白龙娘会偶尔留意当前前台窗口，认出作品标题、文档或明确的工作内容时会在头顶冒泡。两只共用桌面互动设置。右键「桌面互动」可暂停观察、手动阅读打开菜单前的窗口、启停自动打开应用或选择应用范围。手动读取会优先使用窗口提供的可见文字，必要时在本机识别窗口画面。如果操作中切换了窗口，可以切回去再单击桌宠重试一次。
 
+观察微信时，会结合正文区域和左右气泡判断对话顺序。安装本机视觉模型后，手动观察可结合可见画面与识别出的文字给出反应。可读范围以当前窗口内实际可见的内容为准。
+
+Windows 本机阅读配置保存在安装目录的 `screen-reader.json`。`executable` 和 `model` 分别指向本机的 `llama-server.exe` 和 GGUF 模型的绝对路径。`projector` 可指定与模型配套的 GGUF 视觉投影文件。桌宠按需启动本机阅读进程，关闭时随桌宠释放。[llama.cpp](https://github.com/ggml-org/llama.cpp)、[Qwen 本机视觉模型](https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF)
+
 默认应用范围是「仅计算器」。可以改为「指定白名单」或「所有桌面应用」，范围以 Windows 已登记且可直接启动的本地桌面应用为准。计算器只响应受支持的编辑窗口中的明确计算请求，例如独立一行「验算 24 + 39」。桌宠会先在头顶提示，打开前再次核对当前窗口和原请求，点击桌宠可取消。识屏截图和窗口原文保留在本机。跨渠道记忆保存实际活动和经过筛选的内容。[ScreenSense](https://github.com/marx-otto/dafeiyu-dsh-plugins)、[Microsoft UFO²](https://github.com/microsoft/UFO)
 
 空闲时，桌宠偶尔会在头顶用一句话或一张自己的表情图表达心情。她从 B 站找到有趣的作品时，气泡可以带原作品链接。同一条发现也能接到 QQ 私聊里继续聊。
