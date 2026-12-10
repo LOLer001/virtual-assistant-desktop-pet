@@ -239,12 +239,12 @@ class OverlayAnimationTests(unittest.TestCase):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         with Image.open(folder / "walk-cycle.webp") as sheet:
             protected = sheet.convert("RGBA")
-        # Each pose matches 2a9387f outside the far hand's local patch.
+        # Each pose matches babc05f outside the exposed palm tip.
         for index in range(2, 7):
             x = index * 192
-            protected.paste((0, 0, 0, 0), (x + 126, 141, x + 149, 155))
+            protected.paste((0, 0, 0, 0), (x + 133, 143, x + 148, 153))
         self.assertEqual(sha256(protected.tobytes()).hexdigest(),
-                         "09b3e4c7ef18dcd7a84e1060ff5097bfc83ef4b03affc63aec3422b2b309526e")
+                         "9a40ee4bbcbeb532c892d82af637b11660f5a4f53ebedfe1503f1b191895ca80")
 
     def test_shipped_walk_balances_visible_palm_sizes_and_keeps_opposing_sweeps(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
@@ -314,6 +314,16 @@ class OverlayAnimationTests(unittest.TestCase):
         peak = max(exposed[3:6])
         self.assertGreaterEqual(min(exposed[3:6]), 4)
         self.assertLess(max(exposed[2], exposed[6]), peak)
+
+    def test_shipped_walk_far_palm_rounds_into_the_cuff(self):
+        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
+        walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
+        for number, frame in enumerate(walk.frames[3:6], start=4):
+            alpha = frame.getchannel("A").load()
+            # Check the palm contour after the Windows sprite's transparency threshold.
+            edge = [max(x for x in range(106, 126) if alpha[x, y] >= 128) for y in range(117, 124)]
+            self.assertLessEqual(max(abs(b - a) for a, b in zip(edge, edge[1:])), 1,
+                                 f"walk frame {number} shows a pointed tip on the palm")
 
     def test_shipped_walk_far_sleeve_runs_straight_from_the_rear_shoulder(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
