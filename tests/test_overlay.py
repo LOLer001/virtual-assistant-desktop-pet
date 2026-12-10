@@ -247,6 +247,24 @@ class OverlayAnimationTests(unittest.TestCase):
             self.assertLessEqual(upper_arm[2] - shoulder[2], 5,
                                  f"walk frame {number} pushes the far upper sleeve out in front")
 
+    def test_shipped_walk_exposes_far_hand_continuously_for_half_a_cycle(self):
+        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
+        walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
+        durations = [end - start for start, end in zip((0, *walk.ends_ms), walk.ends_ms)]
+        shown = []
+        for frame in walk.frames:
+            # The far wrist's shaded skin can be seen just beyond the low hem of the shipped sprite.
+            wrist = frame.load()
+            warm_pixels = sum(alpha >= 128 and red >= 125 and red - green >= 12 and green - blue >= 3
+                              for red, green, blue, alpha in (wrist[x, y] for y in range(109, 123)
+                                                             for x in range(102, 113)))
+            shown.append(warm_pixels >= 3)
+        run = longest = 0
+        for visible, duration in list(zip(shown, durations)) * 2:
+            run = run + duration if visible else 0
+            longest = max(longest, run)
+        self.assertGreaterEqual(longest, walk.ends_ms[-1] / 2)
+
     def test_rice_variety_occurs_independently_of_other_idle_actions(self):
         overlay = PetOverlay.__new__(PetOverlay)
         overlay.status = Mock(pet="dafeiyu")

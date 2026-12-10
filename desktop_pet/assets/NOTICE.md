@@ -4,7 +4,7 @@
 
 蓝色大肥鱼桌宠 V2.0.4 的透明图集及原生动作由 YunYueSama 创作。本项目使用 [`codex-deepseek-pet` 的 `f39d905`](https://github.com/YunYueSama/codex-deepseek-pet/tree/f39d905e356e21362c0584cde59271c67fb40baa)，按原 `manifest.v4.json` 的时长和顺序播放原生动作。桌面移动参考了该项目的 `packages/core/walk.cjs`。
 
-本插件的[散步图集](dafeiyu/walk-cycle.webp)和[小跑图集](dafeiyu/run-cycle.webp)分别包含八个透明帧。散步图集使用 ImageGen 制作身体底图和独立袖臂图层。近侧手臂的前后摆动比较清楚，远侧手臂在衣身和围裙后交替摆动。远侧向前时，颜色较暗的袖口和手短暂从裙边露出一点。小跑时前臂屈肘，后摆的手收在腰旁。向左播放时镜像。步行动作参考 [Spring Spring 的手绘 Q 版图集](https://opengameart.org/content/hand-drawn-chibi-walking-bases)、[NAO 的 Q 版走路教程](https://ameblo.jp/rio-sweets/entry-12062519039.html)、[Meshy 的 Q 版漫步姿势](https://www.meshy.ai/zh/pose-reference/chibi/chibi-casual-walk)和[人走路时的摆臂实验](https://pmc.ncbi.nlm.nih.gov/articles/PMC2817299/)。
+本插件的[散步图集](dafeiyu/walk-cycle.webp)和[小跑图集](dafeiyu/run-cycle.webp)分别包含八个透明帧。散步图集使用 ImageGen 制作身体底图和独立袖臂图层。近侧手臂清楚地前后摆动，远侧袖臂在衣身和围裙后方，手和袖口顺着裙边连续露出、前摆、收回。小跑时前臂屈肘，后摆的手收在腰旁。向左播放时镜像。动作参考 [Spring Spring 的手绘 Q 版图集](https://opengameart.org/content/hand-drawn-chibi-walking-bases)、[noxsucco 的侧面走路循环](https://opengameart.org/content/girl-walking-side)、[NAO 的 Q 版走路教程](https://ameblo.jp/rio-sweets/entry-12062519039.html)、[Meshy 的 Q 版漫步姿势](https://www.meshy.ai/zh/pose-reference/chibi/chibi-casual-walk)和[人走路时的摆臂实验](https://pmc.ncbi.nlm.nih.gov/articles/PMC2817299/)。
 
 [步态标定](dafeiyu/gait.json)沿用上述帧图姿势，按触地、下沉、经过和蹬离校准帧时长、脚底高度与桌面位移。小跑增加腾空和落地的高度差，走跑都在落地承重时结束。[Richard Williams 的步态参考](https://animation.monmouth.edu/instruct/animation/walk-cycle/)、[Jason Martinsen 的跑步演示](https://www.animationmentor.com/blog/animating-dynamic-run-cycles/)
 
