@@ -235,16 +235,16 @@ class OverlayAnimationTests(unittest.TestCase):
                 split_rows = split_rows + 1 if split else 0
                 self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
 
-    def test_shipped_walk_keeps_the_current_pose_around_the_restored_arm(self):
+    def test_shipped_walk_preserves_the_pose_and_original_cuff_around_the_rear_shoulder(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         with Image.open(folder / "walk-cycle.webp") as sheet:
             protected = sheet.convert("RGBA")
-        # Outside the restored far arm, the drawing matches the prior installed atlas (ba4d58e).
-        for index in range(8):
+        # The visible sleeve from shoulder to cuff is the only edit to the 5316a18 walk.
+        for index in range(2, 7):
             x = index * 192
-            protected.paste((0, 0, 0, 0), (x + 126, 122, x + 163, 157))
+            protected.paste((0, 0, 0, 0), (x + 126, 122, x + 163, 143))
         self.assertEqual(sha256(protected.tobytes()).hexdigest(),
-                         "9fc1babeb10f136cffa0a4890c332fba797228d680aeffe2900387bb86d45d1c")
+                         "35ddaa6d533c35d5a0f81aba81e8eda270c2574f6df6660c80a7a9aec0a6a965")
 
     def test_shipped_walk_restores_the_historical_far_cuff_sequence(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
@@ -266,6 +266,20 @@ class OverlayAnimationTests(unittest.TestCase):
         peak = max(exposed[3:6])
         self.assertGreaterEqual(min(exposed[3:6]), 4)
         self.assertLess(max(exposed[2], exposed[6]), peak)
+
+    def test_shipped_walk_far_sleeve_runs_straight_from_the_rear_shoulder(self):
+        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
+        with Image.open(folder / "walk-cycle.webp") as sheet:
+            alpha = sheet.convert("RGBA").getchannel("A").load()
+            for index in range(2, 7):
+                offset = index * 192
+                edge = [max(x for x in range(121, 157) if alpha[offset + x, y] >= 128)
+                        for y in range(124, 143)]
+                if index in (3, 4, 5):
+                    self.assertLessEqual(max(edge[:5]), 131, f"walk frame {index + 1} has a forward shoulder")
+                sleeve_edge = edge[7:]
+                self.assertLessEqual(max(b - a for a, b in zip(sleeve_edge, sleeve_edge[1:])), 1,
+                                     f"walk frame {index + 1} shows a kink above the cuff")
 
     def test_shipped_walk_inner_sleeve_edge_keeps_its_navy_color(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
