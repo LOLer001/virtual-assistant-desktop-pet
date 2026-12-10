@@ -1,6 +1,7 @@
 import json
 from concurrent.futures import Future
 from collections import deque
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from desktop_pet.overlay import (
-    PetOverlay, _advance_walk, _desktop_animations, _DesktopOverlay, _idle_thought,
+    PetOverlay, _advance_walk, _desktop_animations, _DesktopOverlay, _frame_image, _idle_thought,
     _look_direction, _native_animations, _walk_cycle, read_status,
 )
 
@@ -234,36 +235,25 @@ class OverlayAnimationTests(unittest.TestCase):
                 split_rows = split_rows + 1 if split else 0
                 self.assertLess(split_rows, 3, f"walk frame {number} shows a gap above the forearm")
 
-    def test_shipped_walk_keeps_bulk_of_far_sleeve_inside_torso_outline(self):
+    def test_shipped_walk_preserves_original_shoulders_in_all_frames(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
-        frames = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"].frames
-        for number, frame in enumerate(frames, start=1):
-            # Compare the front contour below the shoulder, above the area where a cuff can peek out.
-            solid = frame.getchannel("A").point(lambda alpha: 255 if alpha >= 128 else 0)
-            shoulder = solid.crop((83, 95, 123, 98)).getbbox()
-            upper_arm = solid.crop((83, 103, 123, 111)).getbbox()
-            self.assertIsNotNone(shoulder)
-            self.assertIsNotNone(upper_arm)
-            self.assertLessEqual(upper_arm[2] - shoulder[2], 5,
-                                 f"walk frame {number} pushes the far upper sleeve out in front")
+        with Image.open(folder / "walk-cycle.webp") as sheet:
+            upper_body = sheet.convert("RGBA").crop((0, 0, sheet.width, 130))
+        # These are the visible upper regions and shoulder roots of the first shipped walk (3ad01b3).
+        self.assertEqual(sha256(upper_body.tobytes()).hexdigest(),
+                         "2949b7d25eaee97f564a9087c3c4536615385a0539092630e6bf6c9d23cc1ece")
 
-    def test_shipped_walk_exposes_far_hand_continuously_for_half_a_cycle(self):
+    def test_shipped_walk_renders_original_upper_body_positions_at_original_cadence(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
-        durations = [end - start for start, end in zip((0, *walk.ends_ms), walk.ends_ms)]
-        shown = []
-        for frame in walk.frames:
-            # The far wrist's shaded skin can be seen just beyond the low hem of the shipped sprite.
-            wrist = frame.load()
-            warm_pixels = sum(alpha >= 128 and red >= 125 and red - green >= 12 and green - blue >= 3
-                              for red, green, blue, alpha in (wrist[x, y] for y in range(109, 123)
-                                                             for x in range(102, 113)))
-            shown.append(warm_pixels >= 3)
-        run = longest = 0
-        for visible, duration in list(zip(shown, durations)) * 2:
-            run = run + duration if visible else 0
-            longest = max(longest, run)
-        self.assertGreaterEqual(longest, walk.ends_ms[-1] / 2)
+        self.assertEqual(walk.ends_ms, tuple(range(110, 881, 110)))
+        with Image.open(folder / "walk-cycle.webp") as sheet:
+            for index, rendered in enumerate(walk.frames):
+                source = sheet.crop((192 * index, 0, 192 * (index + 1), 208))
+                native = _frame_image(source, PetOverlay.ART, Image)
+                box = (0, 0, native.width, 103)
+                self.assertEqual(rendered.crop(box).tobytes(), native.crop(box).tobytes(),
+                                 f"walk frame {index + 1} shifts or stretches its shoulders")
 
     def test_rice_variety_occurs_independently_of_other_idle_actions(self):
         overlay = PetOverlay.__new__(PetOverlay)
