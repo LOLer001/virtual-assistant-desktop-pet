@@ -250,10 +250,10 @@ class OverlayAnimationTests(unittest.TestCase):
     def test_shipped_walk_swings_paired_arms_in_opposite_phases(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
         walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
-        paths, palm_sizes = [], []
+        paths_x, paths_y, palm_sizes = [], [], []
         # The two areas at skirt height contain the warm-colored portions of the hands.
         for left, top, right, bottom in ((63, 111, 100, 132), (107, 109, 130, 132)):
-            centers, areas = [], []
+            centers_x, centers_y, areas = [], [], []
             for frame in walk.frames:
                 pixels = frame.load()
                 hand = []
@@ -261,17 +261,35 @@ class OverlayAnimationTests(unittest.TestCase):
                     for x in range(left, right):
                         red, green, blue, alpha = pixels[x, y]
                         if alpha >= 160 and red >= 150 and red - green >= 12 and green - blue >= 3:
-                            hand.append(x)
+                            hand.append((x, y))
                 self.assertGreaterEqual(len(hand), 14, "The hand must stay visible throughout the cycle")
                 areas.append(len(hand))
-                centers.append(mean(hand))
-            paths.append(centers)
+                centers_x.append(mean(x for x, _ in hand))
+                centers_y.append(mean(y for _, y in hand))
+            paths_x.append(centers_x)
+            paths_y.append(centers_y)
             palm_sizes.append(median(areas))
-        spans = [max(path) - min(path) for path in paths]
+        spans = [max(path) - min(path) for path in paths_x]
         self.assertGreaterEqual(min(spans), 6)
         self.assertGreaterEqual(min(spans) / max(spans), 0.6)
         self.assertGreaterEqual(min(palm_sizes) / max(palm_sizes), 0.65)
-        self.assertLessEqual(correlation(*paths), -0.8)
+        # The inner wrist follows the outer wrist from the opposing step on both axes.
+        for paths, required in ((paths_x, 0.9), (paths_y, 0.75)):
+            outer, inner = paths
+            self.assertGreaterEqual(correlation(outer[4:] + outer[:4], inner), required)
+
+    def test_shipped_walk_inner_sleeve_edge_keeps_its_navy_color(self):
+        folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
+        walk = _walk_cycle(folder, PetOverlay.ART, Image)["walk-right"]
+        for number, frame in enumerate(walk.frames, start=1):
+            pixels = frame.load()
+            pale_rows = 0
+            # Sample the outside edge above the cuff, where light apron pixels used to show through.
+            for y in range(107, 113):
+                edge = max((x for x in range(108, 130) if pixels[x, y][3] >= 128), default=0)
+                if edge and pixels[edge, y][0] >= 140:
+                    pale_rows += 1
+            self.assertLess(pale_rows, 2, f"walk frame {number} shows a pale fringe on the sleeve")
 
     def test_shipped_walk_renders_original_upper_body_positions_at_original_cadence(self):
         folder = Path(__file__).resolve().parents[1] / "desktop_pet" / "assets" / "dafeiyu"
