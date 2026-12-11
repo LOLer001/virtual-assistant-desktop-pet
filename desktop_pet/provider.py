@@ -61,7 +61,8 @@ class Model:
             return ""
         sampling = "、".join(f"{second:g} 秒" for second in timestamps)
         content = [
-            {"type": "input_text", "text": f"这些帧按从左到右、从上到下排列。抽样时间依次为 {sampling}。"},
+            {"type": "input_text",
+             "text": f"这些帧按从左到右、从上到下排列。抽样时间依次为 {sampling}。请用 JSON 对象返回。"},
             {"type": "input_image", "image_url": "data:image/jpeg;base64," + b64encode(image).decode("ascii"),
              "detail": "low"},
         ]

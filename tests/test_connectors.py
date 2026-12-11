@@ -170,6 +170,44 @@ class BilibiliConnectorTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in items], [good_id])
         self.assertEqual(items[0]["url"], f"https://www.bilibili.com/video/{good_id}")
 
+    def test_compound_topic_checks_both_names_and_keeps_first_part_metadata(self):
+        good_id, miss_id = "BV12345678AB", "BV12345678CD"
+        derivative_id, original_id = "BV12345678EF", "BV12345678GH"
+        keyword_calls, verified = [], []
+        search_results = {
+            "大肥鱼 大白饭": [derivative_id, miss_id],
+            "肥鱼 大白饭": [miss_id, good_id, derivative_id],
+            "大白饭": [original_id, good_id],
+        }
+        titles = {good_id: "肥鱼巧施连环计，用户误失大白饭", miss_id: "肥鱼在直播",
+                  derivative_id: "AI经纪人游戏试玩", original_id: "大肥鱼在食堂多盛了一碗大白饭"}
+
+        def response(origin, path, **kwargs):
+            if path == connectors._NAV:
+                return {"code": 0, "data": {}}
+            if path == connectors._SEARCH:
+                keyword = kwargs["params"]["keyword"]
+                keyword_calls.append(keyword)
+                return {"code": 0, "data": {"result": [{"bvid": candidate} for candidate in search_results[keyword]]}}
+            bvid = kwargs["params"]["bvid"]
+            verified.append(bvid)
+            return {"code": 0, "data": {
+                "bvid": bvid, "title": titles[bvid],
+                "desc": "提到大肥鱼和大白饭。" if bvid == derivative_id else "简单背景介绍。\n推广 https://example.org/ignore",
+                "pages": [{"page": 1, "cid": 12, "duration": 31}, {"page": 2, "cid": 18, "duration": 62}],
+            }}
+
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat")
+            with (patch.object(connectors, "_http", side_effect=response),
+                  patch.object(connectors, "_signed", side_effect=lambda nav, params: params)):
+                items = client.discover(("大肥鱼和大白饭这个梗",))
+        self.assertEqual(keyword_calls, list(search_results))
+        self.assertEqual(verified, [derivative_id, miss_id, original_id, good_id])
+        self.assertEqual([item["id"] for item in items], [original_id, good_id, derivative_id])
+        self.assertEqual((items[0]["cid"], items[0]["duration_seconds"], items[0]["summary"]),
+                         (12, 31, "简单背景介绍。"))
+
     def test_describe_rejects_other_origins(self):
         with TemporaryDirectory() as temporary:
             client = connectors.BiliClient(Path(temporary) / "session.dat")
@@ -191,6 +229,43 @@ class BilibiliConnectorTests(unittest.TestCase):
                 self.assertEqual(video["url"], url)
                 self.assertEqual(video["caption_excerpt"], "public caption")
                 caption.assert_called_once_with(bvid, 18, {})
+
+    def test_describe_rejects_ambiguous_part_and_accepts_a_bare_id(self):
+        bvid = "BV12345678AB"
+        base = f"https://www.bilibili.com/video/{bvid}"
+        meta = {"bvid": bvid, "title": "two parts", "pages": [
+            {"page": 1, "cid": 12, "duration": 31}, {"page": 2, "cid": 18, "duration": 60},
+        ]}
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat")
+            with (patch.object(connectors, "_http", return_value={"code": 0, "data": meta}) as http,
+                  patch.object(connectors, "_subtitle_excerpt", return_value="") as caption):
+                self.assertIsNone(client.describe(f"{base}?p=0"))
+                self.assertIsNone(client.describe(f"{base}?p=1&p=2"))
+                http.assert_not_called()
+                self.assertIsNone(client.describe(f"{base}?p=3"))
+                caption.assert_not_called()
+                self.assertEqual(client.describe(bvid)["duration_seconds"], 31)
+                other_part = client.describe(f"{base}/?p=2&spm_id_from=tracking")
+                self.assertEqual((other_part["url"], other_part["part"], other_part["duration_seconds"]),
+                                 (f"{base}?p=2", 2, 60))
+
+    def test_subtitle_tracks_continue_after_unavailable_public_track(self):
+        bvid = "BV12345678AB"
+        tracks = [{"subtitle_url": f"https://subtitle.hdslb.com/{n}.json"} for n in (1, 2)]
+        player = {"code": 0, "data": {"subtitle": {"subtitles": tracks}}}
+        with (patch.object(connectors, "_http", side_effect=[{"code": 0, "data": {}}, player]),
+              patch.object(connectors, "_signed", return_value={}), patch.object(connectors, "build_opener") as build):
+            opener = build.return_value
+            call = opener.open.return_value
+            opener.open.side_effect = [OSError("lost track"), call]
+            call.__enter__.return_value.read.return_value = json.dumps({"body": [
+                {"content": "可靠的字幕片段"}, {"content": "链接 https://example.org/ignore"},
+            ]}).encode()
+            self.assertEqual(connectors._subtitle_excerpt(bvid, 12, {"Cookie": "private"}), "可靠的字幕片段")
+            self.assertEqual(opener.open.call_count, 2)
+            requests = [item.args[0] for item in opener.open.call_args_list]
+            self.assertTrue(all(request.get_header("Cookie") is None for request in requests))
 
     def test_comment_uses_only_the_configured_mention_and_never_repeats(self):
         bvid = "BV12345678AB"

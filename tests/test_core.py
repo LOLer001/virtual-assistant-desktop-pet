@@ -247,7 +247,6 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.model.responses = [
             {"lookup": {"kind": "find", "value": "科技", "evidence": "推荐个科技视频"}},
             {"reply": "这条说的是声音合成。"},
-            {"lookup": {"kind": "read", "value": _WORK["url"], "evidence": "这条视频讲啥？"}},
             {"reply": "从输入音高、选声库开始讲。"},
         ]
         await self.service.on_message("推荐个科技视频")
@@ -255,6 +254,52 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get("last_work"), _WORK)
         self.assertEqual(self.bili.queries, [("科技",)])
         self.assertTrue(self.qq.sent[1].startswith("从输入音高"))
+
+    async def test_bili_meme_search_reads_the_matched_video_without_a_model_lookup_plan(self):
+        match = {**_WORK, "title": "大肥鱼偷吃大白饭", "summary": "一碗饭引出反差。", "cid": 451,
+                 "duration_seconds": 31}
+        self.bili.items = [match]
+        self.bili.caption = "这碗白饭是我的。"
+        self.model.responses = [{"reply": "大家在拿她惦记白饭开玩笑。"}]
+        with (patch("desktop_pet.storyboard.fetch_frame_sheet", return_value=(b"sheet", (0, 8, 16, 24))) as fetch,
+              patch("desktop_pet.storyboard.read_frame_text", return_value="00:08 画面文字：给你添一碗") as ocr):
+            await self.service.on_message("你去B站搜一下大肥鱼和大白饭这个梗")
+        self.assertEqual(self.bili.queries, [("大肥鱼和大白饭",)])
+        self.assertEqual(len(self.model.calls), 1)
+        fetch.assert_called_once_with(match["id"], 451, 31)
+        ocr.assert_called_once_with(b"sheet", (0, 8, 16, 24))
+        evidence = json.loads(self.model.calls[0][1][0]["content"])
+        self.assertEqual(evidence["summary"], match["summary"])
+        self.assertEqual(evidence["subtitle_excerpt"], self.bili.caption)
+        self.assertIn("给你添一碗", evidence["visual_sample"]["on_screen_text"])
+        self.assertIn(match["url"], self.qq.sent[0])
+        self.assertEqual(self.store.get("topics"), None)
+
+    async def test_posted_video_link_is_read_even_without_a_model_lookup_plan(self):
+        self.bili.caption = "换一个声库，音色就变了。"
+        self.model.responses = [{"reply": "换声库以后音色就不一样了。"}]
+        await self.service.on_message(f"帮我看看这条视频讲啥 {_WORK['url']}")
+        self.assertEqual(len(self.model.calls), 1)
+        evidence = json.loads(self.model.calls[0][1][0]["content"])
+        self.assertEqual(evidence["subtitle_excerpt"], self.bili.caption)
+        self.assertIn(_WORK["url"], self.qq.sent[0])
+
+    async def test_posted_video_supplies_local_speech_when_subtitles_are_missing(self):
+        self.bili.items = [{**_WORK, "cid": 451, "duration_seconds": 31}]
+        self.service.bilibili["transcription"] = {
+            "ffmpeg": "portable/ffmpeg.exe", "whisper": "portable/whisper-cli.exe", "model": "portable/base.bin",
+        }
+        self.model.responses = [{"reply": "听见了她在念叨白饭。"}]
+        with (patch("desktop_pet.storyboard.fetch_frame_sheet", return_value=None),
+              patch("desktop_pet.video_audio.transcribe_video", return_value="0–16 秒语音转录：白饭") as transcribe):
+            await self.service.on_message(f"帮我看看这条视频讲啥 {_WORK['url']}")
+        transcribe.assert_called_once_with(
+            _WORK["id"], 451, ffmpeg=self.home / "portable/ffmpeg.exe", whisper=self.home / "portable/whisper-cli.exe",
+            model=self.home / "portable/base.bin",
+        )
+        evidence = json.loads(self.model.calls[0][1][0]["content"])
+        self.assertEqual(evidence["speech_excerpt"], "0–16 秒语音转录：白饭")
+        self.assertEqual(evidence["subtitle_excerpt"], "")
 
     async def test_requested_another_video_inherits_topic_and_skips_previous_link(self):
         new_work = {**_WORK, "id": "BV1r2yPYwEwV", "title": "计算机生成语音",
@@ -442,23 +487,36 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
                          {"part": 2, "seconds": [8, 33], "observation": "8 秒的画面显示软件音轨。"})
         self.assertEqual(self.qq.sent, [])
 
+    async def test_local_video_vision_keeps_frame_observation_and_text_without_cloud(self):
+        video = {**_WORK, "cid": 451, "duration_seconds": 31}
+        with (patch("desktop_pet.core.LocalWindowReader") as reader,
+              patch("desktop_pet.storyboard.fetch_frame_sheet", return_value=(b"sheet", (0, 8, 16, 24))),
+              patch("desktop_pet.storyboard.read_frame_text", return_value="00:08 画面文字：声库")):
+            local = reader.return_value
+            local.describe_video.return_value = "00:08 有两条并排的音轨。"
+            self.service.local_vision = local
+            self.service.vision = AsyncMock()
+            evidence = await self.service._observe_video(video)
+        local.describe_video.assert_called_once_with(b"sheet", (0, 8, 16, 24))
+        self.service.vision.observe_frames.assert_not_awaited()
+        self.assertEqual(evidence, {"part": 1, "seconds": (0, 8, 16, 24),
+                                    "observation": "00:08 有两条并排的音轨。",
+                                    "on_screen_text": "00:08 画面文字：声库"})
+
     async def test_video_followup_uses_subtitles_when_vision_quota_is_exhausted(self):
         self.bili.items = [{**_WORK, "cid": 451, "part": 1, "duration_seconds": 47}]
         self.bili.caption = "先输入音高。"
         vision = AsyncMock()
         vision.observe_frames.side_effect = ProviderError("HTTP 429")
         self.service.vision = vision
-        self.model.responses = [
-            {"lookup": {"kind": "read", "value": _WORK["url"], "evidence": "看看这条视频讲啥"}},
-            {"reply": "从字幕来看，先给合成器选音高。"},
-        ]
+        self.model.responses = [{"reply": "从字幕来看，先给合成器选音高。"}]
         text = "看看这条视频讲啥 " + _WORK["url"]
         with patch("desktop_pet.storyboard.fetch_frame_sheet", return_value=(b"sheet", (8, 33))) as fetch:
             await self.service.on_message(text)
         fetch.assert_called_once_with(_WORK["id"], 451, 47)
         self.assertIn("从字幕来看", self.qq.sent[0])
         evidence = json.loads(self.model.calls[-1][1][-1]["content"])
-        self.assertIsNone(evidence["visual_sample"])
+        self.assertEqual(evidence["visual_sample"], {"part": 1, "seconds": [8, 33], "on_screen_text": ""})
         self.assertEqual(evidence["subtitle_excerpt"], "先输入音高。")
 
     async def test_frame_sheet_payload_is_bounded_openai_image_input(self):
@@ -471,6 +529,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
             payload = model.await_args.args[1][0]["content"]
             self.assertTrue(payload[1]["image_url"].startswith("data:image/jpeg;base64,"))
             self.assertIn("33 秒", payload[0]["text"])
+            self.assertIn("JSON", payload[0]["text"])
             self.assertEqual(await openai.observe_frames(b"not jpeg", (8, 33)), "")
             self.assertEqual(model.await_count, 1)
         self.assertEqual(await deepseek.observe_frames(image, (8, 33)), "")

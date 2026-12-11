@@ -56,3 +56,45 @@ class LocalWindowReaderTests(unittest.TestCase):
             self.assertEqual(model.react("微信", rows, None, lambda: True), "")
             self.assertEqual(model.react("微信", rows, None, lambda: True),
                              "听起来列车晚点后，你们又得算一遍到站时间。")
+
+    @unittest.skipUnless(os.name == "nt", "reader uses Windows-owned loopback")
+    def test_video_description_uses_only_the_supplied_storyboard(self):
+        model = reader.LocalWindowReader(Path("unused.json"))
+        model._can_view_image = True
+        server = SimpleNamespace(process=SimpleNamespace(pid=4321), port=1000)
+        response = json.dumps({"choices": [{"message": {"content": json.dumps({
+            "evidence": "蓝色建筑", "reply": "蓝色建筑位在分镜的右侧，旁边有一段浅色道路。",
+        })}}]}).encode()
+        image = b"\xff\xd8\xff" + b"storyboard"
+        with (patch.object(model, "_start", return_value=server),
+              patch.object(reader, "_owns_listener", return_value=True),
+              patch.object(reader, "_http", return_value=response) as request):
+            self.assertEqual(model.describe_video(image, (3, 18, 42)),
+                             "蓝色建筑位在分镜的右侧，旁边有一段浅色道路。")
+        payload = json.loads(request.call_args.args[3])
+        self.assertEqual(payload["messages"][0]["content"], reader._VIDEO_INSTRUCTIONS)
+        content = payload["messages"][1]["content"]
+        self.assertEqual(json.loads(content[0]["text"])["分镜取样秒数"], [3, 18, 42])
+        self.assertEqual(content[1]["type"], "image_url")
+
+    @unittest.skipUnless(os.name == "nt", "reader uses Windows-owned loopback")
+    def test_video_description_rejects_invalid_or_generic_material(self):
+        model = reader.LocalWindowReader(Path("unused.json"))
+        with patch.object(model, "_start") as start:
+            self.assertEqual(model.describe_video(b"not-an-image", (3,)), "")
+            self.assertEqual(model.describe_video(b"\xff\xd8\xffx", (4, 3)), "")
+            start.assert_not_called()
+
+        model._can_view_image = True
+        server = SimpleNamespace(process=SimpleNamespace(pid=4321), port=1000)
+        generic = json.dumps({"choices": [{"message": {"content": json.dumps({
+            "evidence": "画面", "reply": "画面里有一些内容。",
+        })}}]}).encode()
+        textual = json.dumps({"choices": [{"message": {"content": json.dumps({
+            "evidence": "白色文字", "reply": "白色文字显示在画面中央。",
+        })}}]}).encode()
+        with (patch.object(model, "_start", return_value=server),
+              patch.object(reader, "_owns_listener", return_value=True),
+              patch.object(reader, "_http", side_effect=(generic, textual))):
+            self.assertEqual(model.describe_video(b"\xff\xd8\xffx", (3,)), "")
+            self.assertEqual(model.describe_video(b"\xff\xd8\xffx", (3,)), "")

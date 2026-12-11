@@ -8,6 +8,7 @@ from io import BytesIO
 import json
 import re
 import struct
+import sys
 import time
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
@@ -15,10 +16,12 @@ from urllib.request import Request, build_opener
 from PIL import Image, ImageDraw, ImageOps
 
 from .connectors import _NoRedirect
+from .workflows import private_input, source_text
 
 
 _STORYBOARD_API = "https://api.bilibili.com/x/player/videoshot"
 _ARCHIVE_ID = re.compile(r"BV[A-Za-z0-9]{10}")
+_OCR_WORD = re.compile(r"[\u3400-\u9fff]{2,}|[A-Za-z]{2,}")
 _IMAGE_HOSTS = {"bimp.hdslb.com", "i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"}
 _INDEX_HOSTS = {"boss.hdslb.com", "i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"}
 _CDN_PATH = r"/(?:bfs/videoshot|videoshotpvhdboss)/"
@@ -158,3 +161,48 @@ def fetch_frame_sheet(bvid: str, cid: int, duration_seconds: int) -> tuple[bytes
         return _render(result["data"], cid, duration_seconds, deadline)
     except (OSError, HTTPException, ValueError, TypeError, RecursionError, struct.error, Image.DecompressionBombError):
         return None
+
+
+def read_frame_text(image: bytes, timestamps: Sequence[int]) -> str:
+    """Read visible text from the actual storyboard samples using local Windows OCR."""
+    if (sys.platform != "win32" or not isinstance(image, bytes) or not 4 <= len(image) <= _IMAGE_LIMIT
+            or not isinstance(timestamps, (tuple, list)) or not 1 <= len(timestamps) <= 4
+            or any(type(second) is not int or not 0 <= second <= 86400 for second in timestamps)
+            or any(earlier >= later for earlier, later in zip(timestamps, timestamps[1:]))):
+        return ""
+
+    width, height = _FRAME_SIZE
+    columns = min(len(timestamps), 2)
+    cell_height = height + _LABEL_HEIGHT
+    rows = (len(timestamps) + columns - 1) // columns
+    # Stack only the image cells, leaving generated timestamps and empty cells out of OCR.
+    scaled = (width * 2, height * 2)
+    row_stride = scaled[1] + 20
+    montage = Image.new("RGB", (scaled[0], row_stride * len(timestamps) - 20), "white")
+    try:
+        with Image.open(BytesIO(image), formats=("JPEG",)) as sheet:
+            if sheet.size != (columns * width, rows * cell_height):
+                return ""
+            for index in range(len(timestamps)):
+                x, y = index % columns * width, index // columns * cell_height
+                tile = sheet.crop((x, y, x + width, y + height)).convert("RGB")
+                montage.paste(tile.resize(scaled, Image.Resampling.LANCZOS), (0, index * row_stride))
+
+        from .desktop_screensense import _recognize_visual
+
+        recognized = _recognize_visual(montage)
+    except (ImportError, OSError, ValueError, struct.error, Image.DecompressionBombError):
+        return ""
+
+    evidence = []
+    for index, second in enumerate(timestamps):
+        top = index * row_stride
+        bottom = top + scaled[1]
+        lines = [private_input(source_text(line.text, 400)) for line in recognized
+                 if top <= round(line.y * montage.height)
+                 < round((line.y + line.height) * montage.height) <= bottom]
+        readable = (line for line in lines if _OCR_WORD.search(line.replace("[已隐藏]", "")))
+        text = " / ".join(dict.fromkeys(readable))[:130]
+        if text:
+            evidence.append(f"{second // 60:02d}:{second % 60:02d} 画面文字：{text}")
+    return "\n".join(evidence)

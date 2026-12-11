@@ -10,6 +10,7 @@ from hashlib import md5, sha256
 from html import unescape
 from http.cookiejar import CookieJar
 from ipaddress import ip_address
+from itertools import zip_longest
 import json
 import logging
 import os
@@ -71,6 +72,11 @@ _TOPIC_SIGNAL = {
     "二次元": re.compile(r"二次元|动画|动漫|番剧|国漫|日漫|国创|手书|漫展|宅舞|mmd|mad·amv|vocaloid|cosplay", re.I),
     "科技": re.compile(r"科技科普|科技综合|数码|计算机技术|人工智能|大模型|机器人|半导体|芯片|光刻|智能家居|硬件|编程|操作系统|\b(?:ai|gpu|cpu|fpga)\b", re.I),
 }
+_TOPIC_JOINER = re.compile(r"\s*(?:、|以及|(?<=[\u3400-\u9fff]{2})[和与跟](?=[\u3400-\u9fff]{2}))\s*|\s+")
+_TOPIC_SUFFIX = re.compile(r"(?:的?\s*(?:这个|那个|这次|是什么|什么)梗|相关(?:的)?(?:视频|作品|梗))$")
+_TOPIC_ALIASES = {"大肥鱼": ("大肥鱼", "肥鱼"), "大白饭": ("大白饭", "白饭")}
+_VIDEO_HOSTS = {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}
+_VIDEO_PART = re.compile(r"[1-9][0-9]{0,2}|1000")
 _MARKET = re.compile(r"财经|基金|股市|股票|科技股|美股|港股|沪指|涨停|跌停|炒股|\bETF\b", re.I)
 _PRIVATE_VALUE = re.compile(
     r"[@＠<>]|https?[:：]|www\.|(?:[A-Za-z0-9-]+\.)+(?:com|net|cn|org|io)\b"
@@ -496,14 +502,41 @@ def _reply_text(value: object, limit: int) -> str:
     return safe_public_line(text[:limit], limit)
 
 
-def _public_video(bvid: str, metadata: dict) -> dict | None:
+def _description_excerpt(description: object) -> str:
+    if not isinstance(description, str):
+        return ""
+    lines = re.split(r"[\r\n]+|(?<=[。！？!?；])", description[:2500])
+    public = (safe_public_line(_clean(line, 500), 500) for line in lines)
+    return " ".join(line for line in public if line)[:500]
+
+
+def _public_video(bvid: str, metadata: dict, part: int = 1) -> dict | None:
     title = _clean(metadata.get("title"), 160)
     if metadata.get("bvid") != bvid or not title:
         return None
-    return {
-        "id": bvid, "title": title, "url": f"{_PUBLIC_BASE}/video/{bvid}",
-        "summary": _clean(metadata.get("desc"), 500), "kind": "video",
-    }
+    pages = metadata.get("pages")
+    cid = _account(metadata.get("cid")) if part == 1 else None
+    duration = _account(metadata.get("duration")) if part == 1 and not pages else None
+    if isinstance(pages, list) and pages:
+        selected = next((page for page in pages if isinstance(page, dict) and _account(page.get("page")) == part), None)
+        if selected is None:
+            return None
+        cid = _account(selected.get("cid")) or cid
+        duration = _account(selected.get("duration"))
+        if duration is None and part == 1 and len(pages) == 1:
+            duration = _account(metadata.get("duration"))
+    if part > 1 and cid is None:
+        return None
+    url = f"{_PUBLIC_BASE}/video/{bvid}"
+    if part > 1:
+        url += f"?p={part}"
+    video = {"id": bvid, "title": title, "url": url, "summary": _description_excerpt(metadata.get("desc")),
+             "kind": "video", "part": part}
+    if cid is not None:
+        video["cid"] = cid
+    if duration is not None and duration <= 86400:
+        video["duration_seconds"] = duration
+    return video
 
 
 def _subtitle_excerpt(bvid: str, cid: int, headers: dict) -> str:
@@ -521,19 +554,54 @@ def _subtitle_excerpt(bvid: str, cid: int, headers: dict) -> str:
             continue
         if address.startswith("//"):
             address = "https:" + address
-        parsed = urlsplit(address)
-        if parsed.scheme != "https" or parsed.netloc not in _SUBTITLE_HOSTS:
+        try:
+            parsed = urlsplit(address)
+            if parsed.scheme != "https" or parsed.netloc not in _SUBTITLE_HOSTS:
+                continue
+            request = Request(address, headers={"Referer": _PUBLIC_BASE + "/", "User-Agent": "Mozilla/5.0"})
+            with build_opener(_NoRedirect()).open(request, timeout=8) as response:
+                body = response.read(256 * 1024 + 1)
+            if len(body) > 256 * 1024:
+                continue
+            data = json.loads(body)
+        except (OSError, ValueError, RecursionError):
             continue
-        request = Request(address, headers={"Referer": _PUBLIC_BASE + "/"})
-        with build_opener(_NoRedirect()).open(request, timeout=8) as response:
-            data = json.loads(response.read(256 * 1024))
         caption_entries = data.get("body") if isinstance(data, dict) else None
         if isinstance(caption_entries, list):
-            excerpt = " ".join(_clean(entry.get("content"), 100) for entry in caption_entries[:10]
-                               if isinstance(entry, dict))
-            if excerpt.strip():
+            lines = (safe_public_line(_clean(entry.get("content"), 100), 100) for entry in caption_entries[:10]
+                     if isinstance(entry, dict))
+            excerpt = " ".join(line for line in lines if line)
+            if excerpt:
                 return excerpt[:350]
     return ""
+
+
+def _topic_terms(topic: str) -> tuple[str, ...]:
+    core = _TOPIC_SUFFIX.sub("", topic).strip()
+    return tuple(term for term in _TOPIC_JOINER.split(core) if term)
+
+
+def _topic_search_keywords(topic: str) -> tuple[str, ...]:
+    if topic in _SEARCH_TOPICS:
+        return (random.choice(_SEARCH_TOPICS[topic]),)
+    terms = _topic_terms(topic)
+    if not terms:
+        return ()
+    literal = " ".join(terms)
+    if len(terms) < 2 or not any(term in _TOPIC_ALIASES for term in terms):
+        return (literal,)
+    shorter_terms = [_TOPIC_ALIASES.get(term, (term,))[-1] for term in terms[:-1]]
+    alternate = " ".join(shorter_terms + [terms[-1]])
+    # A focused search can surface a different part of the catalog. Every candidate must still match every term.
+    return tuple(dict.fromkeys((literal, alternate, terms[-1])))
+
+
+def _topic_title_rank(video: dict, terms: tuple[str, ...]) -> tuple[int, int]:
+    title = normalize("NFKC", video["title"]).casefold()
+    aliases_present = sum(any(alias.casefold() in title for alias in _TOPIC_ALIASES.get(term, (term,)))
+                          for term in terms)
+    full_names_present = sum(term.casefold() in title for term in terms)
+    return aliases_present, full_names_present
 
 
 def _topic_matches(item: dict, topic: str, metadata: dict) -> bool:
@@ -549,7 +617,10 @@ def _topic_matches(item: dict, topic: str, metadata: dict) -> bool:
         return False
     if topic in _TOPIC_SIGNAL:
         return bool(_TOPIC_SIGNAL[topic].search(text))
-    return topic.casefold() in text.casefold()
+    terms = _topic_terms(topic)
+    folded = text.casefold()
+    return bool(terms) and all(any(alias.casefold() in folded for alias in _TOPIC_ALIASES.get(term, (term,)))
+                               for term in terms)
 
 
 class BiliClient:
@@ -569,36 +640,26 @@ class BiliClient:
 
     def describe(self, url: str) -> dict | None:
         """Return public metadata and any accessible caption excerpt for a video URL."""
-        parsed = urlsplit(url)
-        if (parsed.scheme != "https" or parsed.netloc not in ("www.bilibili.com", "bilibili.com", "m.bilibili.com")
-                or not (match := re.fullmatch(r"/video/(BV[A-Za-z0-9]{10})/?", parsed.path))):
-            return None
-        bvid = match.group(1)
+        target = url.strip() if isinstance(url, str) else ""
+        if _BV.fullmatch(target):
+            bvid, part = target, 1
+        else:
+            try:
+                parsed = urlsplit(target)
+                parts = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=64).get("p", ["1"])
+            except ValueError:
+                return None
+            if (parsed.scheme != "https" or parsed.netloc not in _VIDEO_HOSTS
+                    or not (match := re.fullmatch(r"/video/(BV[A-Za-z0-9]{10})/?", parsed.path))
+                    or len(parts) != 1 or not _VIDEO_PART.fullmatch(parts[0])):
+                return None
+            bvid, part = match.group(1), int(parts[0])
         headers = _cookie_header(self._cookies())
         data = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=headers))
-        video = _public_video(bvid, data)
+        video = _public_video(bvid, data, part)
         if video is None:
             return None
-        part = _account(parse_qs(parsed.query).get("p", ["1"])[0]) or 1
-        pages = data.get("pages")
-        cid = _account(data.get("cid")) if part == 1 else None
-        duration = _account(data.get("duration")) if part == 1 else None
-        if isinstance(pages, list):
-            page = next((page for page in pages if isinstance(page, dict) and page.get("page") == part), {})
-            if page:
-                cid = _account(page.get("cid")) or cid
-                duration = _account(page.get("duration"))
-                if duration is None and len(pages) == 1:
-                    duration = _account(data.get("duration"))
-        if part > 1:
-            if cid is None:
-                return None
-            video["url"] += f"?p={part}"
-        video["part"] = part
-        if duration is not None:
-            video["duration_seconds"] = duration
-        if cid is not None:
-            video["cid"] = cid
+        if cid := video.get("cid"):
             try:
                 excerpt = _subtitle_excerpt(bvid, cid, headers)
             except (OSError, ValueError, RecursionError, BilibiliError):
@@ -612,19 +673,28 @@ class BiliClient:
         cookies = self._cookies()
         headers = _cookie_header(cookies)
         choices = [normalize("NFKC", value).strip() for value in topics if isinstance(value, str)]
-        choices = [value for value in choices if re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9+ -]{1,35}", value)
+        choices = [value for value in choices if re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9+、· -]{1,35}", value)
                    and not _PRIVATE_VALUE.search(value)]
         if topics and not choices:
             return []
+        multi_query = False
         if choices:
             topic = random.choice(choices)
-            keyword = random.choice(_SEARCH_TOPICS.get(topic, (topic,)))
+            keywords = _topic_search_keywords(topic)
+            if not keywords:
+                return []
+            multi_query = len(keywords) > 1
+            search_lists = []
             nav = _bili_data(_http(_API, _NAV, headers=headers), extra_codes=(-101,))
-            body = _bili_data(_http(
-                _API, _SEARCH, headers=headers,
-                params=_signed(nav, {"search_type": "video", "keyword": keyword, "page": 1}),
-            ))
-            candidates = body.get("result")
+            for keyword in keywords:
+                body = _bili_data(_http(
+                    _API, _SEARCH, headers=headers,
+                    params=_signed(nav, {"search_type": "video", "keyword": keyword, "page": 1}),
+                ))
+                items = body.get("result")
+                if isinstance(items, list) and items:
+                    search_lists.append(items[:12])
+            candidates = [item for group in zip_longest(*search_lists) for item in group if item is not None]
         elif cookies:
             topic = ""
             nav = _verified_login(cookies)
@@ -640,10 +710,12 @@ class BiliClient:
             return []
         seen = set()
         result = []
-        for item in candidates[:12]:
+        for item in (candidates if multi_query else candidates[:12]):
             bvid = item.get("bvid") if isinstance(item, dict) else None
             if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or bvid in seen:
                 continue
+            if len(seen) == 12:
+                break
             seen.add(bvid)
             try:
                 details = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=headers))
@@ -654,9 +726,12 @@ class BiliClient:
             public_video = _public_video(bvid, details)
             if public_video and (not topic or _topic_matches(item, topic, details)):
                 result.append(public_video)
-            if len(result) >= 4:
+            if not multi_query and len(result) >= 4:
                 break
-        return result
+        if multi_query:
+            terms = _topic_terms(topic)
+            result.sort(key=lambda video: _topic_title_rank(video, terms), reverse=True)
+        return result[:4]
 
     def paired_replies(self, owned: dict[int, tuple[str, int]], *, since: int) -> list[BiliCommentReply]:
         """Read recent replies to known comments by the configured Bilibili peer."""

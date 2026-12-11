@@ -30,7 +30,10 @@ DEFAULT_FEEDS = (*_CHINANEWS_FEEDS, *_CCTV_FEEDS)
 _DOMESTIC_PUBLISHERS = ("中国新闻网", "央视网")
 _CHINESE_HEADLINE = re.compile(r"[\u3400-\u9fff].*[\u3400-\u9fff]")
 _NEWS_DOWNLOAD_LIMIT = 1024 * 1024
-PUBLIC_WORK = re.compile(r"https://www\.bilibili\.com/(?:video/BV[A-Za-z0-9]{10}|read/cv[1-9][0-9]*|opus/[1-9][0-9]*)/?$")
+PUBLIC_WORK = re.compile(
+    r"https://www\.bilibili\.com/(?:video/BV[A-Za-z0-9]{10}(?:/|\?p=(?:[2-9]|[1-9][0-9]{1,2}|1000))?"
+    r"|(?:read/cv[1-9][0-9]*|opus/[1-9][0-9]*)/?)"
+)
 PUBLIC_ID = re.compile(r"BV[A-Za-z0-9]{10}|cv[1-9][0-9]*|opus:[1-9][0-9]*")
 _SECRET = re.compile(
     r"\b(?:sk|rk|pk)[_-][a-z0-9_-]{8,}|\bbearer\s+\S+|"
@@ -97,8 +100,15 @@ def verified_work(value: object) -> dict | None:
         return None
     if not isinstance(url, str) or not PUBLIC_WORK.fullmatch(url):
         return None
+    base_url, query_marker, query = url.partition("?")
     directory = "video" if item_id.startswith("BV") else "read" if item_id.startswith("cv") else "opus"
-    if url.rstrip("/") != "https://www.bilibili.com/" + directory + "/" + item_id.removeprefix("opus:"):
+    canonical_url = "https://www.bilibili.com/" + directory + "/" + item_id.removeprefix("opus:")
+    if base_url.rstrip("/") != canonical_url:
+        return None
+    part = value.get("part")
+    if type(part) is not int or not 1 <= part <= 1000:
+        part = None
+    if query_marker and (part is None or query != f"p={part}"):
         return None
     title = source_text(value.get("title"), 160)
     title = _SECRET.sub("[已隐藏]", title)
@@ -110,10 +120,12 @@ def verified_work(value: object) -> dict | None:
     if excerpt := _SECRET.sub("[已隐藏]", source_text(value.get("subtitle_excerpt"), 900)):
         item["subtitle_excerpt"] = excerpt
     if directory == "video":
-        for key, maximum in (("cid", 2 ** 63 - 1), ("duration_seconds", 86400), ("part", 1000)):
+        for key, maximum in (("cid", 2 ** 63 - 1), ("duration_seconds", 86400)):
             amount = value.get(key)
             if type(amount) is int and 0 < amount <= maximum:
                 item[key] = amount
+        if part is not None:
+            item["part"] = part
     return item
 
 
