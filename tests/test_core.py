@@ -65,6 +65,7 @@ class _QQ:
 class _Bili:
     def __init__(self):
         self.queries = []
+        self.meme_queries = []
         self.comments = []
         self.items = [_WORK]
         self.caption = ""
@@ -77,7 +78,11 @@ class _Bili:
         self.queries.append(topics)
         return self.items
 
-    def describe(self, url):
+    def meme_sources(self, topic):
+        self.meme_queries.append(topic)
+        return self.items
+
+    def describe(self, url, *, research_topic=""):
         item = next((entry for entry in self.items if entry["url"] == url), None)
         return {**item, "subtitle_excerpt": self.caption} if item and self.caption else item
 
@@ -261,17 +266,13 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.bili.items = [match]
         self.bili.caption = "这碗白饭是我的。"
         self.model.responses = [{"reply": "大家在拿她惦记白饭开玩笑。"}]
-        with (patch("desktop_pet.storyboard.fetch_frame_sheet", return_value=(b"sheet", (0, 8, 16, 24))) as fetch,
-              patch("desktop_pet.storyboard.read_frame_text", return_value="00:08 画面文字：给你添一碗") as ocr):
-            await self.service.on_message("你去B站搜一下大肥鱼和大白饭这个梗")
-        self.assertEqual(self.bili.queries, [("大肥鱼和大白饭",)])
+        await self.service.on_message("你去B站搜一下大肥鱼和大白饭这个梗")
+        self.assertEqual(self.bili.meme_queries, ["大肥鱼和大白饭"])
+        self.assertEqual(self.bili.queries, [])
         self.assertEqual(len(self.model.calls), 1)
-        fetch.assert_called_once_with(match["id"], 451, 31)
-        ocr.assert_called_once_with(b"sheet", (0, 8, 16, 24))
-        evidence = json.loads(self.model.calls[0][1][0]["content"])
+        evidence = json.loads(self.model.calls[0][1][0]["content"])["sources"][0]
         self.assertEqual(evidence["summary"], match["summary"])
         self.assertEqual(evidence["subtitle_excerpt"], self.bili.caption)
-        self.assertIn("给你添一碗", evidence["visual_sample"]["on_screen_text"])
         self.assertIn(match["url"], self.qq.sent[0])
         self.assertEqual(self.store.get("topics"), None)
 
@@ -284,21 +285,27 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence["subtitle_excerpt"], self.bili.caption)
         self.assertIn(_WORK["url"], self.qq.sent[0])
 
-    async def test_plain_meme_question_searches_video_and_sends_the_link(self):
+    async def test_plain_meme_question_reads_multiple_sources_and_links_them(self):
         match = {**_WORK, "title": "大肥鱼多盛了一碗大白饭", "summary": "食堂里多盛了一碗饭。"}
-        short = {**_WORK, "id": "BV1r2yPYwEwV", "url": "https://www.bilibili.com/video/BV1r2yPYwEwV",
+        guide = {**_WORK, "id": "BV1r2yPYwEwV", "url": "https://www.bilibili.com/video/BV1r2yPYwEwV",
+                 "title": "白饭梗科普", "summary": "解释评论区里的喂鱼玩法。", "source_kind": "explainer"}
+        short = {**_WORK, "id": "BV1s2yPYwEwV", "url": "https://www.bilibili.com/video/BV1s2yPYwEwV",
                  "title": "大肥鱼又吃白饭了", "summary": ""}
-        self.bili.items = [short, match]
-        caption = "今天你敢多吃一碗米饭。"
-        self.model.responses = [{"reply": "多盛一碗饭就被上纲上线，这个反差就是笑点。"}]
-        sources = {short["url"]: short, match["url"]: {**match, "subtitle_excerpt": caption}}
-        with patch.object(self.bili, "describe", side_effect=sources.get):
+        self.bili.items = [guide, short, guide, match]
+        self.model.responses = [{"reply": "白饭有时指免费额度 [1]，食堂段子把它变成了真的一碗饭 [2]。"}]
+        sources = {short["url"]: short, guide["url"]: {**guide, "subtitle_excerpt": "白饭也用来比喻免费额度。"},
+                   match["url"]: {**match, "subtitle_excerpt": "今天你敢多吃一碗米饭。"}}
+        with patch.object(self.bili, "describe", side_effect=lambda url, **options: sources[url]) as describe:
             await self.service.on_message("大肥鱼和大白饭是什么梗")
-        self.assertEqual(self.bili.queries, [("大肥鱼和大白饭",)])
+        self.assertEqual(self.bili.meme_queries, ["大肥鱼和大白饭"])
+        self.assertEqual(self.bili.queries, [])
         self.assertEqual(len(self.model.calls), 1)
-        evidence = json.loads(self.model.calls[0][1][0]["content"])
-        self.assertEqual(evidence["subtitle_excerpt"], caption)
-        self.assertIn("多盛一碗饭", self.qq.sent[0])
+        self.assertTrue(all(call.kwargs == {"research_topic": "大肥鱼和大白饭"} for call in describe.call_args_list))
+        evidence = json.loads(self.model.calls[0][1][0]["content"])["sources"]
+        self.assertEqual([(row["kind"], row["subtitle_excerpt"]) for row in evidence],
+                         [("解说", "白饭也用来比喻免费额度。"), ("例子", "今天你敢多吃一碗米饭。")])
+        self.assertIn("免费额度", self.qq.sent[0])
+        self.assertEqual(self.qq.sent[0].count(guide["url"]), 1)
         self.assertIn(match["url"], self.qq.sent[0])
         self.assertNotIn(short["url"], self.qq.sent[0])
 

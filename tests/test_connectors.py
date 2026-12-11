@@ -212,6 +212,73 @@ class BilibiliConnectorTests(unittest.TestCase):
         self.assertEqual((items[0]["cid"], items[0]["duration_seconds"], items[0]["summary"]),
                          (12, 31, "简单背景介绍。"))
 
+    def test_meme_research_prefers_a_verified_explainer_and_its_cited_example(self):
+        explainer, draft, cited, skit, unrelated = [f"BV123456{index:04d}" for index in range(5)]
+        details = {
+            explainer: ("【鱼百科】白饭、token 和鱼来", "评论区给大肥鱼吃白饭，指的是免费算力。见《大肥鱼吃完白饭胜利结算》。", 76),
+            draft: ("大肥鱼和白饭是什么梗", "", 11),
+            cited: ("大肥鱼吃完白饭胜利结算", "这是二创演绎。", 32),
+            skit: ("大肥鱼在食堂多盛了一碗大白饭", "这是一段食堂短剧。", 100),
+            unrelated: ("白饭是什么梗", "讲解怎么煮米饭。", 80),
+        }
+        keywords = []
+
+        def response(origin, path, **kwargs):
+            if path == connectors._NAV:
+                return {"code": 0, "data": {}}
+            if path == connectors._SEARCH:
+                keyword = kwargs["params"]["keyword"]
+                keywords.append(keyword)
+                if keyword.endswith("梗 由来"):
+                    return {"code": -500}
+                if keyword == "白饭 什么梗":
+                    result = [unrelated, explainer]
+                elif keyword.endswith("什么梗"):
+                    result = [draft, unrelated]
+                else:
+                    result = [skit, cited]
+                return {"code": 0, "data": {"result": [
+                    {"bvid": item, "title": details[item][0]} for item in result
+                ]}}
+            bvid = kwargs["params"]["bvid"]
+            title, summary, duration = details[bvid]
+            return {"code": 0, "data": {"bvid": bvid, "title": title, "desc": summary, "duration": duration, "cid": 7}}
+
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat")
+            with (patch.object(connectors, "_http", side_effect=response),
+                  patch.object(connectors, "_signed", side_effect=lambda nav, params: params)):
+                items = client.meme_sources("大肥鱼和大白饭")
+        self.assertEqual(len(keywords), 5)
+        self.assertIn("白饭 什么梗", keywords)
+        self.assertEqual([(item["id"], item["source_kind"]) for item in items[:3]],
+                         [(explainer, "explainer"), (cited, "example"), (skit, "example")])
+        self.assertNotIn(unrelated, {item["id"] for item in items})
+
+    def test_research_captions_read_the_topic_beyond_the_intro(self):
+        bvid = "BV12345678AB"
+        meta = {"bvid": bvid, "title": "大肥鱼的白饭", "cid": 18, "duration": 164}
+        nav = {"code": 0, "data": {}}
+        tracks = [{"subtitle_url": "https://subtitle.hdslb.com/sample.json"}]
+        player = {"code": 0, "data": {"subtitle": {"subtitles": tracks}}}
+        captions = [{"from": index * 3, "content": "先介绍背景和主播。"} for index in range(50)]
+        captions[28]["content"] = "那她爱吃的大白饭到底是什么"
+        captions[29]["content"] = "就是免费算力和活动额度"
+        captions[30]["content"] = "验证码：9283741"
+        with TemporaryDirectory() as temporary:
+            client = connectors.BiliClient(Path(temporary) / "session.dat")
+            with (patch.object(connectors, "_http", side_effect=[{"code": 0, "data": meta}, nav, player] * 2),
+                  patch.object(connectors, "_signed", return_value={}),
+                  patch.object(connectors, "build_opener") as build):
+                opener = build.return_value.open.return_value.__enter__.return_value
+                opener.read.return_value = json.dumps({"body": captions}).encode()
+                early = client.describe(bvid)
+                research = client.describe(bvid, research_topic="大肥鱼和大白饭")
+        self.assertNotIn("免费算力", early["subtitle_excerpt"])
+        self.assertIn("[01:24] 那她爱吃的大白饭到底是什么", research["subtitle_excerpt"])
+        self.assertIn("[01:27] 就是免费算力和活动额度", research["subtitle_excerpt"])
+        self.assertNotIn("9283741", research["subtitle_excerpt"])
+
     def test_describe_rejects_other_origins(self):
         with TemporaryDirectory() as temporary:
             client = connectors.BiliClient(Path(temporary) / "session.dat")

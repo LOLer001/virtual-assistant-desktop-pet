@@ -8,6 +8,7 @@ from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from hashlib import md5, sha256
 from html import unescape
+from http.client import IncompleteRead
 from http.cookiejar import CookieJar
 from ipaddress import ip_address
 from itertools import zip_longest
@@ -75,6 +76,10 @@ _TOPIC_SIGNAL = {
 _TOPIC_JOINER = re.compile(r"\s*(?:、|以及|(?<=[\u3400-\u9fff]{2})[和与跟](?=[\u3400-\u9fff]{2}))\s*|\s+")
 _TOPIC_SUFFIX = re.compile(r"(?:的?\s*(?:这个|那个|这次|是什么|什么)梗|相关(?:的)?(?:视频|作品|梗))$")
 _TOPIC_ALIASES = {"大肥鱼": ("大肥鱼", "肥鱼"), "大白饭": ("大白饭", "白饭")}
+_MEME_KNOWLEDGE = re.compile(r"(?:什么|啥)梗|梗(?:百科|指南|学堂|知识|解析|由来|来源|出处)|百科|网络人物志")
+_MEME_EXPLAINER = re.compile(rf"{_MEME_KNOWLEDGE.pattern}|为什么|为啥|考据|起源|怎么(?:开始|来的)")
+_MEME_EXPLANATION = re.compile(r"指的是|是指|是(?:啥|什么)|意思|用法|免费|额度|算力|考据|由来|起源|源于|比喻|指代|这个说法|这个梗|讲清楚")
+_MEME_DERIVATIVE = re.compile(r"合集|混剪|纯享|回放|试玩|插件|教程|攻略|创作赛")
 _VIDEO_HOSTS = {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}
 _VIDEO_PART = re.compile(r"[1-9][0-9]{0,2}|1000")
 _MARKET = re.compile(r"财经|基金|股市|股票|科技股|美股|港股|沪指|涨停|跌停|炒股|\bETF\b", re.I)
@@ -396,7 +401,7 @@ def _http(
         if form is not None and 500 <= exc.code < 600:
             raise DeliveryUncertain("Bilibili did not confirm the comment.") from None
         raise BilibiliError(f"Bilibili HTTP request was rejected ({exc.code}).", exc.code) from None
-    except (URLError, OSError, ValueError, RecursionError):
+    except (URLError, OSError, IncompleteRead, ValueError, RecursionError):
         if form is not None:
             raise DeliveryUncertain("Bilibili did not confirm the comment.") from None
         raise BilibiliError("Bilibili could not return a valid response.") from None
@@ -539,7 +544,7 @@ def _public_video(bvid: str, metadata: dict, part: int = 1) -> dict | None:
     return video
 
 
-def _subtitle_excerpt(bvid: str, cid: int, headers: dict) -> str:
+def _subtitle_excerpt(bvid: str, cid: int, headers: dict, *, research_topic: str = "") -> str:
     nav = _bili_data(_http(_API, _NAV, headers=headers), extra_codes=(-101,))
     player = _bili_data(_http(
         _API, _PLAYER, params=_signed(nav, {"bvid": bvid, "cid": cid}), headers=headers,
@@ -564,16 +569,52 @@ def _subtitle_excerpt(bvid: str, cid: int, headers: dict) -> str:
             if len(body) > 256 * 1024:
                 continue
             data = json.loads(body)
-        except (OSError, ValueError, RecursionError):
+        except (OSError, IncompleteRead, ValueError, RecursionError):
             continue
         caption_entries = data.get("body") if isinstance(data, dict) else None
         if isinstance(caption_entries, list):
+            if research_topic:
+                excerpt = _research_caption_excerpt(caption_entries, _topic_terms(research_topic))
+                if excerpt:
+                    return excerpt
             lines = (safe_public_line(_clean(entry.get("content"), 100), 100) for entry in caption_entries[:10]
                      if isinstance(entry, dict))
             excerpt = " ".join(line for line in lines if line)
             if excerpt:
                 return excerpt[:350]
     return ""
+
+
+def _research_caption_excerpt(entries: list, terms: tuple[str, ...]) -> str:
+    lines = [(entry.get("from"), safe_public_line(_clean(entry.get("content"), 70), 70))
+             for entry in entries[:6000] if isinstance(entry, dict)]
+    lines = [(seconds, text) for seconds, text in lines if text]
+    if not lines or not terms:
+        return ""
+    scores = []
+    for index, (_, text) in enumerate(lines):
+        matched = [_topic_title_rank(text, (term,))[0] for term in terms]
+        if any(matched):
+            nearby = " ".join(line for _, line in lines[max(0, index - 1):index + 2])
+            scores.append(((matched[-1], bool(_MEME_EXPLANATION.search(nearby)), sum(matched)), index))
+    scores.sort(key=lambda pair: pair[0], reverse=True)
+    centers = []
+    for _, index in scores:
+        if all(abs(index - center) > 2 for center in centers):
+            centers.append(index)
+        if len(centers) == 3:
+            break
+    indices = {0, len(lines) // 4}
+    for center in centers:
+        indices.update(range(max(0, center - 1), min(len(lines), center + 2)))
+    excerpts = []
+    for index in sorted(indices):
+        seconds, text = lines[index]
+        if type(seconds) in (int, float) and 0 <= seconds <= 86400:
+            minutes, seconds = divmod(int(seconds), 60)
+            text = f"[{minutes:02d}:{seconds:02d}] {text}"
+        excerpts.append(text)
+    return " ".join(excerpts)[:850]
 
 
 def _topic_terms(topic: str) -> tuple[str, ...]:
@@ -602,6 +643,45 @@ def _topic_title_rank(title: object, terms: tuple[str, ...]) -> tuple[int, int]:
                           for term in terms)
     full_names_present = sum(term.casefold() in title for term in terms)
     return aliases_present, full_names_present
+
+
+def _search_videos(keywords: tuple[str, ...], headers: dict, *, partial: bool = False) -> list:
+    nav = _bili_data(_http(_API, _NAV, headers=headers), extra_codes=(-101,))
+    results = []
+    last_failure = None
+    for keyword in keywords:
+        try:
+            body = _bili_data(_http(
+                _API, _SEARCH, headers=headers,
+                params=_signed(nav, {"search_type": "video", "keyword": keyword, "page": 1}),
+            ))
+        except BilibiliError as exc:
+            if not partial or exc.code in _COMMENT_BLOCKED:
+                raise
+            last_failure = exc
+            continue
+        items = body.get("result")
+        results.append(items[:12] if isinstance(items, list) else [])
+    if not results and last_failure is not None:
+        raise last_failure
+    return [item for group in zip_longest(*results) for item in group if item is not None]
+
+
+def _meme_keywords(terms: tuple[str, ...]) -> tuple[str, ...]:
+    literal = " ".join(terms)
+    synonyms = " ".join(_TOPIC_ALIASES.get(term, (term,))[-1] for term in terms[1:])
+    plain = f"{terms[0]} {synonyms}".strip()
+    focus = _TOPIC_ALIASES.get(terms[-1], (terms[-1],))[-1]
+    return tuple(dict.fromkeys((f"{plain} 什么梗", f"{literal} 梗 由来", f"{focus} 什么梗", plain, terms[-1])))
+
+
+def _meme_result_rank(video: dict, terms: tuple[str, ...]) -> tuple:
+    title = video["title"]
+    if video["source_kind"] == "explainer":
+        summary = video["summary"]
+        return (bool(_MEME_EXPLANATION.search(summary)), bool(_MEME_KNOWLEDGE.search(title)),
+                min(200, len(summary)), _topic_title_rank(title, terms))
+    return not _MEME_DERIVATIVE.search(title), _topic_title_rank(title, terms), bool(video["summary"])
 
 
 def _topic_matches(item: dict, topic: str, metadata: dict) -> bool:
@@ -638,7 +718,7 @@ class BiliClient:
         except FileNotFoundError:
             return {}
 
-    def describe(self, url: str) -> dict | None:
+    def describe(self, url: str, *, research_topic: str = "") -> dict | None:
         """Return public metadata and any accessible caption excerpt for a video URL."""
         target = url.strip() if isinstance(url, str) else ""
         if _BV.fullmatch(target):
@@ -661,7 +741,10 @@ class BiliClient:
             return None
         if cid := video.get("cid"):
             try:
-                excerpt = _subtitle_excerpt(bvid, cid, headers)
+                if research_topic:
+                    excerpt = _subtitle_excerpt(bvid, cid, headers, research_topic=research_topic)
+                else:
+                    excerpt = _subtitle_excerpt(bvid, cid, headers)
             except (OSError, ValueError, RecursionError, BilibiliError):
                 excerpt = ""
             if excerpt:
@@ -684,17 +767,7 @@ class BiliClient:
             if not keywords:
                 return []
             multi_query = len(keywords) > 1
-            search_lists = []
-            nav = _bili_data(_http(_API, _NAV, headers=headers), extra_codes=(-101,))
-            for keyword in keywords:
-                body = _bili_data(_http(
-                    _API, _SEARCH, headers=headers,
-                    params=_signed(nav, {"search_type": "video", "keyword": keyword, "page": 1}),
-                ))
-                items = body.get("result")
-                if isinstance(items, list) and items:
-                    search_lists.append(items[:12])
-            candidates = [item for group in zip_longest(*search_lists) for item in group if item is not None]
+            candidates = _search_videos(keywords, headers)
         elif cookies:
             topic = ""
             nav = _verified_login(cookies)
@@ -735,6 +808,56 @@ class BiliClient:
         if multi_query:
             result.sort(key=lambda video: _topic_title_rank(video["title"], terms), reverse=True)
         return result[:4]
+
+    def meme_sources(self, topic: str) -> list[dict]:
+        """Find dedicated explainers and separate video examples for a named meme."""
+        topic = normalize("NFKC", topic).strip() if isinstance(topic, str) else ""
+        if not re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9+、· -]{2,35}", topic) or _PRIVATE_VALUE.search(topic):
+            return []
+        terms = _topic_terms(topic)
+        if not terms:
+            return []
+        headers = _cookie_header(self._cookies())
+        raw = _search_videos(_meme_keywords(terms), headers, partial=True)
+        candidates = {}
+        for item in raw:
+            bvid = item.get("bvid") if isinstance(item, dict) else None
+            if isinstance(bvid, str) and _BV.fullmatch(bvid):
+                candidates.setdefault(bvid, item)
+        explainers = []
+        examples = []
+        for bvid, item in candidates.items():
+            title = _clean(item.get("title"), 160)
+            target = explainers if _MEME_EXPLAINER.search(title) else examples
+            target.append((bvid, item))
+        examples.sort(key=lambda entry: (
+            not _MEME_DERIVATIVE.search(_clean(entry[1].get("title"), 160)),
+            _topic_title_rank(entry[1].get("title"), terms),
+        ), reverse=True)
+        checked = [entry for pair in zip_longest(explainers, examples) for entry in pair if entry is not None][:16]
+        verified_explainers = []
+        verified_examples = []
+        for bvid, item in checked:
+            try:
+                details = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=headers))
+            except BilibiliError as exc:
+                if exc.code in _COMMENT_BLOCKED:
+                    raise
+                continue
+            video = _public_video(bvid, details)
+            if not video or not _topic_matches(item, topic, details):
+                continue
+            if (_MEME_EXPLAINER.search(video["title"])
+                    and (len(video["summary"]) >= 28 or video.get("duration_seconds", 0) >= 35)):
+                video["source_kind"] = "explainer"
+                verified_explainers.append(video)
+            else:
+                video["source_kind"] = "example"
+                verified_examples.append(video)
+        verified_explainers.sort(key=lambda video: _meme_result_rank(video, terms), reverse=True)
+        citations = {title for video in verified_explainers[:3] for title in re.findall(r"《([^》]{2,120})》", video["summary"])}
+        verified_examples.sort(key=lambda video: (video["title"] in citations, _meme_result_rank(video, terms)), reverse=True)
+        return verified_explainers[:3] + verified_examples[:max(2, 5 - len(verified_explainers))]
 
     def paired_replies(self, owned: dict[int, tuple[str, int]], *, since: int) -> list[BiliCommentReply]:
         """Read recent replies to known comments by the configured Bilibili peer."""

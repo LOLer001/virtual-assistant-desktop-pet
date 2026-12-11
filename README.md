@@ -65,7 +65,9 @@ QQ 私聊会延续近期对话和短时间内的情绪，随当前话题切换�
 
 新闻任务默认从中国新闻网和央视网获取近期中文报道，将标题、媒体、发布时间和原文链接整理成 Excel 表，再通过已配对的 QQ 私聊发送。打开表格后可点击「打开原文」访问报道。默认时区是 <code>Asia/Shanghai</code>。发送文件依赖 OneBot 的 <code>upload_private_file</code>，后台需要保持运行。
 
-在 QQ 私聊发 B 站视频链接，或说「你去 B 站搜一下大肥鱼和大白饭这个梗」，助手会查找作品并读取公开简介、可取得的字幕和分镜。Windows 会识别分镜文字并标出抽样时间。已配置本机视觉模型时会先用它分析画面，也可以通过可用的 OpenAI API Key 分析分镜。
+在 QQ 私聊发 B 站视频链接，助手会读取作品的公开简介、可取得的字幕和分镜。Windows 会识别分镜文字并标出抽样时间。已配置本机视觉模型时会先用它分析画面，也可以通过可用的 OpenAI API Key 分析分镜。
+
+问一个梗时，助手会换关键词查找解说和实际用例，读取多条作品的简介、相关字幕或语音，再把能互相印证的发现和来源链接一起发到 QQ。
 
 如果公开视频没有可用字幕，QQ 里的视频查阅可以用本机 Whisper 转录开头最多 90 秒。在宿主的 `settings.json` 中添加 `bilibili.transcription`，填入 `ffmpeg`、`whisper` 和 `model`，分别指向 FFmpeg、whisper.cpp 命令行程序和支持中文的 GGML 模型文件。路径可以是绝对路径或相对于宿主配置目录的路径。音频只在本机解码和转录，处理结束后删除临时文件。[FFmpeg 下载](https://ffmpeg.org/download.html) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · [多语言模型](https://huggingface.co/ggerganov/whisper.cpp)
 
