@@ -284,6 +284,24 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence["subtitle_excerpt"], self.bili.caption)
         self.assertIn(_WORK["url"], self.qq.sent[0])
 
+    async def test_plain_meme_question_searches_video_and_sends_the_link(self):
+        match = {**_WORK, "title": "大肥鱼多盛了一碗大白饭", "summary": "食堂里多盛了一碗饭。"}
+        short = {**_WORK, "id": "BV1r2yPYwEwV", "url": "https://www.bilibili.com/video/BV1r2yPYwEwV",
+                 "title": "大肥鱼又吃白饭了", "summary": ""}
+        self.bili.items = [short, match]
+        caption = "今天你敢多吃一碗米饭。"
+        self.model.responses = [{"reply": "多盛一碗饭就被上纲上线，这个反差就是笑点。"}]
+        sources = {short["url"]: short, match["url"]: {**match, "subtitle_excerpt": caption}}
+        with patch.object(self.bili, "describe", side_effect=sources.get):
+            await self.service.on_message("大肥鱼和大白饭是什么梗")
+        self.assertEqual(self.bili.queries, [("大肥鱼和大白饭",)])
+        self.assertEqual(len(self.model.calls), 1)
+        evidence = json.loads(self.model.calls[0][1][0]["content"])
+        self.assertEqual(evidence["subtitle_excerpt"], caption)
+        self.assertIn("多盛一碗饭", self.qq.sent[0])
+        self.assertIn(match["url"], self.qq.sent[0])
+        self.assertNotIn(short["url"], self.qq.sent[0])
+
     async def test_posted_video_supplies_local_speech_when_subtitles_are_missing(self):
         self.bili.items = [{**_WORK, "cid": 451, "duration_seconds": 31}]
         self.service.bilibili["transcription"] = {

@@ -174,10 +174,11 @@ class BilibiliConnectorTests(unittest.TestCase):
         good_id, miss_id = "BV12345678AB", "BV12345678CD"
         derivative_id, original_id = "BV12345678EF", "BV12345678GH"
         keyword_calls, verified = [], []
+        unrelated_ids = [f"BV123456{index:04d}" for index in range(10)]
         search_results = {
-            "大肥鱼 大白饭": [derivative_id, miss_id],
-            "肥鱼 大白饭": [miss_id, good_id, derivative_id],
-            "大白饭": [original_id, good_id],
+            "大肥鱼 大白饭": [derivative_id, miss_id, *unrelated_ids[:7]],
+            "肥鱼 大白饭": [miss_id, good_id, derivative_id, *unrelated_ids[7:]],
+            "大白饭": [*unrelated_ids[:7], original_id, good_id],
         }
         titles = {good_id: "肥鱼巧施连环计，用户误失大白饭", miss_id: "肥鱼在直播",
                   derivative_id: "AI经纪人游戏试玩", original_id: "大肥鱼在食堂多盛了一碗大白饭"}
@@ -188,11 +189,13 @@ class BilibiliConnectorTests(unittest.TestCase):
             if path == connectors._SEARCH:
                 keyword = kwargs["params"]["keyword"]
                 keyword_calls.append(keyword)
-                return {"code": 0, "data": {"result": [{"bvid": candidate} for candidate in search_results[keyword]]}}
+                return {"code": 0, "data": {"result": [
+                    {"bvid": candidate, "title": titles.get(candidate, "食谱")} for candidate in search_results[keyword]
+                ]}}
             bvid = kwargs["params"]["bvid"]
             verified.append(bvid)
             return {"code": 0, "data": {
-                "bvid": bvid, "title": titles[bvid],
+                "bvid": bvid, "title": titles.get(bvid, "食谱"),
                 "desc": "提到大肥鱼和大白饭。" if bvid == derivative_id else "简单背景介绍。\n推广 https://example.org/ignore",
                 "pages": [{"page": 1, "cid": 12, "duration": 31}, {"page": 2, "cid": 18, "duration": 62}],
             }}
@@ -203,7 +206,8 @@ class BilibiliConnectorTests(unittest.TestCase):
                   patch.object(connectors, "_signed", side_effect=lambda nav, params: params)):
                 items = client.discover(("大肥鱼和大白饭这个梗",))
         self.assertEqual(keyword_calls, list(search_results))
-        self.assertEqual(verified, [derivative_id, miss_id, original_id, good_id])
+        self.assertEqual(verified[:2], [original_id, good_id])
+        self.assertEqual(len(verified), 12)
         self.assertEqual([item["id"] for item in items], [original_id, good_id, derivative_id])
         self.assertEqual((items[0]["cid"], items[0]["duration_seconds"], items[0]["summary"]),
                          (12, 31, "简单背景介绍。"))

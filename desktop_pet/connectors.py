@@ -596,8 +596,8 @@ def _topic_search_keywords(topic: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((literal, alternate, terms[-1])))
 
 
-def _topic_title_rank(video: dict, terms: tuple[str, ...]) -> tuple[int, int]:
-    title = normalize("NFKC", video["title"]).casefold()
+def _topic_title_rank(title: object, terms: tuple[str, ...]) -> tuple[int, int]:
+    title = normalize("NFKC", _clean(title, 200)).casefold()
     aliases_present = sum(any(alias.casefold() in title for alias in _TOPIC_ALIASES.get(term, (term,)))
                           for term in terms)
     full_names_present = sum(term.casefold() in title for term in terms)
@@ -708,6 +708,10 @@ class BiliClient:
             candidates = body.get("list")
         if not isinstance(candidates, list):
             return []
+        if multi_query:
+            terms = _topic_terms(topic)
+            candidates = [item for item in candidates if isinstance(item, dict)]
+            candidates.sort(key=lambda item: _topic_title_rank(item.get("title"), terms), reverse=True)
         seen = set()
         result = []
         for item in (candidates if multi_query else candidates[:12]):
@@ -729,8 +733,7 @@ class BiliClient:
             if not multi_query and len(result) >= 4:
                 break
         if multi_query:
-            terms = _topic_terms(topic)
-            result.sort(key=lambda video: _topic_title_rank(video, terms), reverse=True)
+            result.sort(key=lambda video: _topic_title_rank(video["title"], terms), reverse=True)
         return result[:4]
 
     def paired_replies(self, owned: dict[int, tuple[str, int]], *, since: int) -> list[BiliCommentReply]:
