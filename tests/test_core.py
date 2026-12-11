@@ -309,6 +309,15 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(match["url"], self.qq.sent[0])
         self.assertNotIn(short["url"], self.qq.sent[0])
 
+    async def test_meme_question_with_natural_suffix_still_searches(self):
+        self.bili.items = [{**_WORK, "summary": "白饭在评论区被用来比喻免费额度。", "source_kind": "explainer"}]
+        for request in ("大肥鱼和大白饭是什么梗 你仔细看看再回答我", "大肥鱼和大白饭是什么梗呀，给我讲讲"):
+            self.model.responses = [{"reply": "评论区有人把免费额度叫白饭。"}]
+            await self.service.on_message(request)
+        self.assertEqual(self.bili.meme_queries, ["大肥鱼和大白饭", "大肥鱼和大白饭"])
+        self.assertEqual(len(self.model.calls), 2)
+        self.assertTrue(all(_WORK["url"] in reply for reply in self.qq.sent))
+
     async def test_posted_video_supplies_local_speech_when_subtitles_are_missing(self):
         self.bili.items = [{**_WORK, "cid": 451, "duration_seconds": 31}]
         self.service.bilibili["transcription"] = {
