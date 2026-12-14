@@ -76,7 +76,6 @@ _PROACTIVE_MAX = 160 * 60
 _PROACTIVE_QUIET = 25 * 60
 _STICKER_COOLDOWN = 20 * 60
 _BILI_REPLY_LOOKBACK = 7 * 86400
-_INVITE_QUESTION = re.compile(r"[？?]$|(?:有没有|会不会|是不是|能不能|要不要|怎么看|什么区别|你觉得|吗|呢)[。！!]?$|你觉得")
 
 _CHAT_JSON = """
 按 JSON object 回答，字段是 {"reply":"","changes":[],"lookup":null,"mood":null}。
@@ -131,8 +130,9 @@ thought 是适合头顶气泡的一句心里话，85 字内。决定分享时，
 有 comment 时，comment_basis 逐字摘取 2–40 字最能支撑评论的标题、简介、字幕或抽帧观察短语，仅供核对。
 评论正文自己说。不声称看过未提供的片段。不要写账号、联系方式、链接、@ 或带入私聊内容。
 吐槽可以用夸张比喻。写「我会」或「看起来」来表达判断，不编自己曾买过、装过、试过实物或有线下经历。
-matched_public_interest 是本轮匹配的公开兴趣。确实有具体看法想请朋友一起讨论时，可以用 mention=true；
-自言自语、反问、感叹和泛夸可以只评论或略过。can_comment、can_mention 为 false 时禁止对应操作。
+matched_public_interest 是本轮匹配的公开兴趣。决定分享一个有趣的作品时，顺便想想在原视频评论区招呼好友来看是否自然。
+想让好友也看到某个有趣的细节时，comment 可以是一句吐槽、感叹或随口推荐，另填 mention=true 由系统附上真实提及。
+如果只想发表自己的感想或安静分享，mention=false。can_comment、can_mention 为 false 时禁止对应操作。
 mood 贴合刚看到的细节，平常可以填 null，也可填 happy、curious、shy、sad、proud、sleepy、amused、
 surprised、annoyed、love、wave 或 comfort。
 """.strip()
@@ -432,14 +432,22 @@ class Service:
         self.feeds = news.get("feeds") or DEFAULT_FEEDS
         self._chat = asyncio.Lock()
         self._last_message = float("-inf")
-        self._next_browse = self._browse_after()
+        self._next_browse = self._browse_after(resume=True)
         self._next_bili_reply = time.monotonic() + random.uniform(25, 55)
         self._news_retry = 0.0
 
-    def _browse_after(self) -> float:
+    def _browse_after(self, *, resume: bool = False) -> float:
         minimum = max(30, int(self.sharing.get("interval_min", 2700)))
         maximum = max(minimum, int(self.sharing.get("interval_max", 6300)))
-        return time.monotonic() + random.uniform(minimum, maximum)
+        now = time.time()
+        due_at = self.store.get("next_browse_at") if resume else None
+        if type(due_at) not in (int, float) or not 0 < due_at <= now + maximum:
+            previous = self.journal.recent(8, channel="bilibili") if resume else []
+            last_browse = next((event["created_at"] for event in reversed(previous)
+                                if event["kind"] in {"discovery", "observed"}), now)
+            due_at = min(last_browse, now) + random.uniform(minimum, maximum)
+            self.store.set("next_browse_at", due_at)
+        return time.monotonic() + max(0, due_at - now)
 
     def _allowed(self, key: str) -> bool:
         if key in {"sharing", "proactive"}:
@@ -978,10 +986,7 @@ class Service:
         wants_share = bool(thought and decision.get("share") is True and self._enabled("sharing"))
         if (can_comment and self._enabled("comments") and grounded and fresh and self._background_ready()
                 and self.store.get("topics", []) == initial_topics and self.store.reserve("comment", item["id"])):
-            has_discussion = bool(wants_share and matched_topic and len(comment) >= 12
-                                  and _INVITE_QUESTION.search(comment))
-            mention = bool(allow_mention and self._enabled("mentions")
-                           and (decision.get("mention") is True or has_discussion))
+            mention = allow_mention and self._enabled("mentions") and decision.get("mention") is True
             self.display.write("commenting", item["title"], item["url"])
             try:
                 rpid = await asyncio.to_thread(self.bili.comment, item, comment, mention=mention)

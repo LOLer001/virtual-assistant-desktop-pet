@@ -356,7 +356,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.store.record_turn("private user turn", "private assistant turn")
         self.bili.caption = "先给合成器输入音高。"
         self.model.responses = [{"share": True, "share_note": "这段把音高说得挺直观。",
-                                 "comment": "声库切换会不会影响尾音？", "comment_basis": "声库", "mention": True}]
+                                 "comment": "这段声库换过去，尾音一下就透亮了。", "comment_basis": "声库", "mention": True}]
         await self.service.browse()
         state = json.loads((self.home / "status.json").read_text(encoding="utf-8"))
         self.assertEqual((state["activity"], state["url"]), ("sharing", _WORK["url"]))
@@ -383,14 +383,26 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             reopened.close()
 
-    async def test_topic_share_with_a_specific_question_invites_the_friend(self):
+    async def test_share_question_does_not_override_the_decision_to_skip_a_mention(self):
         self.store.set("topics", ["二次元"])
         self.model.responses = [{"share": True, "share_note": "这段比较了两种声库的尾音。",
                                  "comment": "声库换成气声之后，副歌尾音会变得更短吗？",
                                  "comment_basis": "音高与声库", "mention": False}]
         await self.service.browse()
         self.assertEqual(len(self.qq.sent), 1)
-        self.assertTrue(self.bili.comments[0][-1])
+        self.assertFalse(self.bili.comments[0][-1])
+
+    def test_browsing_resumes_its_existing_schedule_after_restart(self):
+        self.store.set("next_browse_at", None)
+        with patch("desktop_pet.core.time.time", return_value=8100):
+            self.service.journal.record("bilibili", "discovery", "看过一条公开视频", url=_WORK["url"])
+        with (patch("desktop_pet.core.time.time", return_value=9900),
+              patch("desktop_pet.core.time.monotonic", return_value=400),
+              patch("desktop_pet.core.random.uniform", return_value=3600) as choose):
+            self.assertEqual(self.service._browse_after(resume=True), 2200)
+            self.assertEqual(self.store.get("next_browse_at"), 11700)
+            self.assertEqual(self.service._browse_after(resume=True), 2200)
+        choose.assert_called_once_with(2700, 6300)
 
     async def test_public_comment_uses_detail_fallback_and_avoids_recent_repeat(self):
         self.bili.comment_id = 54321
