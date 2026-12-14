@@ -16,7 +16,8 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo
 
-from .connectors import BilibiliError
+from .codex_reset import ResetFeedError, fetch_reset_updates
+from .connectors import BilibiliError, ConnectorError, DeliveryUncertain
 from .continuity import CompanionJournal
 from .conversation_voice import needs_fresh_reply, turn_delivery
 from .local_window_reader import LocalWindowReader
@@ -91,6 +92,7 @@ personality 的 value 逐字摘具体性格或说话要求。用户明确要求�
 可用 kind 为 topic_add、topic_remove、personality、share_on、share_off、comments_on、comments_off、
 mentions_on、mentions_off、proactive_on、proactive_off、news_daily、news_cancel、news_now、settings_status。
 news_daily 要有明确每天汇总新闻的时间，value 写 24 小时制 HH:MM。news_now 指立刻发送一份近期新闻表。
+codex-reset.com 的重置提醒由本机定时任务负责。用户问起时以当前实际设置为准。
 临时找视频不改分享偏好。用户此刻明确要求推荐、补发上一条或看某个 B 站作品时，用 lookup 的
 {"kind":"find","value":"科技","evidence":"给我推荐一条科技视频"}，kind 也可以是 recall、read。
 find 的 value 可留空由你挑，或逐字摘出本轮提到的公开题材。用户让你上 B 站搜一个梗或查出处时也用 find。
@@ -256,6 +258,12 @@ _PREFER = re.compile(r"以后|今后|多(?:给我)?(?:发|分享|推)|优先|偏
 _STOP = re.compile(r"取消|停(?:止|掉)|关闭|关掉|别再|不要|不用|少(?:发|分享)|不想")
 _START = re.compile(r"开启|打开|启用|开一下|开始|可以|允许|恢复|以后")
 _NEWS = re.compile(r"新闻|大新闻|每日大事|头条|新闻表|新闻简报")
+_RESET_SITE = re.compile(r"(?<![A-Za-z0-9_.-])codex-reset\.com(?![A-Za-z0-9_.-])"
+                         r"|(?<![A-Za-z0-9])Codex\s*(?:全局|额度|用量)?\s*重置", re.I)
+_RESET_INTERVAL = re.compile(r"(?:每隔|每)\s*(\d{1,3}|[一二两三四五六七八九十])\s*(?:个\s*)?小时")
+_RESET_CANCEL = re.compile(r"(?:关闭|取消|停用|暂停|停止|别再)\s*(?:.*?)(?:重置(?:消息|提醒|监控)|监控|检查|定时|提醒)")
+_RESET_STATUS = re.compile(r"状态|上次|下次|还在(?:查|看|监控|跑)|(?:开|记好)了(?:没|吗)")
+_RESET_WATCH = "codex_reset_watch"
 _CONTROL = {
     "share_on": ("sharing", re.compile(r"分享|主动推荐"), _START, True),
     "share_off": ("sharing", re.compile(r"分享|主动推荐"), _STOP, False),
@@ -352,6 +360,10 @@ class Store:
     def confirm(self, kind: str, target: str) -> None:
         with self.db:
             self.db.execute("UPDATE action SET confirmed=1 WHERE kind=? AND target=?", (kind, target))
+
+    def release(self, kind: str, target: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM action WHERE kind=? AND target=? AND confirmed=0", (kind, target))
 
     def confirm_comment(self, target: str, rpid: int, *, mention_requested: bool) -> None:
         with self.db:
@@ -473,6 +485,7 @@ class Service:
                 f"B 站评论{'已开启' if self._enabled('comments') else '已关闭'}，"
                 f"评论提及{'已开启' if self._enabled('mentions') else '已关闭'}。"
                 f"新闻表：{daily}。"
+                + (self._reset_watch_status() if self.store.get(_RESET_WATCH) else "")
                 + (f"性格偏好：{self.store.get('tone')}。" if self.store.get("tone") else ""))
 
     def _preferred_style(self, *, public: bool = False) -> str:
@@ -496,6 +509,19 @@ class Service:
         return "好，我记着，以后就这么聊。" if tone else "好，还是用我原来的说话方式。"
 
     def _direct_setting(self, incoming: str) -> str:
+        if _RESET_SITE.search(incoming):
+            if _RESET_CANCEL.search(incoming):
+                self.store.set(_RESET_WATCH, None)
+                return "好，我停掉 Codex 重置提醒了。"
+            if match := _RESET_INTERVAL.search(incoming):
+                value = match[1].replace("两", "二")
+                hours = int(value) if value.isdecimal() else " 一二三四五六七八九十".index(value)
+                if not 1 <= hours <= 168:
+                    return "Codex 重置检查可以设为每隔 1 到 168 个小时。"
+                self.configure_reset_watch(hours)
+                return f"记下了，我每隔 {hours} 小时查一次 codex-reset.com，看到新的重置消息就发你 QQ。"
+            if _RESET_STATUS.search(incoming):
+                return self._reset_watch_status()
         if cmd := _STYLE_COMMAND.fullmatch(incoming):
             value = cmd.group(1).rstrip("。！.!")
             if value in {"默认", "原来"}:
@@ -516,6 +542,27 @@ class Service:
     def _set_proactive(self, enabled: bool) -> str:
         self.store.set("proactive", enabled)
         return "好，有聊头的时候我会主动找你。" if enabled else "好，我等你来找我聊。"
+
+    def configure_reset_watch(self, hours: int, *, since: float | None = None) -> dict:
+        if type(hours) is not int or not 1 <= hours <= 168:
+            raise ValueError("Reset check interval must be between one hour and one week")
+        old = self.store.get(_RESET_WATCH)
+        if old and old["interval_hours"] == hours:
+            return old
+        now = time.time()
+        watch = {"interval_hours": hours, "since": old["since"] if old else min(now, since or now),
+                 "next_check_at": now}
+        if old and "last_checked_at" in old:
+            watch["last_checked_at"] = old["last_checked_at"]
+        self.store.set(_RESET_WATCH, watch)
+        return watch
+
+    def _reset_watch_status(self) -> str:
+        watch = self.store.get(_RESET_WATCH)
+        if not watch:
+            return "Codex 重置提醒还没开启。"
+        due = datetime.fromtimestamp(watch["next_check_at"], self.zone).strftime("%m 月 %d 日 %H:%M")
+        return f"Codex 重置提醒每隔 {watch['interval_hours']} 小时检查一次，下次约 {due}。"
 
     def apply_change(self, item: object, incoming: str) -> str:
         if not isinstance(item, dict):
@@ -1158,22 +1205,84 @@ class Service:
             self.store.confirm("news", date)
         return True
 
+    async def check_reset_watch(self) -> bool:
+        watch = self.store.get(_RESET_WATCH)
+        if not watch or watch["next_check_at"] > time.time() or not self.qq.connected or self._chat.locked():
+            return False
+        try:
+            updates = await asyncio.to_thread(fetch_reset_updates)
+        except (OSError, ValueError) as exc:
+            log.info("Codex 重置站点暂不可用：%s", type(exc).__name__)
+            if self.store.get(_RESET_WATCH) == watch:
+                retry_after = exc.retry_after if isinstance(exc, ResetFeedError) else None
+                self.store.set(_RESET_WATCH, {**watch, "next_check_at": time.time() + max(900, retry_after or 0)})
+            return False
+        if self.store.get(_RESET_WATCH) != watch or not self.qq.connected or self._chat.locked():
+            return False
+
+        now = time.time()
+        next_watch = {**watch, "last_checked_at": now, "next_check_at": now + watch["interval_hours"] * 3600}
+        action = "codex_reset_alert"
+        fresh = [update for update in updates
+                 if (update.published_at.timestamp() > watch["since"]
+                     or (update.scheduled_for is not None and update.scheduled_for.timestamp() > now))
+                 and not self.store.has_attempt(action, update.key)]
+        pending = [update for update in sorted(fresh, key=lambda item: item.published_at, reverse=True)[:8]
+                   if self.store.reserve(action, update.key)]
+        if not pending:
+            self.store.set(_RESET_WATCH, next_watch)
+            return False
+
+        lines = ["Codex 有新的重置信息。"]
+        for update in reversed(pending):
+            stamp = update.published_at.astimezone(self.zone).strftime("%m 月 %d 日 %H:%M")
+            if update.kind == "reset":
+                lines.append(f"站点已核验全局重置 · {stamp}")
+            else:
+                lines.append(f"有新的全局重置预告 · {stamp}")
+                if update.scheduled_for is not None:
+                    planned = update.scheduled_for.astimezone(self.zone).strftime("%m 月 %d 日 %H:%M")
+                    label = "窗口截止" if getattr(update, "schedule_kind", None) == "deadline" else "预计时间"
+                    lines.append(f"{label} {planned}")
+            lines.append(update.source_url)
+        lines.append("跟踪站 https://codex-reset.com/")
+        reply = "\n".join(lines)
+        sent = False
+        try:
+            await self.qq.send(reply)
+        except DeliveryUncertain:
+            log.warning("Codex 重置提醒送达未确认")
+        except (ConnectorError, OSError):
+            for update in pending:
+                self.store.release(action, update.key)
+            next_watch["next_check_at"] = time.time() + 900
+        else:
+            for update in pending:
+                self.store.confirm(action, update.key)
+            self.store.set("last_qq_interaction", time.time())
+            self.store.record_assistant(reply)
+            self.journal.record("qq", "reset_alert", reply)
+            sent = True
+        if self.store.get(_RESET_WATCH) == watch:
+            self.store.set(_RESET_WATCH, next_watch)
+        return sent
+
     async def background(self) -> None:
         while True:
             try:
                 if not self._chat.locked():
-                    sent_news = self.qq.connected and await self.send_news()
+                    sent_notice = self.qq.connected and (await self.check_reset_watch() or await self.send_news())
                     handled_bili = False
-                    if not sent_news and time.monotonic() >= self._next_bili_reply:
+                    if not sent_notice and time.monotonic() >= self._next_bili_reply:
                         self._next_bili_reply = time.monotonic() + random.uniform(65, 125)
                         try:
                             handled_bili = await self.reply_on_bilibili()
                         except Exception as exc:
                             log.warning("B 站检查评论回复暂未完成：%s", type(exc).__name__)
-                    if not sent_news and not handled_bili and time.monotonic() >= self._next_browse and self._background_ready():
+                    if not sent_notice and not handled_bili and time.monotonic() >= self._next_browse and self._background_ready():
                         self._next_browse = self._browse_after()
                         await self.browse()
-                    elif not sent_news and not handled_bili:
+                    elif not sent_notice and not handled_bili:
                         await self.proactive()
                 if not self._chat.locked():
                     if self.qq.connected:
