@@ -65,7 +65,7 @@ def response(message):
         negotiated = requested if isinstance(requested, str) and requested in PROTOCOLS else "2025-11-25"
         return {**reply, "result": {
             "protocolVersion": negotiated, "capabilities": {"tools": {}},
-            "serverInfo": {"name": "virtual-assistant-desktop-pet", "version": "0.1.0"},
+            "serverInfo": {"name": "virtual-assistant-desktop-pet", "version": "0.2.0"},
         }}
     if method == "ping":
         return {**reply, "result": {}}

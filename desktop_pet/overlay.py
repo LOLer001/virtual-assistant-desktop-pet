@@ -17,7 +17,9 @@ from urllib.parse import urlsplit
 import json
 import math
 import os
+import sqlite3
 import sys
+import time
 import tkinter as tk
 from tkinter import ttk
 import webbrowser
@@ -46,6 +48,7 @@ _PETS = {
 
 _ACTIVITY = {
     "idle": ("待机", "#a7e8cd"),
+    "focus": ("专注中", "#c6b9ff"),
     "sleeping": ("休息中", "#aebbf0"),
     "thinking": ("思考中", "#dcc4ff"),
     "chatting": ("正在聊天", "#ace2ff"),
@@ -636,6 +639,9 @@ class PetOverlay:
         self.image_module = image_module
         self.photo_module = photo_module
         self.status = read_status(home)
+        self.host = desktop_host or ("codex" if self.status.pet == "bailong" else "deepseekharness")
+        self._focus_until = 0.0
+        self._focus_modified = None
         self.portrait = None
         self.photo = None
         self.animations: dict[str, _Animation] = {}
@@ -697,6 +703,8 @@ class PetOverlay:
         self.menu = tk.Menu(root, tearoff=False, bg=_PANEL, fg=_TEXT,
                             activebackground=_PANEL_EDGE, activeforeground=_TEXT, font=(_FONT, 10))
         self.menu.add_command(label="查看当前活动", command=self._show_bubble)
+        self.menu.add_command(label="打开桌宠手记", command=self._open_panel)
+        self.menu.add_command(label="专注 25 分钟", command=self._toggle_focus)
         self.menu.add_checkbutton(label="在桌面自由走动", variable=self.roam_enabled)
         self.motion_menu = tk.Menu(self.menu, tearoff=False, bg=_PANEL, fg=_TEXT,
                                    activebackground=_PANEL_EDGE, activeforeground=_TEXT, font=(_FONT, 10))
@@ -716,8 +724,13 @@ class PetOverlay:
         root.update_idletasks()
         if self.desktop is not None:
             self._context_menu_focus = _preserve_observation_focus(root, self.canvas, lambda: self.desktop.retry_observation)
-        _, _, right, bottom = _work_area(root, 0, 0)
-        _place(root, right - self.WIDTH - 22, bottom - self.HEIGHT - 16)
+        point = _read_json(home / "pet-position.json")
+        x, y = point.get("x"), point.get("y")
+        if type(x) is not int or type(y) is not int:
+            _, _, right, bottom = _work_area(root, 0, 0)
+            x, y = right - self.WIDTH - 22, bottom - self.HEIGHT - 16
+        left, top, right, bottom = _work_area(root, x, y)
+        _place(root, max(left, min(x, right - self.WIDTH)), max(top, min(y, bottom - self.HEIGHT)))
         self._poll_status()
         self._animate()
 
@@ -734,7 +747,7 @@ class PetOverlay:
             self.animations.update(_walk_cycle(folder, self.ART, self.image_module, running=True))
         self.photo_cache.clear()
         mobile = "running-left" in self.animations and "running-right" in self.animations
-        self.menu.entryconfigure(1, state="normal" if mobile else "disabled")
+        self.menu.entryconfigure("在桌面自由走动", state="normal" if mobile else "disabled")
         for index in (0, 1):
             self.motion_menu.entryconfigure(index, state="normal" if mobile else "disabled")
         for index, pose in enumerate(("waving", self._happy_pose(), self._sad_pose()), start=3):
@@ -800,7 +813,11 @@ class PetOverlay:
                                   text=_GLYPHS.get(self.status.activity, ""))
 
     def _poll_status(self) -> None:
+        self._read_focus()
         status = read_status(self.home)
+        if self._focus_until > time.time() and status.activity != "focus":
+            end = datetime.fromtimestamp(self._focus_until)
+            status = Status(status.pet, status.name, "focus", "专注中", f"专注到 {end:%H:%M}，暂时收起主动互动。")
         if status != self.status:
             previous = self.status
             self.status = status
@@ -810,6 +827,44 @@ class PetOverlay:
             if self.bubble is not None:
                 self._update_bubble()
         self.root.after(500, self._poll_status)
+
+    def _read_focus(self) -> None:
+        from contextlib import closing
+
+        db_path = self.home / "state.sqlite3"
+        try:
+            modified = db_path.stat().st_mtime_ns
+            if modified == self._focus_modified:
+                return
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.02)) as db:
+                row = db.execute("SELECT value FROM setting WHERE key='focus_until'").fetchone()
+            self._focus_until = float(row[0]) if row else 0.0
+            self._focus_modified = modified
+            if self._focus_until > time.time() and self.status.activity != "focus":
+                self._finish_travel(monotonic())
+                if self.desktop is not None:
+                    self.desktop.cancel()
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+
+    def _toggle_focus(self) -> None:
+        from .core import Store
+        from .desk import focus_until, set_focus
+
+        store = Store(self.home / "state.sqlite3")
+        try:
+            self._focus_until = set_focus(store, 0 if focus_until(store) else 25)
+        finally:
+            store.close()
+        self._hide_bubble()
+
+    def _open_panel(self) -> None:
+        from .__main__ import _child
+
+        self._hide_bubble()
+        if self.desktop is not None:
+            self.desktop.cancel()
+        _child(self.home, self.host, "panel")
 
     def _can_roam(self) -> bool:
         return (self.roam_enabled.get() and not self.hovered and self.status.activity == "idle"
@@ -1060,6 +1115,11 @@ class PetOverlay:
     def _release(self, _event) -> None:
         self.drag = None
         if self.dragged:
+            from .settings import write_json
+            try:
+                write_json(self.home / "pet-position.json", {"x": self.root.winfo_x(), "y": self.root.winfo_y()})
+            except OSError:
+                pass
             return
         self.tap = monotonic()
         if self.bubble is not None:
@@ -1070,6 +1130,7 @@ class PetOverlay:
             self._show_bubble()
 
     def _menu_at(self, event) -> None:
+        self.menu.entryconfigure(2, label="结束专注" if self._focus_until > time.time() else "专注 25 分钟")
         if self.desktop is not None:
             self.desktop.prepare_menu()
         try:
@@ -1110,6 +1171,9 @@ class PetOverlay:
             footer.pack(fill="x")
             self.time_label = tk.Label(footer, bg=_PANEL, fg=_MUTED, font=(_FONT, 8), anchor="w")
             self.time_label.pack(side="left", expand=True, fill="x")
+            tk.Button(footer, text="手记", command=self._open_panel, bg=_PANEL_EDGE, fg=_TEXT,
+                      activebackground=_PANEL_EDGE, activeforeground=_TEXT, relief="flat", borderwidth=0,
+                      font=(_FONT, 9), padx=8, pady=3, cursor="hand2").pack(side="right", padx=(6, 0))
             self.link_button = tk.Button(footer, text="打开作品 ↗", command=self._open_link,
                                          bg=_PANEL_EDGE, fg=_TEXT, activebackground=_PANEL_EDGE,
                                          activeforeground=_TEXT, relief="flat", borderwidth=0,
@@ -1341,6 +1405,8 @@ class _DesktopOverlay:
                         self._submit("manual", self.controller.observe, force=True, target=self.manual_target)
                     else:
                         self._offer_observation_retry()
+                elif self.pet.status.activity == "focus":
+                    self.next_idle_thought = now + 45
                 elif self.manual_at is None and now >= self.next_check:
                     self.next_check = now + 4
                     self._submit("observe", self.controller.observe)

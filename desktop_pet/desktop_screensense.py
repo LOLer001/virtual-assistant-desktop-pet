@@ -177,7 +177,8 @@ def _window_target(window: int) -> WindowTarget | None:
         if pid == os.getpid():
             return None
         title = _clean_text(win32gui.GetWindowText(window), 240)
-        if title in _OWN_TITLES or win32gui.GetClassName(window) in {"Progman", "WorkerW", "Shell_TrayWnd"}:
+        if (title in _OWN_TITLES or "桌宠手记" in title
+                or win32gui.GetClassName(window) in {"Progman", "WorkerW", "Shell_TrayWnd"}):
             return None
         affinity = wintypes.DWORD()
         if _WINDOW_AFFINITY(window, ctypes.byref(affinity)) and affinity.value:

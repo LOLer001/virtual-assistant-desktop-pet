@@ -39,6 +39,7 @@ from .workflows import safe_public_line
 logger = logging.getLogger(__name__)
 _WIRE_LOGGER = logging.Logger("virtual_assistant.onebot", level=logging.CRITICAL + 1)
 _QQ_QUEUE = 64
+_QQ_LOGIN_CHECK_SECONDS = 60
 _BV = re.compile(r"BV[A-Za-z0-9]{10}")
 _PUBLIC_BASE = "https://www.bilibili.com"
 _API = "https://api.bilibili.com"
@@ -159,19 +160,20 @@ class QQClient:
         self._socket = None
         self._receiver = None
         self._pending: dict[str, asyncio.Future] = {}
-        self._ready = False
-        self._running = False
-        self._events: asyncio.Queue[str | None]
+        self._ready = asyncio.Event()
+        self._dispatcher: asyncio.Task | None = None
+        self._events: asyncio.Queue[str] = asyncio.Queue(maxsize=_QQ_QUEUE)
         self._recent_ids: deque[str] = deque(maxlen=256)
 
     @property
     def connected(self) -> bool:
-        return bool(self._ready and self._receiver and not self._receiver.done())
+        return bool(self._ready.is_set() and self._receiver and not self._receiver.done())
 
     async def run(self, on_message: Callable[[str], Awaitable[None]]) -> None:
-        if self._running:
+        if self._dispatcher is not None:
             raise ConnectorError("The QQ connector is already running.")
-        self._running = True
+        # Keep a single ordered inbox alive while individual OneBot sockets come and go.
+        self._dispatcher = asyncio.create_task(self._dispatch(on_message))
         delay = 1
         try:
             while True:
@@ -179,24 +181,25 @@ class QQClient:
                     async with _LocalSocket(
                         self._url, additional_headers={"Authorization": "Bearer " + self._token},
                         proxy=None, logger=_WIRE_LOGGER, open_timeout=5, close_timeout=2,
-                        max_size=256 * 1024,
+                        ping_interval=20, ping_timeout=12, max_size=256 * 1024,
                     ) as socket:
                         self._socket = socket
-                        self._events = asyncio.Queue(maxsize=_QQ_QUEUE + 1)
-                        self._receiver = asyncio.create_task(self._listen())
+                        before_login = []
+                        self._receiver = asyncio.create_task(self._listen(before_login))
                         try:
-                            identity = await self._action("get_login_info", {})
-                            if not isinstance(identity, dict) or _account(identity.get("user_id")) != self.bot_id:
-                                raise ConnectorError("OneBot is logged in as a different QQ account.")
-                            self._ready = True
+                            await self._verify_login()
+                            for key, text in before_login:
+                                self._enqueue(key, text)
+                            before_login.clear()
+                            if not self._receiver.done():
+                                self._ready.set()
                             delay = 1
-                            while (message := await self._events.get()) is not None:
-                                try:
-                                    await on_message(message)
-                                except Exception:
-                                    logger.warning("Unable to handle a QQ private message.")
+                            while not self._receiver.done():
+                                done, _ = await asyncio.wait({self._receiver}, timeout=_QQ_LOGIN_CHECK_SECONDS)
+                                if not done:
+                                    await self._verify_login()
                         finally:
-                            self._ready = False
+                            self._ready.clear()
                             self._receiver.cancel()
                             with suppress(asyncio.CancelledError):
                                 await self._receiver
@@ -207,9 +210,38 @@ class QQClient:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
         finally:
-            self._running = False
+            self._dispatcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._dispatcher
+            self._dispatcher = None
 
-    async def _listen(self) -> None:
+    async def _verify_login(self) -> None:
+        identity = await self._action("get_login_info", {})
+        if not isinstance(identity, dict) or _account(identity.get("user_id")) != self.bot_id:
+            raise ConnectorError("OneBot is logged in as a different QQ account.")
+
+    async def _dispatch(self, on_message: Callable[[str], Awaitable[None]]) -> None:
+        while True:
+            text = await self._events.get()
+            try:
+                while not self.connected:
+                    await self._ready.wait()
+                await on_message(text)
+            except Exception:
+                logger.warning("Unable to handle a QQ private message.")
+            finally:
+                self._events.task_done()
+
+    def _enqueue(self, key: str, text: str) -> None:
+        if key in self._recent_ids:
+            return
+        if self._events.full():
+            logger.warning("QQ private message queue reached capacity.")
+            return
+        self._events.put_nowait(text)
+        self._recent_ids.append(key)
+
+    async def _listen(self, before_login: list[tuple[str, str]]) -> None:
         try:
             async for frame in self._socket:
                 try:
@@ -223,23 +255,29 @@ class QQClient:
                     if not pending.done():
                         pending.set_result(packet)
                     continue
-                if (packet.get("post_type") == "meta_event" and _account(packet.get("self_id")) == self.bot_id
-                        and isinstance(packet.get("status"), dict) and packet["status"].get("online") is False):
-                    break
+                if packet.get("post_type") == "meta_event":
+                    identity = _account(packet.get("self_id"))
+                    status = packet.get("status")
+                    if identity and identity != self.bot_id:
+                        break
+                    if isinstance(status, dict) and status.get("online") is False:
+                        break
+                    continue
                 message = self._private_text(packet)
                 if message:
-                    if self._events.qsize() >= _QQ_QUEUE:
-                        logger.warning("QQ private message queue reached capacity.")
-                        break
-                    self._events.put_nowait(message)
+                    key = str(packet["message_id"])
+                    if self._ready.is_set():
+                        self._enqueue(key, message)
+                    elif len(before_login) < _QQ_QUEUE:
+                        # Discard these frames if the login belongs to another account.
+                        before_login.append((key, message))
         except (OSError, WebSocketException):
             pass
         finally:
-            self._ready = False
+            self._ready.clear()
             for pending in self._pending.values():
                 if not pending.done():
                     pending.set_exception(ConnectorError("QQ connection closed."))
-            self._events.put_nowait(None)
 
     def _private_text(self, packet: dict) -> str:
         if (packet.get("post_type"), packet.get("message_type"), packet.get("sub_type")) != (
@@ -261,13 +299,14 @@ class QQClient:
         message_id = packet.get("message_id")
         if not joined or type(message_id) not in (str, int) or len(str(message_id)) > 32:
             return ""
-        key = str(message_id)
-        if key in self._recent_ids:
-            return ""
-        self._recent_ids.append(key)
         return joined
 
     async def _action(self, action: str, params: dict, *, write: bool = False):
+        # Generated while offline: wait for a verified socket only before the first write.
+        # Once send() starts, even an interrupted acknowledgement must never be replayed.
+        if write and asyncio.current_task() is self._dispatcher:
+            while not self.connected:
+                await self._ready.wait()
         if self._socket is None or (write and not self.connected):
             raise ConnectorError("QQ is not connected.")
         echo = uuid4().hex

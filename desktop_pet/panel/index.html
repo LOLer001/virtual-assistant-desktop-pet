@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>桌宠手记</title>
+  <link rel="icon" href="/portrait.png">
+  <link rel="preload" as="image" href="/portrait.png">
+  <link rel="stylesheet" href="/journal.css">
+  <script src="/journal.js" defer></script>
+</head>
+<body>
+  <div id="shell">
+    <aside>
+      <div class="brand"><span class="mark"><img src="/portrait.png" alt=""></span>桌宠手记</div>
+      <nav aria-label="手记导航">
+        <button data-page="today" aria-current="page"><i>&#xe80f;</i>今天</button>
+        <button data-page="works"><i>&#xe714;</i>视频动态</button>
+        <button data-page="tasks"><i>&#xe823;</i>任务提醒</button>
+        <button data-page="memory"><i>&#xe8f1;</i>记忆卡</button>
+        <button data-page="settings"><i>&#xe713;</i>偏好设置</button>
+      </nav>
+      <div class="account" id="account"></div>
+    </aside>
+    <main>
+      <header>
+        <h1 id="heading">今天</h1>
+        <div class="date" id="date"></div>
+        <button class="primary" data-action="new-reminder"><i>&#xe710;</i>新建提醒</button>
+      </header>
+      <div id="notice" role="status" hidden></div>
+      <div id="content" aria-busy="true">正在读取本机手记…</div>
+    </main>
+  </div>
+  <div id="toast" role="status" hidden></div>
+  <dialog id="dialog">
+    <form id="editor" method="dialog">
+      <div class="dialog-title"><h2 id="title"></h2><button type="button" class="icon-button" data-action="close" aria-label="关闭"><i>&#xe711;</i></button></div>
+      <div id="fields"></div>
+      <p id="error" role="alert" hidden></p>
+      <div class="actions"><button type="button" class="secondary" data-action="close">取消</button><button type="submit" class="primary" id="submit">保存</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

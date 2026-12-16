@@ -206,7 +206,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     commands.add_parser("start").add_argument("--no-pet", action="store_true")
     commands.add_parser("configure").add_argument("--api-key-only", action="store_true")
     commands.add_parser("doctor").add_argument("--probe-api", action="store_true")
-    for name in ("status", "stop", "run", "pet", "demo", "bilibili-login"):
+    for name in ("status", "stop", "run", "pet", "panel", "demo", "bilibili-login"):
         commands.add_parser(name)
     return parser.parse_args(argv)
 
@@ -239,6 +239,10 @@ def main(argv: list[str] | None = None) -> int:
             _stop(home)
         elif args.command == "pet":
             _show(home, host)
+        elif args.command == "panel":
+            from .panel import open_panel
+
+            open_panel(home, settings)
         elif args.command == "bilibili-login":
             from .connectors import bilibili_login
 

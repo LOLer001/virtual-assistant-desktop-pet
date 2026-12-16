@@ -205,6 +205,7 @@ def _fetch_audio(bvid: str, cid: int) -> _AudioSample | None:
             try:
                 return _read_track(track, url, headers, deadline)
             except HTTPError as exc:
+                exc.close()
                 if exc.code not in _CDN_UNAVAILABLE:
                     raise
             except URLError as exc:

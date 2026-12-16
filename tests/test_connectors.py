@@ -26,6 +26,93 @@ def _private_message(message_id, *, sender=200, bot=100, kind="private", sub_typ
 
 
 class QQConnectorTests(unittest.IsolatedAsyncioTestCase):
+    class Socket:
+        """In-memory OneBot which can send messages before the login response."""
+
+        def __init__(self, identity, messages):
+            self.identity = identity
+            self.frames = asyncio.Queue()
+            self.closed = asyncio.Event()
+            self.writes = []
+            self.logins = 0
+            for identifier, text in messages:
+                packet = json.loads(_private_message(identifier))
+                packet["message"] = text
+                self.frames.put_nowait(json.dumps(packet))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            self.closed.set()
+
+        async def __aiter__(self):
+            while (frame := await self.frames.get()) is not None:
+                yield frame
+
+        async def send(self, raw):
+            request = json.loads(raw)
+            if request["action"] == "get_login_info":
+                self.logins += 1
+                data = {"user_id": self.identity}
+            else:
+                self.writes.append(request["params"]["message"][0]["data"]["text"])
+                data = {"message_id": len(self.writes)}
+            self.frames.put_nowait(_success(request, data))
+
+    async def test_reconnect_keeps_inbox_and_unsent_reply_in_order(self):
+        first = self.Socket(100, [(1, "one"), (2, "two")])
+        second = self.Socket(100, [("1", "replayed"), (2, "replayed"), (3, "three")])
+        qq = connectors.QQClient("ws://127.0.0.1:3001", "test-token", 100, 200)
+        received = []
+        done = asyncio.Event()
+
+        async def on_message(body):
+            received.append(body)
+            if body == "one":
+                first.frames.put_nowait(None)
+                await first.closed.wait()
+            await qq.send("answer " + body)
+            if body == "three":
+                done.set()
+
+        with patch.object(connectors, "_LocalSocket", side_effect=[first, second]):
+            run = asyncio.create_task(qq.run(on_message))
+            try:
+                await asyncio.wait_for(done.wait(), timeout=4)
+            finally:
+                run.cancel()
+                with suppress(asyncio.CancelledError):
+                    await run
+        self.assertEqual(received, ["one", "two", "three"])
+        self.assertEqual(first.writes, [])
+        self.assertEqual(second.writes, ["answer one", "answer two", "answer three"])
+        self.assertFalse(qq.connected)
+
+    async def test_rejects_unverified_frames_and_rechecks_idle_identity(self):
+        wrong = self.Socket(101, [(7, "wrong account")])
+        right = self.Socket(100, [(7, "right account")])
+        qq = connectors.QQClient("ws://127.0.0.1:3001", "test-token", 100, 200)
+        received = []
+
+        async def on_message(body):
+            received.append(body)
+            right.identity = 101
+
+        with (patch.object(connectors, "_LocalSocket", side_effect=[wrong, right]),
+              patch.object(connectors, "_QQ_LOGIN_CHECK_SECONDS", 0.05)):
+            run = asyncio.create_task(qq.run(on_message))
+            try:
+                await asyncio.wait_for(right.closed.wait(), timeout=4)
+                self.assertFalse(qq.connected)
+            finally:
+                run.cancel()
+                with suppress(asyncio.CancelledError):
+                    await run
+        self.assertEqual(received, ["right account"])
+        self.assertGreaterEqual(right.logins, 2)
+        self.assertEqual(wrong.writes + right.writes, [])
+
     def test_rejects_off_host_urls(self):
         for url in ("ws://example.com:6667", "http://127.0.0.1/", "ws://127.0.0.1/?token=any", "ws://user:pwd@127.0.0.1:7777"):
             with self.subTest(url=url), self.assertRaises(ValueError):

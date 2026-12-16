@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "virtual-assistant-desktop-pet"
-version = "0.1.0"
+version = "0.2.0"
 description = "Virtual Assistant - Desktop Pet Version"
 requires-python = ">=3.11"
 dependencies = [
@@ -23,4 +23,4 @@ virtual-assistant-desktop-pet = "desktop_pet.__main__:main"
 packages = ["desktop_pet"]
 
 [tool.setuptools.package-data]
-desktop_pet = ["vendor_*.txt", "assets/*.png", "assets/*.md", "assets/*/*.json", "assets/*/*.webp", "assets/*/*.txt", "assets/*/v4/*.json", "assets/*/v4/*.webp", "assets/stickers/*.gif"]
+desktop_pet = ["panel/*.html", "panel/*.js", "panel/*.css", "vendor_*.txt", "assets/*.png", "assets/*.md", "assets/*/*.json", "assets/*/*.webp", "assets/*/*.txt", "assets/*/v4/*.json", "assets/*/v4/*.webp", "assets/stickers/*.gif"]
