@@ -87,11 +87,15 @@ def _configure(home: Path, host: str, settings: dict, key_only: bool) -> None:
         secret_values[key_name] = key_value
     if not key_only:
         provider = settings.setdefault("provider", {})
-        model = input(f"模型 [{provider.get('model', '自动')}]: ").strip()
+        model = input(f"模型（输入 auto 自动分配聊天和后台）[{provider.get('model', '自动')}]: ").strip()
         if model:
             if len(model) > 100 or any(character.isspace() for character in model):
                 raise ValueError("模型名格式不正确")
-            provider["model"] = model
+            provider["auto_models"] = model.casefold() in {"auto", "自动"}
+            if provider["auto_models"]:
+                provider.pop("model", None)
+            else:
+                provider["model"] = model
         qq = settings.setdefault("qq", {})
         current = qq.get("ws_url", "ws://127.0.0.1:3001")
         candidate = input(f"本机 OneBot WebSocket [{current}]: ").strip() or current
@@ -261,23 +265,23 @@ def main(argv: list[str] | None = None) -> int:
                 "detail": displayed.get("detail", "后台未启动"),
             }
             if args.command == "doctor":
+                from .model_routes import ModelRouter, saved_status
+
                 qq = settings.get("qq", {})
+                provider = settings.get("provider", {})
+                result["models"] = saved_status(home, host, provider)
                 result["model_key_configured"] = _model_configured(home, host)
                 result["qq_pair_configured"] = bool(qq.get("bot_id") and qq.get("peer_id"))
                 session = settings.get("bilibili", {}).get("session_path", "bilibili-session.json")
                 result["bilibili_session_saved"] = (home / session).is_file()
                 if args.probe_api:
-                    from .provider import Model
-
                     apply_secrets(home)
-                    model = Model(host, settings.get("provider", {}).get("model"))
-                    response = asyncio.run(model.json(
-                        'Return a JSON object with the key "ok" set to true.',
-                        [{"role": "user", "content": "Reply in JSON."}],
-                    ))
-                    if response.get("ok") is not True:
-                        raise ValueError("模型在线检查返回了非预期结果")
-                    result["model"] = model.name
+                    router = ModelRouter(home, host, provider)
+                    asyncio.run(router.refresh(probe=True, persist=not running))
+                    result["model"] = router.chat.name
+                    result["background_model"] = router.background.name
+                    if not running:
+                        result["models"] = saved_status(home, host, provider)
                     result["model_probe"] = "ok"
             print(json.dumps(result, ensure_ascii=False))
         return 0

@@ -24,6 +24,7 @@ from .conversation_voice import needs_fresh_reply, turn_delivery
 from .desk import Desk, focus_until, set_reset_watch
 from .local_window_reader import LocalWindowReader
 from .memory import MemoryBook
+from .model_routes import ModelRouter
 from .news_workbook import write_news_workbook
 from .profiles import ProfileActions
 from .provider import Model, ProviderError
@@ -470,9 +471,10 @@ class ActivityDisplay:
 class Service:
     def __init__(self, home: Path, settings: dict, store: Store, display: ActivityDisplay,
                  model: Model, qq, bili, vision: Model | None = None,
-                 local_vision: LocalWindowReader | None = None) -> None:
+                 local_vision: LocalWindowReader | None = None, *, router: ModelRouter | None = None) -> None:
         self.home, self.settings = home, settings
-        self.store, self.display, self.model, self.qq, self.bili = store, display, model, qq, bili
+        self.store, self.display, self._model, self.qq, self.bili = store, display, model, qq, bili
+        self.router = router
         self.vision = vision
         self.local_vision = local_vision
         self.journal = CompanionJournal(home)
@@ -494,6 +496,15 @@ class Service:
         self._next_browse = self._browse_after(resume=True)
         self._next_bili_reply = time.monotonic() + random.uniform(25, 55)
         self._news_retry = 0.0
+
+    @property
+    def model(self) -> Model:
+        """Private replies and follow-up research use the current conversational model."""
+        return self.router.chat if self.router else self._model
+
+    @property
+    def background_model(self) -> Model:
+        return self.router.background if self.router else self._model
 
     def _browse_after(self, *, resume: bool = False) -> float:
         minimum = max(30, int(self.sharing.get("interval_min", 2700)))
@@ -749,6 +760,15 @@ class Service:
                     if self.profiles.note:
                         self.journal.record("qq", "local_request", self.profiles.note)
                     return
+                command = re.sub(r"\s+", "", incoming).strip("。！!?？")
+                if self.router and command in {
+                    "模型状态", "当前模型", "你现在用的是什么模型", "你用的什么模型", "查看模型",
+                    "检查模型更新", "检测模型更新", "刷新模型列表",
+                }:
+                    if command in {"检查模型更新", "检测模型更新", "刷新模型列表"}:
+                        await self.router.refresh(force=True)
+                    await self.qq.send(self.router.describe())
+                    return
                 memory_action = self.memories.handle(incoming)
                 private_action = memory_action or self.reminders.handle(incoming)
                 if private_action:
@@ -763,6 +783,7 @@ class Service:
                               "提醒我用「20分钟后提醒我喝水」「查看提醒」。\n"
                               "记喜好用「记住我喜欢无糖拿铁」「记忆列表」。\n"
                               "想换我的 QQ 或 B 站头像、昵称，发「头像帮助」。\n"
+                              "发「模型状态」可以看我在用哪个模型，「检查模型更新」能查新版本。\n"
                               "还可以说「今天小结」「最近评论记录」「专注25分钟」。")
                 comparison = self.videos.comparison(incoming) if not direct else []
                 if comparison:
@@ -1049,9 +1070,12 @@ class Service:
                 return {**source, "observation": private_input(observation), "on_screen_text": private_input(on_screen)}
         else:
             on_screen = None
-        if self.vision is not None:
+        vision = self.vision
+        if self.router and self.host == "codex" and vision is self._model:
+            vision = self.background_model
+        if vision is not None:
             try:
-                observation = await self.vision.observe_frames(image, timestamps)
+                observation = await vision.observe_frames(image, timestamps)
                 if observation:
                     return {**source, "observation": private_input(observation)}
             except ProviderError as exc:
@@ -1065,7 +1089,7 @@ class Service:
             return draft
         material = json.dumps({"草稿": draft, "公开参考": sources}, ensure_ascii=False)
         try:
-            edited = await self.model.json(f"{self._preferred_style(public=True)}\n{_PUBLIC_REWRITE}",
+            edited = await self.background_model.json(f"{self._preferred_style(public=True)}\n{_PUBLIC_REWRITE}",
                                            [{"role": "user", "content": material}])
         except ProviderError:
             return ""
@@ -1103,7 +1127,7 @@ class Service:
              "matched_public_interest": matched_topic, "recent_public_comments": recent_comments},
             ensure_ascii=False
         )
-        decision = await self.model.json(f"{self._preferred_style(public=True)}\n{_DISCOVERY_JSON}",
+        decision = await self.background_model.json(f"{self._preferred_style(public=True)}\n{_DISCOVERY_JSON}",
                                          [{"role": "user", "content": observation}])
         if not self._background_ready() or self.store.get("topics", []) != initial_topics:
             return
@@ -1191,7 +1215,7 @@ class Service:
                 context["同一作品的公开资料"] = {
                     "简介": recent_work["summary"], "字幕摘录": recent_work.get("subtitle_excerpt", ""),
                 }
-            decision = await self.model.json(
+            decision = await self.background_model.json(
                 f"{self._preferred_style(public=True)}\n{_COMMENT_REPLY_JSON}",
                 [{"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
             )
@@ -1247,7 +1271,7 @@ class Service:
             return False
         seen_chat = self._last_message
         request = {"近期渠道活动": events, "近期私聊": history if recent_user else []}
-        answer = await self.model.json(f"{self._preferred_style()}\n{_PROACTIVE_JSON}",
+        answer = await self.background_model.json(f"{self._preferred_style()}\n{_PROACTIVE_JSON}",
                                        [{"role": "user", "content": json.dumps(request, ensure_ascii=False)}])
         reply = safe_public_line(answer.get("reply"), 120)
         source = answer.get("source")
@@ -1288,7 +1312,7 @@ class Service:
             details = [{"number": index, "title": item["title"], "source": item["source"],
                         "time": item["posted"].isoformat(timespec="minutes")} for index, item in enumerate(rows, start=1)]
             try:
-                selection = await self.model.json(
+                selection = await self.background_model.json(
                     _NEWS_JSON, [{"role": "user", "content": json.dumps(details, ensure_ascii=False)}]
                 )
             except ProviderError:
@@ -1439,7 +1463,7 @@ async def run(home: Path, settings: dict) -> None:
     display = ActivityDisplay(home, host)
     qq_settings = settings.get("qq", {})
     try:
-        model = Model(host, settings.get("provider", {}).get("model"))
+        router = ModelRouter(home, host, settings.get("provider", {}))
         if not qq_settings.get("bot_id") or not qq_settings.get("peer_id"):
             raise ProviderError("请先配置连接到 OneBot 的 QQ 号和配对私聊 QQ 号")
     except ProviderError as exc:
@@ -1448,6 +1472,10 @@ async def run(home: Path, settings: dict) -> None:
             await asyncio.sleep(30)
             display.write("waiting_configuration", str(exc))
 
+    if router.auto and not router.routes:
+        display.write("thinking", "正在核对可用模型和思考档位")
+        await router.refresh()
+    model = router.chat
     qq = QQClient(qq_settings.get("ws_url", "ws://127.0.0.1:3001"),
                   os.environ.get("DESKTOP_PET_QQ_TOKEN", ""),
                   qq_settings["bot_id"], qq_settings["peer_id"])
@@ -1471,9 +1499,11 @@ async def run(home: Path, settings: dict) -> None:
                 vision = model
             elif os.environ.get("OPENAI_API_KEY", "").strip():
                 vision = Model("codex", vision_name)
-        service = Service(home, settings, store, display, model, qq, bili, vision, local_vision)
+        service = Service(home, settings, store, display, model, qq, bili, vision, local_vision, router=router)
         tasks = [asyncio.create_task(qq.run(service.on_message)), asyncio.create_task(service.background()),
                  asyncio.create_task(service._reminder_loop()), asyncio.create_task(service._verify_comments())]
+        if router.auto:
+            tasks.append(asyncio.create_task(router.monitor()))
         await asyncio.gather(*tasks)
     finally:
         for task in tasks:

@@ -43,7 +43,7 @@ def write_json(path: Path, value: dict) -> None:
 def initial_settings(host: str) -> dict:
     return {
         "host": host,
-        "provider": {},
+        "provider": {"auto_models": True},
         "qq": {"ws_url": "ws://127.0.0.1:3001", "bot_id": "", "peer_id": ""},
         "bilibili": {"allow_comments": False, "allow_mentions": False, "mention_uid": ""},
         "sharing": {"enabled": True, "interval_min": 2700, "interval_max": 6300, "quiet_after_chat": 180},

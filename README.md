@@ -33,6 +33,21 @@ QQ 使用 NapCat 的 <code>set_qq_avatar</code> 和 <code>set_qq_profile</code>�
 
 改资料只由配对私聊的直接指令触发，转发、引用、历史记录和模型输出不能授权改名。昵称可用简短的中文、英文字母、数字、空格、下划线、间隔号和短横线。资料指令原文、昵称和确认码不写入聊天记忆。本机手记保存操作摘要，接下来 15 分钟的私聊可以参考最近的处理结果。网络中断或平台还在审核时，她会说明确认到哪一步，不会自动重复提交。
 
+## 自动选择模型
+
+在配对 QQ 里发「模型状态」查看两个用途的模型和下次检查时间，发「检查模型更新」立即检查。连续一分钟内的检查会合并。每个宿主在启动时和运行期间每 6 小时读取自己 API 账号可用的模型。发现候选变更时，先用独立的短 JSON 请求验证，验证不包含聊天内容。全部通过后切换，QQ 连接和聊天记录保持不变。
+
+| 角色 | 私聊、追问和主动请求的视频解读 | 自动浏览、主动分享、评论和定时内容 |
+| --- | --- | --- |
+| 大肥鱼 | 最新可用的 DeepSeek Pro，使用 high 思考 | 最新可用的 Flash，关闭思考 |
+| 白龙娘 | 账号可用的 GPT 旗舰，使用最高推理档 | 同一旗舰，从低往上第二个推理档，不计关闭推理 |
+
+例如 GPT-6.3 Astra 的最高档为 <code>max</code>，后台为 <code>medium</code>。不同模型有不同的可用档位和费用，参见 [OpenAI 旗舰模型说明](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 与 [DeepSeek 模型说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)。
+
+程序识别稳定的 DeepSeek Pro、Flash 和已有 GPT 旗舰命名，按数字版本选取，跳过预览、专用以及无法识别的新系列。全新命名需要更新匹配规则。网络或验证失败时保留上次验证成功的组合，30 分钟后重试。首次检查失败则暂用内置预设（大肥鱼为 V4 Pro 和 Flash，白龙娘为 GPT-6.3 Astra 两档），状态会显示尚未核实。新模型验证和日常调用均可能产生 API 费用。
+
+配置时填 <code>auto</code> 开启自动选择，填具体模型名可固定为单模型。原先手动指定的模型会保留。<code>doctor</code> 查看上次检查结果，<code>doctor --probe-api</code> 单独验证当前候选模型。两只助手共用功能代码，分别使用自己的凭据、账号、验证结果和记忆。
+
 ## 安装
 
 需要 Windows 10/11、Python 3.11 或更新版本。Codex 和 DeepSeek Harness 可分别安装。QQ 私聊需要已登录并启用本机正向 WebSocket 的 NapCatQQ 或兼容 OneBot 11 服务。DeepSeek Harness 端使用官方 DSH CLI。
