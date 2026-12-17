@@ -56,6 +56,8 @@ _REPLY_NOTICES = "/x/msgfeed/reply"
 _QR_GENERATE = "/x/passport-login/web/qrcode/generate"
 _QR_POLL = "/x/passport-login/web/qrcode/poll"
 _PUBLIC_PATHS = {_NAV, _VIDEO, _SEARCH, _POPULAR, _FEED, _PLAYER, _CARD, _COMMENT, _REPLY_NOTICES}
+_PROFILE_READS = {"/x/member/web/account", "/x/member/uname/update/message"}
+_PROFILE_WRITES = {"/x/member/web/face/update", "/x/member/web/update"}
 _SUBTITLE_HOSTS = {"aisubtitle.hdslb.com", "subtitle.hdslb.com", "aisubtitle.bilibili.com"}
 _COOKIE_NAMES = {"SESSDATA", "bili_jct", "DedeUserID"}
 _OPTIONAL_COOKIES = {"DedeUserID__ckMd5", "buvid3", "buvid4"}
@@ -139,6 +141,17 @@ def _account(value: object) -> int | None:
     return value if type(value) is int and 0 < value < 2**63 else None
 
 
+class QQText(str):
+    """Preserve the event envelope for commands that change a public profile."""
+
+    def __new__(cls, body: str, message_id: str, sent_at: int, standalone: bool):
+        text = super().__new__(cls, body)
+        text.message_id = message_id
+        text.sent_at = sent_at
+        text.standalone = standalone
+        return text
+
+
 class QQClient:
     """A forward OneBot v11 WebSocket, restricted to a stated pair of QQ accounts."""
 
@@ -215,10 +228,11 @@ class QQClient:
                 await self._dispatcher
             self._dispatcher = None
 
-    async def _verify_login(self) -> None:
+    async def _verify_login(self) -> dict:
         identity = await self._action("get_login_info", {})
         if not isinstance(identity, dict) or _account(identity.get("user_id")) != self.bot_id:
             raise ConnectorError("OneBot is logged in as a different QQ account.")
+        return identity
 
     async def _dispatch(self, on_message: Callable[[str], Awaitable[None]]) -> None:
         while True:
@@ -295,11 +309,15 @@ class QQClient:
             ]
         else:
             return ""
-        joined = "".join(parts).strip()[:4000]
+        joined = "".join(parts).strip()
         message_id = packet.get("message_id")
         if not joined or type(message_id) not in (str, int) or len(str(message_id)) > 32:
             return ""
-        return joined
+        standalone = (isinstance(segments, str) or len(parts) == len(segments)) and len(joined) <= 180
+        # NapCat normally sends seconds and can fall back to JavaScript milliseconds.
+        raw_time = str(packet.get("time"))
+        sent_at = int(raw_time[:10]) if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?", raw_time) else 0
+        return QQText(joined[:4000], str(message_id), sent_at, standalone)
 
     async def _action(self, action: str, params: dict, *, write: bool = False):
         # Generated while offline: wait for a verified socket only before the first write.
@@ -314,7 +332,7 @@ class QQClient:
         self._pending[echo] = pending
         unclear = DeliveryUncertain if write else ConnectorError
         try:
-            async with asyncio.timeout(30 if action == "upload_private_file" else 10):
+            async with asyncio.timeout(30 if action in {"upload_private_file", "set_qq_avatar"} else 10):
                 await self._socket.send(json.dumps({"action": action, "params": params, "echo": echo}, ensure_ascii=False))
                 response = await pending
         except (ConnectorError, OSError, TimeoutError, WebSocketException):
@@ -330,6 +348,39 @@ class QQClient:
         if response.get("status") != "ok" or type(response.get("retcode")) is not int or response["retcode"] != 0:
             raise unclear("OneBot returned an unrecognized response.")
         return response.get("data")
+
+    async def _change_profile(self, action: str, params: dict) -> None:
+        result = await self._action(action, params, write=True)
+        if result is False or (type(result) is int and result != 0):
+            raise ConnectorError("QQ rejected the profile change.")
+        if isinstance(result, dict):
+            for key in ("result", "code", "retcode"):
+                if key in result and result[key] not in (0, "0"):
+                    raise ConnectorError("QQ rejected the profile change.")
+            if result.get("success") is False or result.get("status") == "failed":
+                raise ConnectorError("QQ rejected the profile change.")
+
+    async def set_avatar(self, image: bytes) -> str:
+        dimensions = (512).to_bytes(4, "big") * 2
+        if (not isinstance(image, bytes) or not 32 <= len(image) <= 2 * 1024 * 1024
+                or not image.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + dimensions)):
+            raise ValueError("Expected a local 512px avatar.")
+        await self._verify_login()
+        await self._change_profile("set_qq_avatar", {"file": "base64://" + b64encode(image).decode("ascii")})
+        return "QQ 已接收新头像，聊天列表里的图片可能要等缓存刷新。"
+
+    async def set_nickname(self, name: str) -> str:
+        if not isinstance(name, str) or not name.strip() or len(name) > 24:
+            raise ValueError("Invalid nickname.")
+        if (await self._verify_login()).get("nickname") == name:
+            return f"我的 QQ 昵称已经是「{name}」啦。"
+        await self._change_profile("set_qq_profile", {"nickname": name})
+        try:
+            if (await self._verify_login()).get("nickname") == name:
+                return f"改好啦，我的 QQ 昵称现在是「{name}」。"
+        except ConnectorError:
+            pass
+        return f"QQ 收到了改名申请「{name}」，我还没查到更新后的昵称。"
 
     async def send(self, text: str) -> None:
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
@@ -417,16 +468,20 @@ def _http(
     path: str,
     *,
     params: dict | None = None,
-    form: dict | None = None,
+    form: dict | bytes | None = None,
     headers: dict | None = None,
     opener=None,
 ) -> dict:
-    if not ((origin == _API and path in _PUBLIC_PATHS)
+    profile_paths = _PROFILE_READS if form is None else _PROFILE_WRITES
+    if not ((origin == _API and (path in _PUBLIC_PATHS or path in profile_paths))
             or (origin == _PASSPORT and path in {_QR_GENERATE, _QR_POLL})):
         raise ValueError("Unconfigured Bilibili endpoint.")
+    if isinstance(form, bytes) and path != "/x/member/web/face/update":
+        raise ValueError("Unexpected binary request body.")
     query = "?" + urlencode(params) if params else ""
+    body = urlencode(form).encode() if isinstance(form, dict) else form
     request = Request(
-        origin + path + query, data=urlencode(form).encode() if form is not None else None,
+        origin + path + query, data=body,
         headers={
             "Referer": _PUBLIC_BASE + "/", "Accept": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
@@ -438,15 +493,15 @@ def _http(
             payload = json.loads(response.read(2 * 1024 * 1024))
     except HTTPError as exc:
         if form is not None and 500 <= exc.code < 600:
-            raise DeliveryUncertain("Bilibili did not confirm the comment.") from None
+            raise DeliveryUncertain("Bilibili did not confirm the submission.") from None
         raise BilibiliError(f"Bilibili HTTP request was rejected ({exc.code}).", exc.code) from None
     except (URLError, OSError, IncompleteRead, ValueError, RecursionError):
         if form is not None:
-            raise DeliveryUncertain("Bilibili did not confirm the comment.") from None
+            raise DeliveryUncertain("Bilibili did not confirm the submission.") from None
         raise BilibiliError("Bilibili could not return a valid response.") from None
     if not isinstance(payload, dict) or type(payload.get("code")) is not int:
         if form is not None:
-            raise DeliveryUncertain("Bilibili did not confirm the comment.")
+            raise DeliveryUncertain("Bilibili did not confirm the submission.")
         raise BilibiliError("Bilibili could not return a valid response.")
     return payload
 

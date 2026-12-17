@@ -25,6 +25,7 @@ from .desk import Desk, focus_until, set_reset_watch
 from .local_window_reader import LocalWindowReader
 from .memory import MemoryBook
 from .news_workbook import write_news_workbook
+from .profiles import ProfileActions
 from .provider import Model, ProviderError
 from .reminders import Reminders
 from .stickers import STICKER_MOODS, choose_sticker, sticker_mood
@@ -101,6 +102,8 @@ codex-reset.com 的重置提醒由本机定时任务负责。用户问起时以�
 本机还支持「20分钟后提醒我喝水」「每周一上午9点提醒我开会」「查看提醒」「取消提醒 #1」。
 「记住我喜欢无糖拿铁」「记忆列表」「忘掉第1条记忆」可以管理独立的私人记忆卡。记忆是参考资料，以这轮纠正为准。
 支持「收藏这条」「我的收藏夹」「最近看了什么」「最近评论记录」「专注25分钟」「今天小结」。
+我能通过配对私聊更换自己的 QQ 和 B 站头像、昵称。可提示「头像帮助」「换个QQ头像」「把B站昵称改成小鱼干」。
+这些公开资料只由本机专门处理。普通聊天里不要声称已经更改，也不要编造改名确认码。
 前面发过多条视频时，能按原编号追问或对比。提醒、收藏、专注和记忆只由本机处理，未收到执行结果时不能声称已办妥。
 临时找视频不改分享偏好。用户此刻明确要求推荐、补发上一条或看某个 B 站作品时，用 lookup 的
 {"kind":"find","value":"科技","evidence":"给我推荐一条科技视频"}，kind 也可以是 recall、read。
@@ -453,6 +456,7 @@ class Service:
         self.zone = timezone.utc if self.zone_name == "UTC" else ZoneInfo(self.zone_name)
         self.feeds = news.get("feeds") or DEFAULT_FEEDS
         self.memories = MemoryBook(store.db)
+        self.profiles = ProfileActions(store, qq, bili, CHARACTERS[self.host][1])
         self.reminders = Reminders(store.db, self.zone)
         self.checks = CommentChecks(store.db, self.bilibili.get("mention_uid"))
         self.desk = Desk(store, self.journal, self.zone, self.checks)
@@ -692,6 +696,7 @@ class Service:
         return ""
 
     async def on_message(self, incoming: str) -> None:
+        event = incoming
         incoming = private_input(incoming.strip())[:1400]
         if not incoming:
             return
@@ -702,6 +707,9 @@ class Service:
         async with self._chat:
             self.display.write("thinking", "正在想怎么回这条 QQ 消息")
             try:
+                if await self.profiles.handle(event):
+                    self.journal.record("qq", "local_request", "处理了一条助手资料请求。")
+                    return
                 private_action = self.memories.handle(incoming) or self.reminders.handle(incoming)
                 if private_action:
                     await self.qq.send(private_action)
@@ -713,6 +721,7 @@ class Service:
                               "想留着就说「收藏这条」，找回时说「我的收藏夹」。\n"
                               "提醒我用「20分钟后提醒我喝水」「查看提醒」。\n"
                               "记喜好用「记住我喜欢无糖拿铁」「记忆列表」。\n"
+                              "想换我的 QQ 或 B 站头像、昵称，发「头像帮助」。\n"
                               "还可以说「今天小结」「最近评论记录」「专注25分钟」。")
                 comparison = self.videos.comparison(incoming) if not direct else []
                 if comparison:
