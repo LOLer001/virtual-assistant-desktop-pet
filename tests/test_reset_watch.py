@@ -10,8 +10,8 @@ from desktop_pet.core import ActivityDisplay, Service, Store
 
 
 _START = datetime(2026, 12, 14, 8, tzinfo=timezone.utc)
-_REQUEST = ("你现在每隔6小时就去https://codex-reset.com/上看看有没有最新的重置消息，"
-            "如果有重置消息比现在时间晚，那就立刻发给我")
+_REQUEST = ("请每 6 小时检查一次 https://codex-reset.com/ ，"
+            "如果有新的额度重置预告，请通知我。")
 _OLD = ResetUpdate(
     "old-reset", _START - timedelta(days=2), None, "reset", "https://x.com/thsottiaux/status/101",
 )
@@ -55,7 +55,7 @@ class ResetWatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_status_and_cancellation_recognize_codex_embedded_in_chinese(self):
         with patch("desktop_pet.core.time.time", return_value=_START.timestamp()):
             self.service.configure_reset_watch(6)
-            await self.service.on_message("查看Codex重置提醒状态")
+            await self.service.on_message("Codex重置下次什么时候查？")
             await self.service.on_message("停止Codex重置提醒")
 
         self.assertRegex(self.qq.send.await_args_list[0].args[0], r"6\s*小时")

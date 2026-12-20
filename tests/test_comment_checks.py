@@ -9,7 +9,7 @@ from desktop_pet import comment_checks as checks
 from desktop_pet.continuity import CompanionJournal
 
 
-_BVID = "BV1eosD6YEDX"
+_BVID = "BV1Demo00001"
 _URL = "https://www.bilibili.com/video/" + _BVID
 _META = {"code": 0, "data": {"bvid": _BVID, "aid": 812, "title": "雪地里的拉面铺"}}
 

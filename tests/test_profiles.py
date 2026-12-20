@@ -66,8 +66,8 @@ class ProfilesTest(unittest.IsolatedAsyncioTestCase):
     def last(self):
         return self.calls("send_private_msg")[-1]["message"][0]["data"]["text"]
 
-    async def test_actual_qq_phrase_and_same_event_after_restart(self):
-        event = self.event("你把你qq头像改成大肥鱼")
+    async def test_qq_avatar_command_and_same_event_after_restart(self):
+        event = self.event("把QQ头像改成大肥鱼")
         await self.service.on_message(event)
         self.assertEqual([a for a, _, _ in self.actions], ["get_login_info", "set_qq_avatar", "send_private_msg"])
         file = self.calls("set_qq_avatar")[0]["file"]
@@ -89,7 +89,7 @@ class ProfilesTest(unittest.IsolatedAsyncioTestCase):
         async def server(ws):
             packet = {"post_type": "message", "message_type": "private", "sub_type": "friend",
                       "message_id": 7, "time": int(time.time() * 1000), "user_id": 200, "self_id": 100,
-                      "message": [{"type": "text", "data": {"text": "你把你qq头像改成大肥鱼"}}]}
+                      "message": [{"type": "text", "data": {"text": "把QQ头像改成大肥鱼"}}]}
             for _ in range(2):
                 await ws.send(json.dumps(packet))
             async for body in ws:

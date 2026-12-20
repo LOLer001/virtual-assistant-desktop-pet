@@ -308,7 +308,7 @@ class OverlayAnimationTests(unittest.TestCase):
                         palm += 1
             exposed.append(palm)
 
-        # In 4cbdfb8 the far hand emerges on pose 3, then slips behind the skirt on pose 8.
+        # The far hand emerges on pose 3, then slips behind the skirt on pose 8.
         self.assertEqual([exposed[index] for index in (0, 1, 7)], [0, 0, 0])
         self.assertGreaterEqual(min(exposed[2:7]), 1)
         peak = max(exposed[3:6])
@@ -556,7 +556,7 @@ class DesktopNoticeTests(unittest.TestCase):
 
     def test_bilibili_thought_carries_its_verified_link_and_own_mood(self):
         self.desktop.thought = None
-        event = {"id": 42, "text": "这个镜头转得漂亮。", "url": "https://www.bilibili.com/video/BV14oa961ELQ/",
+        event = {"id": 42, "text": "这个镜头转得漂亮。", "url": "https://www.bilibili.com/video/BV1Demo00002/",
                  "mood": "happy"}
         self.desktop._present_notice(event, None, 100)
         self.desktop._show_thought.assert_called_once_with(event["text"], url=event["url"], mood="happy")
@@ -564,7 +564,7 @@ class DesktopNoticeTests(unittest.TestCase):
         self.desktop.journal_writes.clear()
         self.desktop._show_thought.reset_mock(return_value=True)
         self.desktop._show_thought.return_value = False
-        self.desktop._present_notice({**event, "url": "https://example.com/video/BV14oa961ELQ/"}, None, 111)
+        self.desktop._present_notice({**event, "url": "https://example.com/video/BV1Demo00002/"}, None, 111)
         self.desktop._show_thought.assert_called_once_with(event["text"], url="", mood="happy")
         self.assertFalse(self.desktop.journal_writes)
 

@@ -3,7 +3,7 @@ import unittest
 from desktop_pet.workflows import PUBLIC_WORK, verified_work
 
 
-_VIDEO_ID = "BV1FNb366Epi"
+_VIDEO_ID = "BV1Demo00007"
 _VIDEO_URL = f"https://www.bilibili.com/video/{_VIDEO_ID}"
 
 

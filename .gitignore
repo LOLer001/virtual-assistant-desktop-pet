@@ -22,3 +22,24 @@ stop-request.json
 bilibili-session.json
 installation.json
 generated-reports/
+
+# Local runtime data, credentials and private presentation material
+*.sqlite*
+*.jsonl
+*.har
+*.pfx
+*.key
+*.session
+*.session-*
+*.cookies*
+*.log.*
+*.pptx
+*.xlsx
+*.csv
+*.bak
+.DS_Store
+screenshots/
+chat-exports/
+local-data/
+backups/
+.envrc

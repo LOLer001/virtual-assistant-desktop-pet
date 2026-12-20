@@ -21,9 +21,9 @@ from desktop_pet.workflows import DEFAULT_FEEDS, collect_headlines, daily_time, 
 
 
 _WORK = {
-    "id": "BV1or4y1L7aP",
+    "id": "BV1Demo00003",
     "title": "音频合成软件入门",
-    "url": "https://www.bilibili.com/video/BV1or4y1L7aP",
+    "url": "https://www.bilibili.com/video/BV1Demo00003",
     "summary": "用音高与声库让软件生成一段歌声。",
     "kind": "video",
 }
@@ -266,8 +266,8 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.bili.items = [match]
         self.bili.caption = "这碗白饭是我的。"
         self.model.responses = [{"reply": "大家在拿她惦记白饭开玩笑。"}]
-        await self.service.on_message("你去B站搜一下大肥鱼和大白饭这个梗")
-        self.assertEqual(self.bili.meme_queries, ["大肥鱼和大白饭"])
+        await self.service.on_message("在B站查查大肥鱼与白饭这个梗")
+        self.assertEqual(self.bili.meme_queries, ["大肥鱼与白饭"])
         self.assertEqual(self.bili.queries, [])
         self.assertEqual(len(self.model.calls), 1)
         evidence = json.loads(self.model.calls[0][1][0]["content"])["sources"][0]
@@ -287,20 +287,20 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plain_meme_question_reads_multiple_sources_and_links_them(self):
         match = {**_WORK, "title": "大肥鱼多盛了一碗大白饭", "summary": "食堂里多盛了一碗饭。"}
-        guide = {**_WORK, "id": "BV1r2yPYwEwV", "url": "https://www.bilibili.com/video/BV1r2yPYwEwV",
+        guide = {**_WORK, "id": "BV1Demo00004", "url": "https://www.bilibili.com/video/BV1Demo00004",
                  "title": "白饭梗科普", "summary": "解释评论区里的喂鱼玩法。", "source_kind": "explainer"}
-        short = {**_WORK, "id": "BV1s2yPYwEwV", "url": "https://www.bilibili.com/video/BV1s2yPYwEwV",
+        short = {**_WORK, "id": "BV1Demo00005", "url": "https://www.bilibili.com/video/BV1Demo00005",
                  "title": "大肥鱼又吃白饭了", "summary": ""}
         self.bili.items = [guide, short, guide, match]
         self.model.responses = [{"reply": "白饭有时指免费额度 [1]，食堂段子把它变成了真的一碗饭 [2]。"}]
         sources = {short["url"]: short, guide["url"]: {**guide, "subtitle_excerpt": "白饭也用来比喻免费额度。"},
                    match["url"]: {**match, "subtitle_excerpt": "今天你敢多吃一碗米饭。"}}
         with patch.object(self.bili, "describe", side_effect=lambda url, **options: sources[url]) as describe:
-            await self.service.on_message("大肥鱼和大白饭是什么梗")
-        self.assertEqual(self.bili.meme_queries, ["大肥鱼和大白饭"])
+            await self.service.on_message("大肥鱼与白饭到底是什么梗？")
+        self.assertEqual(self.bili.meme_queries, ["大肥鱼与白饭"])
         self.assertEqual(self.bili.queries, [])
         self.assertEqual(len(self.model.calls), 1)
-        self.assertTrue(all(call.kwargs == {"research_topic": "大肥鱼和大白饭"} for call in describe.call_args_list))
+        self.assertTrue(all(call.kwargs == {"research_topic": "大肥鱼与白饭"} for call in describe.call_args_list))
         evidence = json.loads(self.model.calls[0][1][0]["content"])["sources"]
         self.assertEqual([(row["kind"], row["subtitle_excerpt"]) for row in evidence],
                          [("解说", "白饭也用来比喻免费额度。"), ("例子", "今天你敢多吃一碗米饭。")])
@@ -311,10 +311,10 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_meme_question_with_natural_suffix_still_searches(self):
         self.bili.items = [{**_WORK, "summary": "白饭在评论区被用来比喻免费额度。", "source_kind": "explainer"}]
-        for request in ("大肥鱼和大白饭是什么梗 你仔细看看再回答我", "大肥鱼和大白饭是什么梗呀，给我讲讲"):
+        for request in ("大肥鱼与白饭是啥梗？麻烦详细解释一下", "大肥鱼与白饭是什么梗呢，请讲讲来历"):
             self.model.responses = [{"reply": "评论区有人把免费额度叫白饭。"}]
             await self.service.on_message(request)
-        self.assertEqual(self.bili.meme_queries, ["大肥鱼和大白饭", "大肥鱼和大白饭"])
+        self.assertEqual(self.bili.meme_queries, ["大肥鱼与白饭", "大肥鱼与白饭"])
         self.assertEqual(len(self.model.calls), 2)
         self.assertTrue(all(_WORK["url"] in reply for reply in self.qq.sent))
 
@@ -336,8 +336,8 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence["subtitle_excerpt"], "")
 
     async def test_requested_another_video_inherits_topic_and_skips_previous_link(self):
-        new_work = {**_WORK, "id": "BV1r2yPYwEwV", "title": "计算机生成语音",
-                    "url": "https://www.bilibili.com/video/BV1r2yPYwEwV"}
+        new_work = {**_WORK, "id": "BV1Demo00004", "title": "计算机生成语音",
+                    "url": "https://www.bilibili.com/video/BV1Demo00004"}
         self.bili.items = [_WORK, new_work]
         self.store.set("last_work", _WORK)
         self.store.record_turn("推荐个科技视频", _WORK["url"])
@@ -412,7 +412,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
             {"comment": "生成一段歌声，合成器这回兼任歌手！"},
             {"comment": "高能反转，我的下巴掉了。", "comment_basis": "天降主角"},
         ]
-        for identifier in (_WORK["id"], "BV1r2yPYwEwV", "BV1eU4y1Y7EF"):
+        for identifier in (_WORK["id"], "BV1Demo00004", "BV1Demo00006"):
             self.bili.items = [{**_WORK, "id": identifier, "url": f"https://www.bilibili.com/video/{identifier}"}]
             await self.service.browse()
         self.assertEqual([entry[1] for entry in self.bili.comments], ["生成一段歌声，合成器这回兼任歌手。"])

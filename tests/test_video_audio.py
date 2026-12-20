@@ -12,8 +12,8 @@ import wave
 from desktop_pet import video_audio as audio
 
 
-_BVID = "BV1FNb366Epi"
-_CID = 41679064296
+_BVID = "BV1Demo00007"
+_CID = 10101
 _CDN = "https://upos-sz-mirrorcos.bilivideo.com/asset.m4s?public-playback-token=discard"
 _BACKUP = "https://upos-sz-mirrorhw.bilivideo.com/asset.m4s"
 

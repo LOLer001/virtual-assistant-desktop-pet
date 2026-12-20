@@ -283,7 +283,7 @@ class BilibiliConnectorTests(unittest.TestCase):
             verified.append(bvid)
             return {"code": 0, "data": {
                 "bvid": bvid, "title": titles.get(bvid, "食谱"),
-                "desc": "提到大肥鱼和大白饭。" if bvid == derivative_id else "简单背景介绍。\n推广 https://example.org/ignore",
+                "desc": "提到大肥鱼以及大白饭。" if bvid == derivative_id else "简单背景介绍。\n推广 https://example.org/ignore",
                 "pages": [{"page": 1, "cid": 12, "duration": 31}, {"page": 2, "cid": 18, "duration": 62}],
             }}
 
@@ -291,7 +291,7 @@ class BilibiliConnectorTests(unittest.TestCase):
             client = connectors.BiliClient(Path(temporary) / "session.dat")
             with (patch.object(connectors, "_http", side_effect=response),
                   patch.object(connectors, "_signed", side_effect=lambda nav, params: params)):
-                items = client.discover(("大肥鱼和大白饭这个梗",))
+                items = client.discover(("大肥鱼以及大白饭这个梗",))
         self.assertEqual(keyword_calls, list(search_results))
         self.assertEqual(verified[:2], [original_id, good_id])
         self.assertEqual(len(verified), 12)
@@ -302,9 +302,9 @@ class BilibiliConnectorTests(unittest.TestCase):
     def test_meme_research_prefers_a_verified_explainer_and_its_cited_example(self):
         explainer, draft, cited, skit, unrelated = [f"BV123456{index:04d}" for index in range(5)]
         details = {
-            explainer: ("【鱼百科】白饭、token 和鱼来", "评论区给大肥鱼吃白饭，指的是免费算力。见《大肥鱼吃完白饭胜利结算》。", 76),
+            explainer: ("【鱼百科】大肥鱼的白饭为什么指免费算力", "评论里提到的白饭能用来比喻算力。见《大肥鱼午餐又添了一碗白饭》里。", 76),
             draft: ("大肥鱼和白饭是什么梗", "", 11),
-            cited: ("大肥鱼吃完白饭胜利结算", "这是二创演绎。", 32),
+            cited: ("大肥鱼午餐又添了一碗白饭", "这是二创演绎。", 32),
             skit: ("大肥鱼在食堂多盛了一碗大白饭", "这是一段食堂短剧。", 100),
             unrelated: ("白饭是什么梗", "讲解怎么煮米饭。", 80),
         }
@@ -335,7 +335,7 @@ class BilibiliConnectorTests(unittest.TestCase):
             client = connectors.BiliClient(Path(temporary) / "session.dat")
             with (patch.object(connectors, "_http", side_effect=response),
                   patch.object(connectors, "_signed", side_effect=lambda nav, params: params)):
-                items = client.meme_sources("大肥鱼和大白饭")
+                items = client.meme_sources("大肥鱼以及大白饭")
         self.assertEqual(len(keywords), 5)
         self.assertIn("白饭 什么梗", keywords)
         self.assertEqual([(item["id"], item["source_kind"]) for item in items[:3]],
@@ -360,7 +360,7 @@ class BilibiliConnectorTests(unittest.TestCase):
                 opener = build.return_value.open.return_value.__enter__.return_value
                 opener.read.return_value = json.dumps({"body": captions}).encode()
                 early = client.describe(bvid)
-                research = client.describe(bvid, research_topic="大肥鱼和大白饭")
+                research = client.describe(bvid, research_topic="大肥鱼以及大白饭")
         self.assertNotIn("免费算力", early["subtitle_excerpt"])
         self.assertIn("[01:24] 那她爱吃的大白饭到底是什么", research["subtitle_excerpt"])
         self.assertIn("[01:27] 就是免费算力和活动额度", research["subtitle_excerpt"])

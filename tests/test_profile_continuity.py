@@ -14,9 +14,9 @@ from desktop_pet.connectors import QQClient
 from desktop_pet.core import ActivityDisplay, Service, Store
 
 
-_BOTH = "你把你B站和QQ的头像都换成 大肥鱼"
+_BOTH = "把QQ和B站头像都改成大肥鱼"
 _UNKNOWN = _BOTH + "跳芭蕾"
-_FOLLOW_UP = "都换成 吃饭"
+_FOLLOW_UP = "那就改成吃白饭吧"
 
 
 class ProfileContinuityTests(unittest.IsolatedAsyncioTestCase):
@@ -98,14 +98,14 @@ class ProfileContinuityTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_avatars()
 
     async def test_bare_style_question_or_negation_never_authorizes_upload(self):
-        for text in ("吃饭", "都换成吃饭吗？", "能不能都换成吃饭", "别都换成吃饭", "不要换成吃饭"):
+        for text in ("吃饭", "都改成吃白饭吗？", "能不能都改成吃白饭", "别都改成吃白饭", "不要换成吃饭"):
             with self.subTest(text=text):
                 self.start_chat()
                 await self.say(_UNKNOWN)
                 await self.say(text)
                 self.assert_avatars()
 
-    async def test_actual_two_messages_do_not_repeat_updates_or_invent_a_name(self):
+    async def test_followup_does_not_repeat_updates_or_invent_a_name(self):
         self.start_chat()
         await self.say(_BOTH + "Q版吃饭")
         await self.say(_FOLLOW_UP)

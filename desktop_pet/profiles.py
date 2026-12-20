@@ -376,7 +376,7 @@ class ProfileActions:
             self.preview = None
             label = " 和 ".join(req.targets).replace("B站", "B 站")
             if not style:
-                hint = "都换成吃饭" if len(req.targets) > 1 else "换成吃饭"
+                hint = "都改成吃白饭" if len(req.targets) > 1 else "改成吃白饭"
                 report = f"{character}没有这款，{label} 的头像没动。"
                 self.topic = AvatarTopic(req.targets, character, "", req.action == "preview", report,
                                          time.monotonic() + _EXPIRES)

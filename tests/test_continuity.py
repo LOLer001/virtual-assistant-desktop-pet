@@ -16,11 +16,11 @@ class CompanionJournalTests(unittest.TestCase):
     def test_shared_events_and_settings_survive_reopening(self):
         writer = CompanionJournal(self.home)
         self.assertIsNotNone(writer.record("desktop", "mood", "刚吃了口白饭。", mood="happy"))
-        link = "https://www.bilibili.com/video/BV14oa961ELQ/"
+        link = "https://www.bilibili.com/video/BV1Demo00002/"
         event = writer.record("bilibili", "thought", "这段画面挺俏皮。", url=link, bubble=True,
-                              event_key="BV14oa961ELQ")
+                              event_key="BV1Demo00002")
         self.assertIsNone(writer.record("bilibili", "thought", "再写一遍。", bubble=True,
-                                        event_key="BV14oa961ELQ"))
+                                        event_key="BV1Demo00002"))
         store = Store(self.home / "state.sqlite3")
         try:
             store.set("tone", "温柔一点")
