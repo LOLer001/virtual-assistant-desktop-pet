@@ -448,11 +448,17 @@ class ActivityDisplay:
         self.host = host
         self.pet, self.name, _ = CHARACTERS[host]
         self.qq_connected = False
+        self.qq_link = ""
 
     def write(self, activity: str, detail: str, url: str = "") -> None:
         state = {"host": self.host, "pet": self.pet, "name": self.name, "activity": activity,
                  "detail": detail, "url": url, "updated_at": datetime.now(timezone.utc).isoformat(),
-                 "pid": os.getpid(), "qq_connected": self.qq_connected}
+                 "pid": os.getpid(), "qq_connected": self.qq_connected, "qq_link": self.qq_link}
+        if activity == "offline" and not self.qq_connected and self.qq_link not in ("", "online"):
+            from .qq_recovery import LABELS
+
+            if detail == "QQ 尚未连接，等待 OneBot" and self.qq_link in LABELS:
+                state["detail"] = LABELS[self.qq_link][1]
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -1457,6 +1463,8 @@ class Service:
 async def run(home: Path, settings: dict) -> None:
     """Start both workers with the user's local configuration."""
     from .connectors import BiliClient, QQClient
+    from .qq_recovery import BINDING, monitor
+    from .settings import qq_token
 
     host = settings.get("host", "codex")
     home.mkdir(parents=True, exist_ok=True)
@@ -1476,8 +1484,8 @@ async def run(home: Path, settings: dict) -> None:
         display.write("thinking", "正在核对可用模型和思考档位")
         await router.refresh()
     model = router.chat
-    qq = QQClient(qq_settings.get("ws_url", "ws://127.0.0.1:3001"),
-                  os.environ.get("DESKTOP_PET_QQ_TOKEN", ""),
+    token = qq_token(home)
+    qq = QQClient(qq_settings.get("ws_url", "ws://127.0.0.1:3001"), token,
                   qq_settings["bot_id"], qq_settings["peer_id"])
     bili_settings = settings.get("bilibili", {})
     session = Path(bili_settings.get("session_path") or "bilibili-session.json")
@@ -1500,8 +1508,11 @@ async def run(home: Path, settings: dict) -> None:
             elif os.environ.get("OPENAI_API_KEY", "").strip():
                 vision = Model("codex", vision_name)
         service = Service(home, settings, store, display, model, qq, bili, vision, local_vision, router=router)
+        qq.check_online = (home / BINDING).is_file()
         tasks = [asyncio.create_task(qq.run(service.on_message)), asyncio.create_task(service.background()),
                  asyncio.create_task(service._reminder_loop()), asyncio.create_task(service._verify_comments())]
+        if qq.check_online:
+            tasks.append(asyncio.create_task(monitor(home, qq_settings, token, qq, display)))
         if router.auto:
             tasks.append(asyncio.create_task(router.monitor()))
         await asyncio.gather(*tasks)

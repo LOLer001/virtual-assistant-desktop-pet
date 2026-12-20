@@ -90,6 +90,13 @@ def save_secrets(home: Path, values: dict[str, str]) -> None:
     write_bytes(home / "secrets.dpapi", protected)
 
 
+def qq_token(home: Path) -> str:
+    """Use the same host-scoped credential for OneBot, setup and the sign-in window."""
+    return load_secrets(home).get("DESKTOP_PET_QQ_TOKEN") or os.environ.get("DESKTOP_PET_QQ_TOKEN", "")
+
+
 def apply_secrets(home: Path) -> None:
     for key, value in load_secrets(home).items():
-        os.environ.setdefault(key, value)
+        # Do not export a saved OneBot credential to other hosts or child processes.
+        if key != "DESKTOP_PET_QQ_TOKEN":
+            os.environ.setdefault(key, value)

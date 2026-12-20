@@ -81,6 +81,27 @@ $petPython = "$env:LOCALAPPDATA\VirtualAssistantDesktopPet\.venv\Scripts\python.
 
 两只桌宠使用现成的透明逐帧图集。空闲时会在屏幕上散步、小跑或换表情。点击桌宠可查看当前活动，右键可暂停自动走动或试玩动作。大肥鱼还会吃白饭、打盹、跳舞和探头。白龙娘会跟着附近鼠标改变视线。造型与动画署名见[桌宠素材说明](desktop_pet/assets/NOTICE.md)。
 
+### QQ 掉线后怎么办
+
+私聊连接断开后，助手会自动重连，并核对机器人账号。已经登录的独立 NapCat 可以额外绑定到当前助手。绑定后，助手还会检查 QQ 是否真的在线，并在需要你操作时显示登录入口。
+
+大肥鱼和白龙娘使用同一套重连逻辑。每个助手单独配置 QQ 配对和 NapCat 工作目录。两者同时运行时，请使用不同的机器人账号、端口和独立的登录资料，以免两个助手同时回复同一个人。为一个助手绑定登录服务不会替另一个助手登录。
+
+在插件的 Python 环境里，选择对应助手的命令，把示例路径换成它自己的工作目录。
+
+```powershell
+python -m desktop_pet --host codex bind-napcat --runtime "D:\Pet\Dragon\NapCatData"
+python -m desktop_pet --host deepseekharness bind-napcat --runtime "D:\Pet\Fish\NapCatData"
+```
+
+工作目录下需有 `config/webui.json` 和对应的 OneBot 配置。WebUI 和正向 WebSocket 都应只监听 `127.0.0.1`。连接令牌、端口和机器人账号必须与当前助手一致。WebUI 开启双重验证时，请使用 WebUI 自己的登录流程。
+
+如果使用带 `index-profile.js` 的 DSQQ 独立启动器、独立的 `qq-profile` 目录和专用的 `node.exe`，可在命令后加 `--engine "D:\Pet\NapCat"`。助手会记录程序校验值。登录服务持续不可用且进程不存在时才尝试启动。升级启动器后要重新核对并绑定。普通 OneBot 服务无需使用这个参数。
+
+绑定后重新打开本助手的后台和桌宠。可用的登录身份会优先用于快速登录。身份失效时，点桌宠气泡内的「扫码登录」或右键选择「QQ 登录与重连」。手机已扫码时，桌宠会等待确认，不会主动换码。若 QQ 提示账号受限，请先在手机上处理，再点「手机已处理，获取新码」。插件不会保存 QQ 密码。
+
+运行 `python -m desktop_pet --host codex doctor` 检查白龙娘，或用 `--host deepseekharness` 检查大肥鱼。`qq_recovery.state` 为 `unpaired` 时还需要配对，为 `socket_only` 时只能恢复私聊连接，为 `configured` 时已通过本机绑定检查。实际在线状态以 `qq_connected` 为准。每个助手的本机数据目录中，`qq-connection.json` 只保留最近 20 次状态变化及时间，不记录私聊正文、登录码或账号。
+
 ### 桌面互动
 
 Windows 上的大肥鱼和白龙娘会偶尔留意当前前台窗口，认出作品标题、文档或明确的工作内容时会在头顶冒泡。两只共用桌面互动设置。右键「桌面互动」可暂停观察、手动阅读打开菜单前的窗口、启停自动打开应用或选择应用范围。手动读取会优先使用窗口提供的可见文字，必要时在本机识别窗口画面。如果操作中切换了窗口，可以切回去再单击桌宠重试一次。

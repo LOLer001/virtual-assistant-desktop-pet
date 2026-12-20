@@ -475,6 +475,7 @@ class Status:
     detail: str = ""
     url: str = ""
     updated: str = ""
+    qq_link: str = ""
 
     @property
     def color(self) -> str:
@@ -506,11 +507,18 @@ def read_status(home: Path) -> Status:
         detail = "请先配置模型密钥。"
     else:
         detail = _DETAIL_LABELS.get((activity, detail), detail)
+    link_state = _text(state.get("qq_link"), 30)
+    if activity == "offline" and link_state:
+        from .qq_recovery import LABELS
+
+        if link_state in LABELS and link_state != "online":
+            caption, detail = LABELS[link_state]
     return Status(
         pet, name, activity, caption,
         detail,
         _link(state.get("url")),
         _time_label(state.get("updated_at")),
+        link_state,
     )
 
 
@@ -642,6 +650,7 @@ class PetOverlay:
         self.host = desktop_host or ("codex" if self.status.pet == "bailong" else "deepseekharness")
         self._focus_until = 0.0
         self._focus_modified = None
+        self._qq_notice_shown = set()
         self.portrait = None
         self.photo = None
         self.animations: dict[str, _Animation] = {}
@@ -706,6 +715,8 @@ class PetOverlay:
         self.menu.add_command(label="打开桌宠手记", command=self._open_panel)
         self.menu.add_command(label="专注 25 分钟", command=self._toggle_focus)
         self.menu.add_checkbutton(label="在桌面自由走动", variable=self.roam_enabled)
+        if (self.home / "qq-recovery.json").is_file():
+            self.menu.add_command(label="QQ 登录与重连", command=self._open_qq_login)
         self.motion_menu = tk.Menu(self.menu, tearoff=False, bg=_PANEL, fg=_TEXT,
                                    activebackground=_PANEL_EDGE, activeforeground=_TEXT, font=(_FONT, 10))
         self.motion_menu.add_command(label="走几步", command=lambda: self._start_travel("walk", manual=True))
@@ -826,7 +837,19 @@ class PetOverlay:
             self._draw_status()
             if self.bubble is not None:
                 self._update_bubble()
+        self._notify_qq_login()
         self.root.after(500, self._poll_status)
+
+    def _notify_qq_login(self) -> None:
+        if self.status.qq_link == "online":
+            self._qq_notice_shown.clear()
+        elif (self.status.activity == "offline" and self.status.qq_link not in self._qq_notice_shown
+              and self._focus_until <= time.time()):
+            from .qq_recovery import NEEDS_USER
+
+            if self.status.qq_link in NEEDS_USER:
+                self._qq_notice_shown.add(self.status.qq_link)
+                self._show_bubble()
 
     def _read_focus(self) -> None:
         from contextlib import closing
@@ -865,6 +888,14 @@ class PetOverlay:
         if self.desktop is not None:
             self.desktop.cancel()
         _child(self.home, self.host, "panel")
+
+    def _open_qq_login(self) -> None:
+        from .__main__ import _child
+
+        self._dismiss_bubbles()
+        if self.desktop is not None:
+            self.desktop.cancel()
+        _child(self.home, self.host, "qq-login")
 
     def _can_roam(self) -> bool:
         return (self.roam_enabled.get() and not self.hovered and self.status.activity == "idle"
@@ -1178,6 +1209,10 @@ class PetOverlay:
                                          bg=_PANEL_EDGE, fg=_TEXT, activebackground=_PANEL_EDGE,
                                          activeforeground=_TEXT, relief="flat", borderwidth=0,
                                          font=(_FONT, 9), padx=8, pady=3, cursor="hand2")
+            self.qq_button = tk.Button(footer, text="扫码登录", command=self._open_qq_login,
+                                       bg=_PANEL_EDGE, fg=_TEXT, activebackground=_PANEL_EDGE,
+                                       activeforeground=_TEXT, relief="flat", borderwidth=0,
+                                       font=(_FONT, 9), padx=8, pady=3, cursor="hand2")
         self._update_bubble()
 
     def _update_bubble(self) -> None:
@@ -1191,6 +1226,11 @@ class PetOverlay:
             self.link_button.pack(side="right")
         else:
             self.link_button.pack_forget()
+        if self.status.activity == "offline" and self.status.qq_link in {"scan", "manual"}:
+            self.qq_button.configure(text="恢复登录" if self.status.qq_link == "manual" else "扫码登录")
+            self.qq_button.pack(side="right")
+        else:
+            self.qq_button.pack_forget()
         self.bubble.update_idletasks()
         inset = BUBBLE_INSET if sys.platform == "win32" else 0
         content_width = 312 - 2 * inset

@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from .settings import (
     PERSONAS, PROVIDER_KEYS, apply_secrets, home_for, load_secrets, load_settings,
-    read_json, save_secrets, write_json,
+    qq_token, read_json, save_secrets, write_json,
 )
 
 
@@ -210,7 +210,10 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     commands.add_parser("start").add_argument("--no-pet", action="store_true")
     commands.add_parser("configure").add_argument("--api-key-only", action="store_true")
     commands.add_parser("doctor").add_argument("--probe-api", action="store_true")
-    for name in ("status", "stop", "run", "pet", "panel", "demo", "bilibili-login"):
+    bind = commands.add_parser("bind-napcat", help="绑定本机 NapCat 的登录状态和扫码入口")
+    bind.add_argument("--runtime", type=Path, required=True, help="包含 config/webui.json 的工作目录")
+    bind.add_argument("--engine", type=Path, help="可选，仅用于自动拉起已核验的独立 QQ 运行目录")
+    for name in ("status", "stop", "run", "pet", "panel", "demo", "bilibili-login", "qq-login"):
         commands.add_parser(name)
     return parser.parse_args(argv)
 
@@ -247,6 +250,23 @@ def main(argv: list[str] | None = None) -> int:
             from .panel import open_panel
 
             open_panel(home, settings)
+        elif args.command == "bind-napcat":
+            from .qq_recovery import bind
+
+            try:
+                bind(home, settings["qq"], qq_token(home), args.runtime, args.engine)
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                raise ValueError("绑定失败，请核对本机配置、账号、令牌和程序目录。") from exc
+            print("已绑定本机 QQ 登录服务。重启本助手的后台和桌宠后生效。")
+        elif args.command == "qq-login":
+            from .qq_recovery import BINDING
+            from .qq_signin import show
+
+            if not (home / BINDING).is_file():
+                raise ValueError("未绑定本机 QQ 登录服务，请先在本机完成配置。")
+            with instance_lock(home / "qq-login.lock") as own:
+                if own:
+                    show(home, settings)
         elif args.command == "bilibili-login":
             from .connectors import bilibili_login
 
@@ -263,11 +283,15 @@ def main(argv: list[str] | None = None) -> int:
                 "name": PERSONAS[host][1], "host": host, "running": running,
                 "activity": displayed.get("activity", "offline"),
                 "detail": displayed.get("detail", "后台未启动"),
+                "qq_connected": bool(running and displayed.get("qq_connected")),
+                "qq_link": displayed.get("qq_link", ""),
             }
             if args.command == "doctor":
                 from .model_routes import ModelRouter, saved_status
+                from .qq_recovery import diagnose
 
                 qq = settings.get("qq", {})
+                result["qq_recovery"] = diagnose(home, qq)
                 provider = settings.get("provider", {})
                 result["models"] = saved_status(home, host, provider)
                 result["model_key_configured"] = _model_configured(home, host)

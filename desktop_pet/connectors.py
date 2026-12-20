@@ -174,6 +174,8 @@ class QQClient:
         self._receiver = None
         self._pending: dict[str, asyncio.Future] = {}
         self._ready = asyncio.Event()
+        self._retry = asyncio.Event()
+        self.check_online = False
         self._dispatcher: asyncio.Task | None = None
         self._events: asyncio.Queue[str] = asyncio.Queue(maxsize=_QQ_QUEUE)
         self._recent_ids: deque[str] = deque(maxlen=256)
@@ -181,6 +183,11 @@ class QQClient:
     @property
     def connected(self) -> bool:
         return bool(self._ready.is_set() and self._receiver and not self._receiver.done())
+
+    def retry_now(self) -> None:
+        """Interrupt a sleeping reconnect without creating another receiver or dispatcher."""
+        if not self.connected:
+            self._retry.set()
 
     async def run(self, on_message: Callable[[str], Awaitable[None]]) -> None:
         if self._dispatcher is not None:
@@ -205,6 +212,7 @@ class QQClient:
                                 self._enqueue(key, text)
                             before_login.clear()
                             if not self._receiver.done():
+                                self._retry.clear()
                                 self._ready.set()
                             delay = 1
                             while not self._receiver.done():
@@ -220,7 +228,11 @@ class QQClient:
                             self._socket = None
                 except (ConnectorError, OSError, TimeoutError, WebSocketException) as exc:
                     logger.debug("QQ reconnecting after %s.", type(exc).__name__)
-                await asyncio.sleep(delay)
+                try:
+                    await asyncio.wait_for(self._retry.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+                self._retry.clear()
                 delay = min(delay * 2, 30)
         finally:
             self._dispatcher.cancel()
@@ -232,6 +244,11 @@ class QQClient:
         identity = await self._action("get_login_info", {})
         if not isinstance(identity, dict) or _account(identity.get("user_id")) != self.bot_id:
             raise ConnectorError("OneBot is logged in as a different QQ account.")
+        if self.check_online:
+            # NapCat can still return the previous identity after the QQ session is lost.
+            status = await self._action("get_status", {})
+            if not isinstance(status, dict) or status.get("online") is not True:
+                raise ConnectorError("QQ is not online.")
         return identity
 
     async def _dispatch(self, on_message: Callable[[str], Awaitable[None]]) -> None:

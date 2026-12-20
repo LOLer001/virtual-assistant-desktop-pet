@@ -43,3 +43,16 @@ chat-exports/
 local-data/
 backups/
 .envrc
+
+# Per-host login state and local NapCat working files
+qq-recovery.json
+qq-connection.json
+qq-verification-required
+qq-login.lock
+service.lock
+pet.lock
+webui.json
+onebot11*.json
+qrcode.png
+qq-profile/
+napcat-runtime/
