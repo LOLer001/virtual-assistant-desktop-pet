@@ -761,7 +761,7 @@ class Service:
         async with self._chat:
             self.display.write("thinking", "正在想怎么回这条 QQ 消息")
             try:
-                if await self.profiles.handle(event):
+                if await self.profiles.handle(event, model=self.model):
                     if self.profiles.note:
                         self.journal.record("qq", "local_request", self.profiles.note)
                     return

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import logging
 import re
@@ -12,8 +12,10 @@ import time
 from unicodedata import normalize
 
 from .avatar import STYLES, make_avatar, preview_avatar
+from .avatar_intent import PLATFORM as _PLATFORM, SCOPE as _SCOPE, avatar_phrase, suggest_style
 from .bili_profile import BiliProfile, ProfileIssue
 from .connectors import ConnectorError, DeliveryUncertain, QQText, _PRIVATE_VALUE
+from .provider import Model
 from .workflows import private_input, safe_public_line
 
 log = logging.getLogger(__name__)
@@ -23,10 +25,12 @@ _CHARACTER_NAMES = {
 }
 _STYLE_ALIASES = {"吃白饭": "吃饭", "干饭": "吃饭", "白饭": "吃饭", "大白饭": "吃饭",
                   "吃大白饭": "吃饭", "吃米饭": "吃饭", "饭团": "吃饭", "吃饭团": "吃饭",
-                  "睡觉": "晚安", "打招呼": "挥手", "原版": "默认"}
+                  "吃白米饭": "吃饭", "吃大米饭": "吃饭", "扒饭": "吃饭", "恰饭": "吃饭",
+                  "炫饭": "吃饭", "捧饭碗": "吃饭", "吃东西": "吃饭", "开饭": "吃饭",
+                  "睡觉": "晚安", "睡着": "晚安", "打瞌睡": "晚安", "睡觉觉": "晚安",
+                  "挥挥手": "挥手", "招手": "挥手", "打招呼": "挥手", "笑脸": "开心",
+                  "笑眯眯": "开心", "歪头": "好奇", "原版": "默认"}
 _SELF = r"(?:你自己(?:的)?|自己(?:的)?|你的?|给自己|给你自己|给你的?|帮自己|请|现在|再|把|将|来|主动|在|去)"
-_PLATFORM = r"(?:QQ|B站|哔哩哔哩|bilibili)(?:账号)?"
-_SCOPE = rf"(?:{_PLATFORM}(?:和|跟|、|还有){_PLATFORM}|{_PLATFORM})"
 _FIELD = r"(?:头像|昵称|网名|名字)"
 _VERB = r"(?:更换|修改|设置|改|换|选|挑|取|起|设)"
 _ITEM = r"(?:一下|一?[张个]|一个新|个新|一张新|张新|一换|一改|一挑|一选|新的?)"
@@ -74,11 +78,16 @@ class Request:
     targets: tuple[str, ...] = ()
     value: str = ""
     character: str = ""
+    linked: bool = False
+    plural: bool = False
 
 
 def _portrait_parts(value: str, preferred: str) -> tuple[str, str]:
     """Q版 describes the artwork, so it can qualify a pose such as 吃饭."""
     value = re.sub(r" +", "", value).removesuffix("头像").strip("的")
+    value = re.sub(r"^(?:一|那|这)(?:个|张|款)", "", value)
+    value = re.sub(r"^(?:你自己|自己|你)的?(?=.)", "", value)
+    value = re.sub(r"白龙(?!娘)", "白龙娘", value)
     roles = [name for name in _CHARACTER_NAMES if name in value]
     if len(roles) > 1:
         return preferred, ""
@@ -87,13 +96,13 @@ def _portrait_parts(value: str, preferred: str) -> tuple[str, str]:
         value = value.replace(character, "", 1).strip("的")
     if not value:
         return character, "默认" if roles else ""
+    value = re.sub(r"(?:的?[那这](?:个|款|张)(?:图片|图)?|款|的样子|的版本|的图)$", "", value).strip("的")
     q_style = re.search(r"q版", value, re.I)
     if q_style:
         value = (value[:q_style.start()] + value[q_style.end():]).strip("的")
         if not value:
             return character, "Q版"
-    value = re.sub(r"(?:的?那(?:个|款|张)|款|的样子|的版本)$", "", value).strip("的")
-    value = re.sub(r"^(?:正在|在)(?=吃)", "", value)
+    value = re.sub(r"^(?:正在|在)", "", value).removesuffix("中")
     if value not in _STYLE_ALIASES:
         value = value.removesuffix("版")
     style = _STYLE_ALIASES.get(value, value)
@@ -113,6 +122,10 @@ class AvatarTopic:
         text = normalize("NFKC", message.strip()).replace(" ", "").strip("。!")
         if len(text) > 80 or "\n" in text or "\r" in text:
             return None
+        if self.preview and re.fullmatch(r"(?:就用这张|用这张|把这张换上|就这张|换上这张|就它了|用刚才那张)(?:吧|啦|了)?", text):
+            return Request("apply")
+        if self.preview and re.fullmatch(r"(?:再看一张|再来一张|下一张|换一张看看)(?:吧|呗)?", text):
+            return Request("next")
         if _CANCEL_AVATAR.fullmatch(text):
             return Request("stop_avatar")
         if _STYLE_QUESTION.fullmatch(text):
@@ -120,9 +133,11 @@ class AvatarTopic:
         if _STATUS_AVATAR.fullmatch(text):
             return Request("avatar_status")
         match = _CORRECTION.fullmatch(text)
-        if not match:
+        if not match or "给我" in text:
             return None
         targets = _targets(match["scope"]) if match["scope"] else self.targets
+        if len(targets) < 2 and re.search(r"两个|两边|这俩|都", text):
+            return Request("clarify_scope")
         character, style = _portrait_parts(match["style"], self.character)
         if not style:
             return None
@@ -170,13 +185,31 @@ def _parse(message: str) -> Request | None:
     head, tail = (text[:split.end()], text[split.end():].strip()) if split else (text, "")
     head = re.sub(r" +", "", head)
     text = re.sub(r"(?:吧|呗|啦|呀|啊)$", "", head) + tail.rstrip("吧呗")
+    if "头像" in text and not tail:
+        if re.match(r"^(?:你|先|暂时)?(?:不要|先别|别|不用|不许|取消)(?=.{0,20}(?:改|换|设置))", text):
+            return Request("stop_avatar")
+        if re.search(r"(?:[吗呢嘛]|好不好|行不行|可不可以)$", text):
+            return None
     if "?" in text or re.search(r"不要|别改|别换|不许|先不|能不能|可以吗|好吗|行吗|可不可以|怎么样|好不好|试试能否", text):
         return Request("help") if tail else None
     if match := _PREVIEW.fullmatch(text):
-        return Request("preview", _targets(match["scope"]), (match["value"] + match["tail"]).strip("的"))
+        scopes = re.findall(_SCOPE, text, re.I)
+        if len(scopes) > 1:
+            return Request("clarify_scope")
+        pose = re.sub(_SCOPE, "", match["value"] + match["tail"], flags=re.I).strip("的")
+        return Request("preview", _targets(scopes[0] if scopes else ""), pose)
+    if phrase := avatar_phrase(text):
+        if phrase.value in {"这张", "那张", "这款", "那款", "这个", "那个", "这张图", "那张图"}:
+            if phrase.plural and not phrase.scope:
+                return Request("clarify_scope")
+            return Request("apply", _targets(phrase.scope) if phrase.scope else ())
+        return Request("avatar", _targets(phrase.scope), phrase.value,
+                       linked=phrase.linked and not phrase.scope, plural=phrase.plural)
     match = _COMMAND.fullmatch(text)
     if not match or not any(match[g] for g in ("before", "after", "set", "pick")):
         if re.search(r"改|换|设置|预览|取个|确认改名", text) and not re.search(r"教程|怎么改我|换头像了|改昵称了|[吗呢嘛]$", text):
+            if "头像" in text and not re.search(r"昵称|网名|名字", text):
+                return Request("clarify_avatar")
             return Request("help")
         return None
     if ((match["scope"] and match["scope2"]) or (match["figure"] and match["value"])
@@ -225,6 +258,8 @@ class ProfileActions:
         self.preview: Preview | None = None
         self.plan: NamePlan | None = None
         self.topic: AvatarTopic | None = None
+        self.name_scope: tuple[str, ...] = ()
+        self.name_scope_until = 0.0
         self.note = ""
 
     def _consume(self, event: QQText) -> bool:
@@ -236,29 +271,68 @@ class ProfileActions:
         self.store.set("profile_events", [*seen[-31:], key])
         return True
 
-    async def handle(self, event: str) -> bool:
+    def _end_topic(self) -> None:
+        self.topic = self.preview = None
+        self.name_scope = ()
+
+    def _resolve_avatar(self, req: Request) -> Request:
+        # A link to the immediately preceding profile request can carry the platform.
+        # A nickname, confirmation code or old chat message can never supply a pose.
+        topic = self.topic
+        if req.linked:
+            scope = topic.targets if topic else self.name_scope
+            if scope:
+                req = replace(req, targets=scope, character=topic.character if topic else "")
+        if req.plural and len(req.targets) != 2:
+            return Request("clarify_scope")
+        if topic and topic.preview:
+            return replace(req, action="preview")
+        if topic and topic.style and set(req.targets) <= set(topic.targets) and req.value:
+            candidate = _portrait_parts(req.value, req.character or self.character)
+            if candidate == (topic.character, topic.style):
+                return Request("avatar_status")
+        return req
+
+    async def handle(self, event: str, *, model: Model | None = None) -> bool:
         self.note = ""
-        if self.topic and self.topic.expires <= time.monotonic():
-            self.topic = None
+        now = time.monotonic()
+        if self.topic and self.topic.expires <= now:
+            self._end_topic()
+        if self.name_scope_until <= now:
+            self.name_scope = ()
         req = self.topic.follow_up(event) if self.topic else None
         req = req or _parse(event)
         if not req:
             # Discussion or a new subject ends the short-lived permission to
             # infer omitted fields. A stored summary cannot restore it.
-            self.topic = None
+            self._end_topic()
             return False
         if req.action == "help":
-            self.topic = None
+            self._end_topic()
             await self.qq.send(_HELP + "\n可以选的头像风格有" + "、".join(STYLES) + "。")
             self.note = "用户询问了助手资料功能，已介绍头像和昵称的操作，没有提交任何改动。"
             return True
         if isinstance(event, QQText):
             if not event.standalone or not -30 <= time.time() - event.sent_at <= _EXPIRES:
-                self.topic = None
+                self._end_topic()
                 await self.qq.send("这条带有其他内容或已经过时，资料没动。请单独发一句文字给我。")
                 return True
             if not self._consume(event):
                 return True
+        if req.action == "avatar":
+            req = self._resolve_avatar(req)
+        if req.action == "apply" and self.preview and req.targets and req.targets != self.preview.targets:
+            await self.qq.send("你说的平台和刚才预览的不一样，头像没动。先告诉我想在哪边预览吧。")
+            return True
+        self.name_scope = ()
+        if req.action in {"clarify_scope", "clarify_avatar"}:
+            self._end_topic()
+            if req.action == "clarify_scope":
+                await self.qq.send("头像还没动。要是 QQ 和 B 站都想换，把两个平台一起告诉我就好。")
+            else:
+                await self.qq.send("我还没换头像。你想让我用哪张？比如「拿挥手那张当 QQ 头像」。")
+            self.note = "头像请求还需要澄清，未提交改动。"
+            return True
         if req.action == "invalid_confirm":
             await self.qq.send("没动昵称。要确认改名，请单独发我刚才给你的那行确认指令。")
             return True
@@ -275,13 +349,14 @@ class ProfileActions:
             await self.qq.send(receipt)
             return True
         self.topic = None
-        if req.action == "stop_avatar":
+        if req.action not in {"next", "apply", "preview", "avatar"}:
             self.preview = None
+        if req.action == "stop_avatar":
             await self.qq.send("好，头像就先不动了。")
             self.note = "用户结束了换头像的话题，没有再提交。"
             return True
         try:
-            reply = await self._run(req)
+            reply = await self._run(req, model)
         except ProfileIssue as exc:
             reply = str(exc)
         except DeliveryUncertain:
@@ -303,7 +378,7 @@ class ProfileActions:
                 self.note = "刚处理的是" + scope + "昵称请求，已单独答复。不要猜昵称、确认码或结果。"
         return True
 
-    async def _run(self, req: Request) -> str:
+    async def _run(self, req: Request, model: Model | None) -> str:
         if req.action == "cancel":
             self.plan = None
             return "好，不改 B 站昵称了。"
@@ -312,10 +387,12 @@ class ProfileActions:
             if not plan or plan.expires <= time.monotonic() or not secrets.compare_digest(req.value, plan.code):
                 return "这条确认和当前改名请求对不上，没改。可以重新告诉我想用的 B 站昵称。"
             self.plan = None
-            return await asyncio.to_thread(self.bili.set_name, plan.value, plan.mid)
+            receipt = await asyncio.to_thread(self.bili.set_name, plan.value, plan.mid)
+            self.name_scope, self.name_scope_until = ("B站",), time.monotonic() + _EXPIRES
+            return receipt
         if req.action == "name":
             return await self._name(req)
-        return await self._avatar(req)
+        return await self._avatar(req, model)
 
     async def _name(self, req: Request) -> str:
         self.plan = None
@@ -341,10 +418,11 @@ class ProfileActions:
                 self.plan = NamePlan(name, mid, code, time.monotonic() + _EXPIRES)
                 replies.append(f"我的 B 站昵称准备改成「{name}」。{rules}\n"
                                f"确定的话，5 分钟内单独发「确认改名 {code}」，也可以说「取消改名」。")
+        self.name_scope, self.name_scope_until = req.targets, time.monotonic() + _EXPIRES
         return "\n".join(replies)
 
     def _choice(self, value: str, targets: tuple[str, ...], character: str) -> tuple[str, str]:
-        if value.removesuffix("头像").strip("的") in _AUTO:
+        if value in {"新", "新的", "自选"} or value.removesuffix("头像").strip("的") in _AUTO:
             previous = [self.store.get(f"avatar_style_{t}") for t in targets]
             if self.preview:
                 previous.append(self.preview.style)
@@ -361,7 +439,7 @@ class ProfileActions:
             return character, secrets.choice(available)
         return _portrait_parts(value, character)
 
-    async def _avatar(self, req: Request) -> str:
+    async def _avatar(self, req: Request, model: Model | None) -> str:
         preferred = req.character or self.character
         if req.action in ("apply", "next"):
             current = self.preview
@@ -375,6 +453,14 @@ class ProfileActions:
             character, style = self._choice(req.value, req.targets, preferred)
             self.preview = None
             label = " 和 ".join(req.targets).replace("B站", "B 站")
+            inferred = False
+            if not style:
+                description = req.value.replace(character, "").removesuffix("头像").strip("的")
+                description = re.sub(r"^(?:你自己|自己|你)的?", "", description)
+                style = await suggest_style(model, description)
+                if style:
+                    inferred = True
+                    req = replace(req, action="preview")
             if not style:
                 hint = "都改成吃白饭" if len(req.targets) > 1 else "改成吃白饭"
                 report = f"{character}没有这款，{label} 的头像没动。"
@@ -385,8 +471,9 @@ class ProfileActions:
             current = Preview(req.targets, character, style, image, time.monotonic() + _EXPIRES)
             if req.action == "preview":
                 thumb = await asyncio.to_thread(preview_avatar, image)
-                await self.qq.send_sticker(thumb, text=f"{label} 头像预览 · {character} / {style}\n"
-                                           "喜欢就发「就用这张头像」，5 分钟内有效。也可以看「下一张头像」。")
+                intro = (f"我猜你想要这张「{style}」。先给你看看，{label} 头像还没动。"
+                         if inferred else f"{label} 头像预览 · {character} / {style}")
+                await self.qq.send_sticker(thumb, text=intro + "\n喜欢就说「就用这张」，5 分钟内有效。也可以看「下一张头像」。")
                 self.preview = current
                 self.topic = AvatarTopic(req.targets, character, style, True,
                                          f"刚给你看了 {label} 的{character}「{style}」头像预览，还没换。",
