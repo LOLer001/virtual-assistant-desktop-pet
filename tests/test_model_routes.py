@@ -29,7 +29,8 @@ ASTRA = [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.2-sol"}, {"id": "gpt-6.4-mini"}]
 class ModelSelectionTests(TestCase):
     def test_newest_version_per_tier_not_most_recent_flash_for_chat(self):
         pair = choose_routes(DS, CATALOG)
-        self.assertEqual((pair.chat.model, pair.chat.effort), ("deepseek-v4-pro", "high"))
+        self.assertEqual((pair.chat.model, pair.chat.effort), ("deepseek-v4-pro", "max"))
+        self.assertEqual(pair.levels, ("low", "high", "max"))
         self.assertEqual((pair.background.model, pair.background.effort), ("deepseek-flash", "off"))
         future = choose_routes(DS, CATALOG + NEW + [
             {"id": "deepseek-v9.9-pro"}, {"id": "deepseek-v10.2-pro"},
@@ -144,7 +145,7 @@ class ModelRouteTests(IsolatedAsyncioTestCase):
     async def test_failed_first_check_preserves_host_specific_defaults(self):
         self.catalog.side_effect = ProviderError("offline")
         for host, chat, bg, effort, low in (
-            (DS, "deepseek-v4-pro", "deepseek-flash", "high", "off"),
+            (DS, "deepseek-v4-pro", "deepseek-flash", "max", "off"),
             (OPENAI, "gpt-6.3-astra", "gpt-6.3-astra", "max", "medium"),
         ):
             router = ModelRouter(self.home, host, {})
@@ -153,6 +154,58 @@ class ModelRouteTests(IsolatedAsyncioTestCase):
             self.assertEqual((router.chat.name, router.background.name), (chat, bg))
             self.assertEqual((router.chat.effort, router.background.effort), (effort, low))
             self.assertFalse(saved_status(self.home, host, {})["verified"])
+
+    async def test_deepseek_upgrades_legacy_cache_and_uses_max_on_the_wire(self):
+        write_json(self.home / "model-routes.json", {
+            "host": DS, "verified_at": 45, "levels": [],
+            "chat": {"model": "deepseek-v4-pro", "effort": "high"},
+            "background": {"model": "deepseek-flash", "effort": "off"},
+        })
+        r = ModelRouter(self.home, DS, {})
+        self.assertIsNone(r.routes)
+        self.assertTrue(await r.refresh())
+        body = r.chat._payload("test", [])
+        self.assertEqual(body["reasoning_effort"], "max")
+        self.assertEqual(body["thinking"], {"type": "enabled"})
+        self.assertEqual(r.background._payload("test", [])["thinking"], {"type": "disabled"})
+        self.assertIn("max", r.describe())
+        self.assertEqual(ModelRouter(self.home, DS, {}).chat.effort, "max")
+
+    async def test_deepseek_effort_can_upgrade_without_a_new_model_id(self):
+        r = self.router
+        def catalog(*levels):
+            return [CATALOG[0], {"id": "deepseek-v4-pro", "effort": {"supported_levels": list(levels)}}]
+        self.catalog.return_value = catalog("high", "low")
+        await r.refresh()
+        self.assertEqual(r.chat.effort, "high")
+        self.check.reset_mock()
+        self.catalog.return_value = catalog("max", "low", "high")
+        r.checked_at -= 61
+        await r.refresh(force=True)
+        self.assertEqual(r.chat.effort, "max")
+        self.check.assert_awaited_once()
+        self.assertEqual(choose_routes(DS, catalog("max")).chat.effort, "max")
+
+    async def test_deepseek_retries_lower_only_after_explicit_unsupported_effort(self):
+        r = self.router
+        self.check.side_effect = check_model
+        success = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}]}).encode()
+        failure = json.dumps({"error": {"code": "unsupported_value", "param": "reasoning_effort",
+                                        "message": "Supported values are: 'low' and 'high'."}}).encode()
+        with patch("desktop_pet.provider.build_opener") as opener:
+            send = opener.return_value.open
+            send.side_effect = [HTTPError("https://api.deepseek.com", 400, "", {}, BytesIO(failure)),
+                                BytesIO(success), BytesIO(success)]
+            await r.refresh()
+            self.assertEqual([json.loads(c.args[0].data).get("reasoning_effort") for c in send.call_args_list],
+                             ["max", "high", None])
+            self.assertEqual(r.chat.effort, "high")
+            self.assertTrue(r.check_ok)
+            r.checked_at -= 61
+            send.side_effect = [BytesIO(success)]
+            await r.refresh(force=True)
+            self.assertEqual(r.chat.effort, "max")
+            self.assertEqual(send.call_count, 4)
 
     async def test_effort_negotiation_only_on_explicit_provider_rejection(self):
         self.catalog.return_value = [{"id": "gpt-7-astra"}]

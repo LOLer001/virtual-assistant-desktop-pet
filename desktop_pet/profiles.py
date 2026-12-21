@@ -14,6 +14,7 @@ from unicodedata import normalize
 from .avatar import STYLES, make_avatar, preview_avatar
 from .avatar_intent import PLATFORM as _PLATFORM, SCOPE as _SCOPE, avatar_phrase, suggest_style
 from .bili_profile import BiliProfile, ProfileIssue
+from .command_language import guarded
 from .connectors import ConnectorError, DeliveryUncertain, QQText, _PRIVATE_VALUE
 from .provider import Model
 from .workflows import private_input, safe_public_line
@@ -167,6 +168,17 @@ def _parse(message: str) -> Request | None:
         return Request("apply")
     if text in {"换一张头像预览", "再预览一张头像", "下一张头像"}:
         return Request("next")
+    # A profile term can be the subject of a video, not an instruction.
+    if re.match(r"^(?:请|帮我|你|去|给我|到|在|上|B\s*站|哔哩哔哩|\s){0,10}(?:搜|查找|找找|讲讲|推荐|解释|总结|看看视频)", text, re.I):
+        return None
+    shortcut = re.fullmatch(rf"(?:请|你|麻烦你|给自己|把|将|然后,?|接着,?|再){{0,6}}"
+                            rf"(?P<scope>{_SCOPE})(?:上|的|也|都|账号){{0,3}}"
+                            r"(?:改名|改个名字|改个昵称)(?:叫做|叫|为|成)\s*(?P<name>.+)", text, re.I)
+    if shortcut:
+        name = shortcut["name"].strip().rstrip("吧呗")
+        if guarded(text) or not _valid_name(name):
+            return Request("help")
+        return Request("name", _targets(shortcut["scope"]), name)
     if not re.search(r"头像|昵称|网名|名字|资料功能|资料设置|确认改名", text):
         return None
     if text in {"头像帮助", "昵称帮助", "资料功能", "资料设置", "头像风格", "头像菜单"}:
@@ -184,6 +196,9 @@ def _parse(message: str) -> Request | None:
     split = re.search(r"(?:昵称|网名|名字) *(?:也|都)? *(?:(?:改|换|设|设置|修改|更换)? *[成为]|改叫|就叫|,?叫|用)", text)
     head, tail = (text[:split.end()], text[split.end():].strip()) if split else (text, "")
     head = re.sub(r" +", "", head)
+    linked_name = bool(re.match(r"^(?:然后|接着|顺便|那就|再把)", head) or re.search(r"(?:昵称|网名)也", head))
+    if re.search(r"昵称|网名", head):
+        head = re.sub(r"^(?:然后|接着|顺便|那就),?", "", head)
     text = re.sub(r"(?:吧|呗|啦|呀|啊)$", "", head) + tail.rstrip("吧呗")
     if "头像" in text and not tail:
         if re.match(r"^(?:你|先|暂时)?(?:不要|先别|别|不用|不许|取消)(?=.{0,20}(?:改|换|设置))", text):
@@ -220,8 +235,9 @@ def _parse(message: str) -> Request | None:
         value = value[1:-1].strip()
         if not value:
             return Request("help")
-    targets = _targets(match["scope"] or match["scope2"])
-    return Request("avatar" if match["field"] == "头像" else "name", targets, value)
+    scope = match["scope"] or match["scope2"]
+    action = "avatar" if match["field"] == "头像" else "name"
+    return Request(action, _targets(scope), value, linked=action == "name" and linked_name and not scope)
 
 
 def _valid_name(value: str) -> bool:
@@ -271,7 +287,7 @@ class ProfileActions:
         self.store.set("profile_events", [*seen[-31:], key])
         return True
 
-    def _end_topic(self) -> None:
+    def end_topic(self) -> None:
         self.topic = self.preview = None
         self.name_scope = ()
 
@@ -297,7 +313,7 @@ class ProfileActions:
         self.note = ""
         now = time.monotonic()
         if self.topic and self.topic.expires <= now:
-            self._end_topic()
+            self.end_topic()
         if self.name_scope_until <= now:
             self.name_scope = ()
         req = self.topic.follow_up(event) if self.topic else None
@@ -305,28 +321,36 @@ class ProfileActions:
         if not req:
             # Discussion or a new subject ends the short-lived permission to
             # infer omitted fields. A stored summary cannot restore it.
-            self._end_topic()
+            self.end_topic()
             return False
         if req.action == "help":
-            self._end_topic()
+            self.end_topic()
             await self.qq.send(_HELP + "\n可以选的头像风格有" + "、".join(STYLES) + "。")
             self.note = "用户询问了助手资料功能，已介绍头像和昵称的操作，没有提交任何改动。"
             return True
         if isinstance(event, QQText):
             if not event.standalone or not -30 <= time.time() - event.sent_at <= _EXPIRES:
-                self._end_topic()
+                self.end_topic()
                 await self.qq.send("这条带有其他内容或已经过时，资料没动。请单独发一句文字给我。")
                 return True
             if not self._consume(event):
                 return True
         if req.action == "avatar":
             req = self._resolve_avatar(req)
+        if req.action == "name" and req.linked:
+            scope = self.topic.targets if self.topic else self.name_scope
+            if len(scope) > 1:
+                self.end_topic()
+                await self.qq.send("刚提到两个平台。昵称要改哪边？请把平台和昵称一起告诉我。")
+                return True
+            if scope:
+                req = replace(req, targets=scope)
         if req.action == "apply" and self.preview and req.targets and req.targets != self.preview.targets:
             await self.qq.send("你说的平台和刚才预览的不一样，头像没动。先告诉我想在哪边预览吧。")
             return True
         self.name_scope = ()
         if req.action in {"clarify_scope", "clarify_avatar"}:
-            self._end_topic()
+            self.end_topic()
             if req.action == "clarify_scope":
                 await self.qq.send("头像还没动。要是 QQ 和 B 站都想换，把两个平台一起告诉我就好。")
             else:

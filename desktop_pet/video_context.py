@@ -90,18 +90,23 @@ class VideoContext:
     def items(self) -> list[dict]:
         return list(self._by_position().values())
 
+    def at(self, position: int) -> dict | None:
+        return self._by_position().get(position)
+
     def get(self, url: str) -> dict | None:
         return next((work for work in self.items() if work["url"] == url), None)
 
     def resolve(self, incoming: str) -> dict | None:
         text = _normalized(incoming)
+        if "最后一" in text and (items := self._by_position()):
+            text = re.sub(r"最后一(?=条|个|部|期)", f"第{max(items)}", text)
         refs = list(_REFERENCE.finditer(text))
         if len(refs) != 1 or _COMPARE.search(text):
             return None
         match = refs[0]
         prefix, suffix = text[:match.start()], text[match.end():]
         if prefix and not re.fullmatch(r"(?:说说|讲讲|讲解|解读|总结|分析|解释|展开|看看?|聊聊|介绍|拆解|"
-                                       r"重发|发给我|发我|发|分享)(?:一下)?", prefix):
+                                       r"重发|发给我|发我|发|分享|链接发我|链接给我|原片发我)(?:一下|下)?", prefix):
             return None
         request = prefix + suffix
         if _EXPLAIN.search(request):

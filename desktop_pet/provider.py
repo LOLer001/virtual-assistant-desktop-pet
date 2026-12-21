@@ -204,7 +204,7 @@ class Model:
             decoded = json.loads(text)
         except HTTPError as error:
             with error:
-                if self.host == "codex" and self.effort and error.code in (400, 422):
+                if self.effort and self.effort != "off" and error.code in (400, 422):
                     rejected = _effort_rejection(error, self.effort)
                     if rejected:
                         raise rejected from None

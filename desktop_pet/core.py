@@ -16,6 +16,8 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo
 
+from .chat_intents import Intent, local_settings, read_only_alias, topic_hints, unconfirmed_claim
+from .command_language import FollowUp, fresh, guarded, simple_request, whole_request
 from .codex_reset import ResetFeedError, fetch_reset_updates
 from .comment_checks import CommentChecks
 from .connectors import BilibiliError, ConnectorError, DeliveryUncertain
@@ -31,7 +33,6 @@ from .provider import Model, ProviderError
 from .qq_status import LABELS
 from .reminders import Reminders
 from .stickers import STICKER_MOODS, choose_sticker, sticker_mood
-from .video_context import VideoContext
 from .workflows import (
     DEFAULT_FEEDS, collect_headlines, daily_time, mentioned_time, private_input,
     public_topic, safe_public_line, source_text, verified_work,
@@ -87,7 +88,11 @@ _STICKER_COOLDOWN = 20 * 60
 _BILI_REPLY_LOOKBACK = 7 * 86400
 
 _CHAT_JSON = """
-按 JSON object 回答，字段是 {"reply":"","changes":[],"lookup":null,"mood":null}。
+按 JSON object 回答，字段是 {"reply":"","changes":[],"lookup":null,"query":null,"mood":null}。
+当用户用口语查询本机状态，query 用 {"kind":"summary","evidence":"用户当前句中的原文"}。
+可选 summary 今日小结、recent 最近视频、favorites 本地收藏、comments 评论记录、focus 专注状态、
+settings 偏好与定时、model 当前模型。只读查询不放进 changes。未命中功能时，不能假装设置好了或编造执行结果。
+转述、假设、问是否已经完成、讨论能力和否定不要写进 changes。多件事分别判断，不要把“少推某类”当成关闭所有分享。
 你在一对一 QQ 私聊。接住对方最后一句，用自然中文。闲聊不用列清单、主动提旧话题或一直提问。
 先判断对方是在续上一句、一起吐槽、说件正事，还是只想有人听。回应那个具体细节后再决定说多少。
 笑点从当前聊天里找，比如一句反差、前后呼应或一个小比喻。笑点自然就接一下，没有就普通说话。
@@ -271,15 +276,10 @@ def _direct_bili_read(incoming: str, previous: object) -> dict[str, str] | None:
 
 _FOLLOWUP = re.compile(r"再来|再发|再找|再推|换个|换一[条个]|同类|类似|刚才|接着")
 _TONE = re.compile(r"性格|人设|口吻|说话|语气|风格")
-_PREFER = re.compile(r"以后|今后|多(?:给我)?(?:发|分享|推)|优先|偏好|常分享")
+_PREFER = re.compile(r"以后|今后|往后|平时|常常|时不时|多(?:给我)?(?:发|分享|推|找)|优先|偏好|常分享|多留意")
 _STOP = re.compile(r"取消|停(?:止|掉)|关闭|关掉|别再|不要|不用|少(?:发|分享)|不想")
-_START = re.compile(r"开启|打开|启用|开一下|开始|可以|允许|恢复|以后")
+_START = re.compile(r"开启|打开|启用|开一下|开始|可以|允许|恢复|开起来|重新开|继续|放开")
 _NEWS = re.compile(r"新闻|大新闻|每日大事|头条|新闻表|新闻简报")
-_RESET_SITE = re.compile(r"(?<![A-Za-z0-9_.-])codex-reset\.com(?![A-Za-z0-9_.-])"
-                         r"|(?<![A-Za-z0-9])Codex\s*(?:全局|额度|用量)?\s*重置", re.I)
-_RESET_INTERVAL = re.compile(r"(?:每隔|每)\s*(\d{1,3}|[一二两三四五六七八九十])\s*(?:个\s*)?小时")
-_RESET_CANCEL = re.compile(r"(?:关闭|取消|停用|暂停|停止|别再)\s*(?:.*?)(?:重置(?:消息|提醒|监控)|监控|检查|定时|提醒)")
-_RESET_STATUS = re.compile(r"状态|上次|下次|还在(?:查|看|监控|跑)|(?:开|记好)了(?:没|吗)")
 _RESET_WATCH = "codex_reset_watch"
 _CONTROL = {
     "share_on": ("sharing", re.compile(r"分享|主动推荐"), _START, True),
@@ -495,7 +495,8 @@ class Service:
         self.reminders = Reminders(store.db, self.zone)
         self.checks = CommentChecks(store.db, self.bilibili.get("mention_uid"))
         self.desk = Desk(store, self.journal, self.zone, self.checks)
-        self.videos = VideoContext(store.db)
+        self.videos = self.desk.videos
+        self.follow_up: FollowUp | None = None
         self._chat = asyncio.Lock()
         self._last_message = float("-inf")
         self._next_browse = self._browse_after(resume=True)
@@ -572,19 +573,15 @@ class Service:
         return "好，我记着，以后就这么聊。" if tone else "好，还是用我原来的说话方式。"
 
     def _direct_setting(self, incoming: str) -> str:
-        if _RESET_SITE.search(incoming):
-            if _RESET_CANCEL.search(incoming):
-                self.store.set(_RESET_WATCH, None)
-                return "好，我停掉 Codex 重置提醒了。"
-            if match := _RESET_INTERVAL.search(incoming):
-                value = match[1].replace("两", "二")
-                hours = int(value) if value.isdecimal() else " 一二三四五六七八九十".index(value)
-                if not 1 <= hours <= 168:
-                    return "Codex 重置检查可以设为每隔 1 到 168 个小时。"
-                self.configure_reset_watch(hours)
-                return f"记下了，我每隔 {hours} 小时查一次 codex-reset.com，看到新的重置消息就发你 QQ。"
-            if _RESET_STATUS.search(incoming):
-                return self._reset_watch_status()
+        if guarded(incoming):
+            return ""
+        incoming = simple_request(incoming)
+        if re.fullmatch(r"(?:以后|今后|你|咱们|说话|聊天|跟我聊天|和我聊天){1,5}(?:的时候|时)?(?:再|稍微|更)?"
+                        r"(?:温柔|俏皮|活泼|高冷|毒舌|安静|柔和|可爱|话少)(?:一?点儿?|一些|些)", incoming):
+            tone = next(name for name in _STYLE_ALIASES if name in incoming)
+            return self._save_tone(tone)
+        if re.fullmatch(r"(?:把)?(?:你的?)?(?:性格|语气|人设|口吻)(?:换回|改回|恢复成?|重置为?)(?:默认|原来|以前)(?:的|那样)?", incoming):
+            return self._save_tone(None)
         if cmd := _STYLE_COMMAND.fullmatch(incoming):
             value = cmd.group(1).rstrip("。！.!")
             if value in {"默认", "原来"}:
@@ -616,6 +613,84 @@ class Service:
         due = datetime.fromtimestamp(watch["next_check_at"], self.zone).strftime("%m 月 %d 日 %H:%M")
         return f"Codex 重置提醒每隔 {watch['interval_hours']} 小时检查一次，下次约 {due}。"
 
+    def _switch(self, kind: str) -> str:
+        if kind.startswith("proactive_"):
+            return self._set_proactive(kind.endswith("_on"))
+        key, _, _, enabled = _CONTROL[kind]
+        label = {"sharing": "自动分享", "comments": "B 站评论", "mentions": "评论提及"}[key]
+        if enabled and not self._allowed(key):
+            return f"{label}需要先在本机授权，当前未开启。"
+        if enabled and key == "mentions" and not self._enabled("comments"):
+            return "B 站评论还关着，暂时不能在评论里 @ 你。"
+        self.store.set(key, enabled)
+        return f"{label}已{'开启' if enabled else '关闭'}。"
+
+    def _topic(self, kind: str, topic: str) -> str:
+        topics = self.store.get("topics", [])
+        remaining = [t for t in topics if t.casefold() != topic.casefold()]
+        self.follow_up = FollowUp.start("topics")
+        if kind == "topic_remove":
+            if len(remaining) == len(topics):
+                return f"「{topic}」原本就不在优先分享里。"
+            self.store.set("topics", remaining)
+            return f"已经取消「{topic}」的优先分享。"
+        if len(topics) == len(remaining):
+            if len(topics) >= 8:
+                return "已经有八个优先题材，可以先取消一个。"
+            topics.append(topic)
+            self.store.set("topics", topics)
+        return f"记下「{topic}」了，现在会优先留意{'、'.join(topics)}。"
+
+    def _daily_news(self, requested: str) -> str:
+        now = datetime.now(self.zone)
+        first = now.date() if requested > now.strftime("%H:%M") else now.date() + timedelta(days=1)
+        self.store.set("news", {"time": requested, "first": first.isoformat()})
+        self._news_retry = 0.0
+        self.follow_up = FollowUp.start("news")
+        return f"定好了，每天 {requested}（{self.zone_name}）整理新闻表发给你。"
+
+    async def _setting_reply(self, intent: Intent) -> str:
+        kind, value = intent.kind, intent.value
+        if kind in {"model_status", "refresh_model"}:
+            if self.router:
+                if kind == "refresh_model":
+                    await self.router.refresh(force=True)
+                return self.router.describe()
+            return "当前没有可查询的自动选模状态。"
+        if kind == "status":
+            return self.describe_settings()
+        if kind == "dismiss":
+            return "好，原来的设置没动。"
+        if kind in {"news_time", "reset_time"}:
+            self.follow_up = FollowUp.start(kind)
+            return "每天几点把新闻表发给你？" if kind == "news_time" else "隔几个小时查一次 Codex 重置消息？"
+        if kind == "news_daily":
+            return self._daily_news(value)
+        if kind == "news_cancel":
+            self.store.set("news", None)
+            return "已经取消每日新闻表。"
+        if kind == "news_status":
+            news = self.store.get("news")
+            return f"每天 {news['time']} 发新闻表（{self.zone_name}）。" if news else "还没有安排每日新闻表。"
+        if kind == "news_now":
+            return "新闻表发你了。" if await self.send_news(on_request=True) else "刚才没取到能确认的近期新闻。"
+        if kind == "reset_status":
+            return self._reset_watch_status()
+        if kind == "reset_cancel":
+            self.store.set(_RESET_WATCH, None)
+            return "好，我停掉 Codex 重置提醒了。"
+        if kind == "reset_interval":
+            hours = int(value)
+            if not 1 <= hours <= 168:
+                self.follow_up = FollowUp.start("reset_time")
+                return "Codex 重置检查可以设为每隔 1 到 168 个小时。"
+            self.configure_reset_watch(hours)
+            self.follow_up = FollowUp.start("reset")
+            return f"我每隔 {hours} 小时查一次 codex-reset.com，有新的重置消息就发你 QQ。"
+        if kind in _CONTROL or kind in {"proactive_on", "proactive_off"}:
+            return self._switch(kind)
+        return ""
+
     def apply_change(self, item: object, incoming: str) -> str:
         if not isinstance(item, dict):
             return ""
@@ -627,27 +702,22 @@ class Service:
         value = item.get("value")
         if not isinstance(kind, str):
             return ""
+        if kind != "settings_status" and not whole_request(incoming, evidence):
+            return ""
         if kind in {"topic_add", "topic_remove"}:
             topic = public_topic(value)
             target_rule = _PREFER if kind == "topic_add" else _STOP
             if (not topic or topic.casefold() not in evidence.casefold() or not target_rule.search(evidence)
-                    or (kind == "topic_add" and _STOP.search(evidence))):
+                    or not re.search(r"分享|推荐|多发|推送|推点|优先|偏好|留意|发点|题材|少发|多找", evidence)
+                    or (kind == "topic_add" and (_STOP.search(incoming) or re.search(r"别(?!的)|不再|不要|不必|不许", incoming)))):
                 return ""
-            topics = self.store.get("topics", [])
-            other_topics = [entry for entry in topics if entry.casefold() != topic.casefold()]
-            if kind == "topic_remove":
-                self.store.set("topics", other_topics)
-                return f"已经取消「{topic}」的优先分享。"
-            if len(topics) == len(other_topics):
-                if len(topics) >= 8:
-                    return "已经有八个优先题材，可以先取消一个。"
-                topics.append(topic)
-                self.store.set("topics", topics)
-            return f"记下「{topic}」了，现在会优先留意{'、'.join(topics)}。"
+            return self._topic(kind, topic)
         if kind == "personality":
             tone = source_text(value, 180)
             if (not tone or tone not in evidence or not _TONE.search(evidence)
-                    or not re.search(r"设置|改|调|换|希望|以后|今后|一点|些|更", evidence)):
+                    or not re.search(r"设置|改|调|换|希望|以后|今后|一点|些|更", evidence)
+                    or re.search(r"(?:别|不要|不用|不许|不要再)(?:再|那么|这么|太|用|说话|语气|变得|这么说)*"
+                                 + re.escape(tone), evidence)):
                 return ""
             if re.search(r"恢复|重置", evidence) and re.search(r"默认|原来", evidence):
                 return self._save_tone(None)
@@ -657,27 +727,25 @@ class Service:
         if kind in {"proactive_on", "proactive_off"} and _CHAT_SUBJECT.search(evidence):
             if kind == "proactive_off" and _STOP.search(evidence):
                 return self._set_proactive(False)
-            if kind == "proactive_on" and _START.search(evidence) and not _STOP.search(evidence):
+            if kind == "proactive_on" and _START.search(evidence) and not _STOP.search(incoming):
                 return self._set_proactive(True)
         if kind in _CONTROL:
             key, subject_pattern, request_pattern, enabled = _CONTROL[kind]
             if not subject_pattern.search(evidence) or not request_pattern.search(evidence):
                 return ""
-            if enabled and (not self._allowed(key) or _STOP.search(evidence)):
-                return "这项功能需要先在本机配置里授权，当前未开启。" if not self._allowed(key) else ""
-            self.store.set(key, enabled)
-            label = {"sharing": "自动分享", "comments": "B 站评论", "mentions": "评论提及"}[key]
-            return f"{label}已{'开启' if enabled else '关闭'}。"
-        if kind == "news_daily" and _NEWS.search(evidence) and re.search(r"每天|每日|天天", evidence):
+            if enabled and (_STOP.search(incoming) or re.search(r"不允许|不可以|别|不再|不必|禁止", incoming)):
+                return ""
+            return self._switch(kind)
+        if (kind == "news_daily" and _NEWS.search(evidence) and re.search(r"每天|每日|天天", evidence)
+                and re.search(r"发|推送|给我|订阅|整理|汇总|安排|定时|设置", evidence)
+                and not re.search(r"不要|不用|别|不想|不必|取消|暂停", incoming)):
             requested = daily_time(value)
             if requested and mentioned_time(evidence, requested):
-                now = datetime.now(self.zone)
-                first = now.date() if requested > now.strftime("%H:%M") else now.date() + timedelta(days=1)
-                self.store.set("news", {"time": requested, "first": first.isoformat()})
-                self._news_retry = 0.0
-                return f"定好了，每天 {requested}（{self.zone_name}）整理新闻表发给你。"
+                return self._daily_news(requested)
+            self.follow_up = FollowUp.start("news_time")
             return "你想每天几点收新闻表？"
-        if kind == "news_cancel" and _NEWS.search(evidence) and _STOP.search(evidence):
+        if (kind == "news_cancel" and _NEWS.search(evidence) and _STOP.search(evidence)
+                and not re.search(r"今天|这一次|这次|今晚|明天|暂时别", evidence)):
             self.store.set("news", None)
             return "已经取消每日新闻表。"
         if kind == "settings_status" and re.search(r"偏好|设置|新闻表|开了|排了|开关|定时", evidence):
@@ -761,27 +829,39 @@ class Service:
         async with self._chat:
             self.display.write("thinking", "正在想怎么回这条 QQ 消息")
             try:
-                if await self.profiles.handle(event, model=self.model):
-                    if self.profiles.note:
-                        self.journal.record("qq", "local_request", self.profiles.note)
+                previous, self.follow_up = self.follow_up, None
+                active = fresh(event)
+                if not active and re.search(
+                        r"头像|昵称|改名|人设|记住|提醒|记忆|收藏|专注|定时|以后|开启|关闭|取消|每[天周日隔]", incoming):
+                    self.profiles.end_topic()
+                    self.reminders.follow_up = self.memories.last = None
+                    await self.qq.send("这条带有引用或附件，或者已经过时，我没改设置。请单独发一句文字。")
                     return
-                command = re.sub(r"\s+", "", incoming).strip("。！!?？")
-                if self.router and command in {
-                    "模型状态", "当前模型", "你现在用的是什么模型", "你用的什么模型", "查看模型",
-                    "检查模型更新", "检测模型更新", "刷新模型列表",
-                }:
-                    if command in {"检查模型更新", "检测模型更新", "刷新模型列表"}:
-                        await self.router.refresh(force=True)
-                    await self.qq.send(self.router.describe())
-                    return
-                memory_action = self.memories.handle(incoming)
-                private_action = memory_action or self.reminders.handle(incoming)
+                # Private command bodies can themselves contain action words. Keep
+                # them out of the profile parser, model, and ordinary chat history.
+                memory_action = self.memories.handle(incoming) if active else ""
+                if memory_action:
+                    self.reminders.follow_up = None
+                private_action = memory_action or (self.reminders.handle(incoming) if active else "")
                 if private_action:
+                    self.profiles.end_topic()
                     await self.qq.send(private_action)
                     subject = "记忆卡" if memory_action else "提醒"
                     self.journal.record("qq", "local_request", f"刚才处理了私人{subject}请求，内容只在本机，不能猜测详情。")
                     return
-                direct = self.desk.handle(incoming) or self._direct_setting(incoming)
+                if active and await self.profiles.handle(event, model=self.model):
+                    if self.profiles.note:
+                        self.journal.record("qq", "local_request", self.profiles.note)
+                    return
+                if not active:
+                    self.profiles.end_topic()
+                    self.reminders.follow_up = self.memories.last = None
+                intents = local_settings(incoming, previous, news=bool(self.store.get("news")),
+                                         watching=bool(self.store.get(_RESET_WATCH))) if active else []
+                direct = " ".join([await self._setting_reply(intent) for intent in intents])
+                if not direct and active:
+                    direct = self.desk.handle(incoming) or self._direct_setting(incoming)
+                topics = topic_hints(incoming, previous) if active and not direct else []
                 if incoming.strip("。！!?？") in {"你会什么", "你能做什么", "功能菜单", "/帮助"}:
                     direct = ("发我 B 站链接可以一起看，查梗也可以继续问「第二条讲什么」「对比第一条和第二条」。\n"
                               "想留着就说「收藏这条」，找回时说「我的收藏夹」。\n"
@@ -800,31 +880,67 @@ class Service:
                     direct_lookup = numbered or _direct_bili_search(incoming) or _direct_bili_read(
                         incoming, self.store.get("last_work") or self.store.get("last_seen_work")
                     )
+                if not direct and not direct_lookup and not topics and re.fullmatch(
+                        r"(?:请|把|帮我|给我|你|刚刚|刚才|之前|上次|发的|分享的|推荐的|的|那个|那条|这条|这个|视频|作品|再|发我|发一下|补发){0,12}"
+                        r"(?:原视频链接|原链接|链接|地址|原片|网址|BV号)(?:再|呢|在哪|在哪儿|发给我|发我|给我|发一下|来一个|一下){0,4}",
+                        simple_request(incoming), re.I):
+                    direct_lookup = {"kind": "recall", "evidence": incoming}
                 delivery, feeling = turn_delivery(incoming, self.store.get("conversation_feeling"), last_user_at, arrived)
                 messages = [] if direct else self._private_chat_context(incoming)
                 system = (f"{self._preferred_style()}\n这轮的说话节奏：{delivery}\n"
                           f"当前实际设置：{self.describe_settings()}\n{_CHAT_JSON}")
-                answer = {} if direct or direct_lookup else await self.model.json(system, messages)
+                try:
+                    local_only = direct or direct_lookup or len(topics) > 1 or (topics and previous and previous.kind == "topics")
+                    answer = {} if local_only else await self.model.json(system, messages)
+                except ProviderError:
+                    if not topics:
+                        raise
+                    answer = {}
                 proposed = answer.get("changes")
                 confirmations = [direct] if direct else []
-                if isinstance(proposed, list):
+                if topics:
+                    # Prefer a narrower, grounded subject for conversational wording.
+                    # An unrelated proposal cannot alter the user's switch or account.
+                    for hint in topics:
+                        accepted = ""
+                        for change in proposed[:5] if isinstance(proposed, list) else ():
+                            if not isinstance(change, dict) or change.get("kind") != hint.kind:
+                                continue
+                            topic = public_topic(change.get("value"))
+                            if topic and topic in hint.value and (hint.kind == "topic_add" or topic == hint.value):
+                                accepted = self.apply_change(change, incoming)
+                                if accepted:
+                                    break
+                        confirmations.append(accepted or self._topic(hint.kind, hint.value))
+                elif active and isinstance(proposed, list):
                     for change in proposed[:5]:
                         if isinstance(change, dict) and change.get("kind") == "news_now":
                             evidence = change.get("evidence")
-                            if (isinstance(evidence, str) and evidence in incoming and _NEWS.search(evidence)
-                                    and re.search(r"现在|马上|立刻|今天", evidence)):
-                                sent = await self.send_news(on_request=True)
-                                confirmations.append("新闻表发你了。" if sent else "刚才没取到能确认的近期新闻。")
+                            if (whole_request(incoming, evidence)
+                                    and _NEWS.search(evidence) and re.search(r"现在|马上|立刻|今天", evidence)
+                                    and not re.search(r"别|不要|不用|不需要", incoming)):
+                                confirmations.append(await self._setting_reply(Intent("news_now")))
+                                break
                         elif result := self.apply_change(change, incoming):
                             confirmations.append(result)
-                lookup = direct_lookup or answer.get("lookup")
-                if not direct and not lookup and _DESKTOP_REFERENCE.search(incoming) and re.search(r"链接|哪条|什么视频", incoming):
+                if active and not confirmations and (alias := read_only_alias(answer.get("query"), incoming)):
+                    if alias in {"模型状态", "设置"}:
+                        confirmations.append(await self._setting_reply(
+                            Intent("model_status" if alias == "模型状态" else "status")))
+                    elif result := self.desk.handle(alias):
+                        confirmations.append(result)
+                lookup = direct_lookup or (answer.get("lookup") if not confirmations else None)
+                if not confirmations and not lookup and _DESKTOP_REFERENCE.search(incoming) and re.search(r"链接|哪条|什么视频", incoming):
                     lookup = {"kind": "recall", "evidence": incoming}
+                if re.search(r"(?:不要|先别|别|不用|别再|无需|不必)(?:给我|帮我|去|再|上B站){0,3}(?:看|发|搜|找|推|查|分享|打开|读)", incoming):
+                    lookup = None
                 references = []
                 looked_up, work = await self._requested_work(lookup, incoming, references)
                 if looked_up:
                     confirmations.append(looked_up)
                 reply = " ".join(dict.fromkeys(confirmations))
+                if not reply:
+                    reply = unconfirmed_claim(incoming, answer.get("reply"))
                 if not reply and isinstance(proposed, list) and proposed:
                     reply = "这次没改动设置。你可以把要改的内容再说具体一点。"
                 conversational = not reply
@@ -866,13 +982,13 @@ class Service:
                         or kind == "find" and _BILI_MEME_QUESTION.fullmatch(evidence)
                         or numbered
                         or _FOLLOWUP.search(evidence)
-                        or re.search(r"搜|查|找|推荐|看|说|发|给我|分享|讲|总结|内容|链接|视频", evidence))):
+                        or re.search(r"搜|查|找|推荐|看|说|发|给我|分享|讲|总结|内容|链接|视频|网址|原片|地址|BV号", evidence, re.I))):
             return "", None
         last = verified_work(self.store.get("last_work"))
         recently_seen = verified_work(self.store.get("last_seen_work"))
         if kind == "recall":
             if numbered and (selected := self.videos.get(value)):
-                return f"《{selected['title']}》\n{selected['url']}", None
+                return f"《{selected['title']}》\n{selected['url']}", selected
             if _DESKTOP_REFERENCE.search(incoming) or not last:
                 last = recently_seen or last
             text = f"{last['title']}\n{last['url']}" if last else "还没有一条已经确认送达的 B 站作品。"

@@ -57,7 +57,7 @@ _TOPIC = re.compile(r"[\u3400-\u9fffA-Za-z0-9·+ \-]{2,28}$")
 _CHINESE_DIGITS = "零一二三四五六七八九"
 _HOUR = r"(?:[01]?[0-9]|2[0-3]|二十[一二三]?|十[一二三四五六七八九]?|[零一二三四五六七八九两])"
 _MINUTE = r"(?:[0-5]?[0-9]|[一二三四五]?十[一二三四五六七八九]?|[零一二三四五六七八九])"
-_CLOCK = re.compile(rf"(?<![0-9])({_HOUR})(?:\s*[:：]([0-5][0-9])|\s*点(?:(半)|\s*({_MINUTE})分?)?)(?![0-9])")
+_CLOCK = re.compile(rf"(?<![0-9零一二三四五六七八九十两])({_HOUR})(?:\s*[:：]([0-5][0-9])|\s*点(?:(半|一刻|三刻)|\s*({_MINUTE})分?|整)?)(?![0-9零一二三四五六七八九十两刻])")
 
 
 def public_topic(value: object) -> str | None:
@@ -133,7 +133,8 @@ def daily_time(value: object) -> str | None:
     if not isinstance(value, str) or not (match := _CLOCK.fullmatch(value.strip())):
         return None
     hour, minute, half, chinese_minute = match.groups()
-    return f"{_clock_number(hour):02d}:{_clock_number(minute or chinese_minute or ('30' if half else '0')):02d}"
+    special = {"一刻": "15", "半": "30", "三刻": "45"}
+    return f"{_clock_number(hour):02d}:{_clock_number(minute or chinese_minute or special.get(half, '0')):02d}"
 
 
 def _clock_number(value: str) -> int:
@@ -146,7 +147,8 @@ def _clock_number(value: str) -> int:
             + (_CHINESE_DIGITS.index(last) if last else 0))
 
 
-def mentioned_time(evidence: str, time: str) -> bool:
+def mentioned_clocks(evidence: str) -> list[str]:
+    clocks = []
     for match in _CLOCK.finditer(evidence):
         original = daily_time(match.group())
         prefix = evidence[max(0, match.start() - 5):match.start()].strip()
@@ -154,13 +156,16 @@ def mentioned_time(evidence: str, time: str) -> bool:
             continue
         original_hour = int(original[:2])
         evening = any(prefix.endswith(word) for word in ("下午", "傍晚", "晚上", "晚"))
-        if evening and original_hour < 12:
+        if (evening and original_hour < 12) or (prefix.endswith("中午") and original_hour < 6):
             original = f"{original_hour + 12:02d}{original[2:]}"
         elif original_hour == 12 and prefix.endswith(("晚上", "晚")):
             original = "00" + original[2:]
-        if time == original:
-            return True
-    return False
+        clocks.append(original)
+    return clocks
+
+
+def mentioned_time(evidence: str, time: str) -> bool:
+    return time in mentioned_clocks(evidence)
 
 
 def _secure_url(value: object) -> bool:

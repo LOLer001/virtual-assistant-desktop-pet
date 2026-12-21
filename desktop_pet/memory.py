@@ -8,6 +8,7 @@ import sqlite3
 import time
 import unicodedata
 
+from .command_language import FollowUp, guarded, number, simple_request, text_of
 from .workflows import private_input, safe_public_line
 
 
@@ -18,7 +19,12 @@ _LIST = re.compile(
     r"(?:\s*第?([0-9]{1,6})页)?|(?:你)?(?:都)?(?:记住了|记得)(?:关于我|我)?(?:些什么|什么|哪些事|哪些事情)"
 )
 _ADD = re.compile(r"(?:(?:请你?|你|麻烦你?|帮我)\s*){0,3}(?:记住|记下|记一下|记一笔)\s*[:：，,]?\s*(.+)", re.S)
-_NUMBER = r"(?:第\s*)?#?([1-9][0-9]{0,14})\s*(?:条)?"
+_NUMBER = r"(?:第\s*)?#?([1-9][0-9]{0,14}|[一二两三四五六七八九十]{1,3})\s*(?:条|号)?"
+_CORRECT = re.compile(r"(?:把)?(?:刚才|刚刚|这|那)(?:记的|保存的|的)?(?:那一?|这)?条(?:记忆卡?)?(?:改成|改为|改一下[,，:]?|换成|更新为)(.+)")
+_NOTE = re.compile(r"(?:把)?(?P<fact>我.{2,159}?)[,， ]*(?:这件事|这点|这条)?(?:你)?(?:给我|帮我)?(?:记一下|记住|记下来|记在心里|存进记忆卡)")
+def _id(match: re.Match) -> int:
+    value = match[1] or match[2]
+    return int(value) if value.isdecimal() else number(value)
 _CARD_ID = rf"(?:记忆(?:卡)?\s*{_NUMBER}|{_NUMBER}\s*记忆(?:卡)?)"
 _FORGET = re.compile(rf"(?:请|帮我)?(?:忘掉|忘记|删除|删掉)\s*{_CARD_ID}")
 _EDIT = re.compile(rf"(?:请|帮我)?(?:把|将)?\s*{_CARD_ID}\s*(?:改成|改为|换成|更新为)\s*(.+)", re.S)
@@ -63,6 +69,7 @@ class MemoryBook:
 
     def __init__(self, db: sqlite3.Connection) -> None:
         self.db = db
+        self.last: FollowUp | None = None
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS memory_card ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL UNIQUE, created_at REAL NOT NULL)"
@@ -95,6 +102,7 @@ class MemoryBook:
             if not inserted.rowcount:
                 key = self.db.execute("SELECT id FROM memory_card WHERE text=?", (text,)).fetchone()[0]
                 return f"未保存重复内容，第 {key} 条已经记过啦。"
+        self.last = FollowUp.start("memory", str(inserted.lastrowid))
         return f"记下了，放在第 {inserted.lastrowid} 条记忆里。"
 
     def edit(self, id: int, text: str) -> str:
@@ -106,6 +114,7 @@ class MemoryBook:
             changed = self.db.execute("UPDATE OR IGNORE memory_card SET text=? WHERE id=?", (text.strip(), id))
             if not changed.rowcount:
                 return "未保存，请检查记忆编号和是否与其他记忆重复。"
+        self.last = FollowUp.start("memory", str(id))
         return f"改好了，第 {id} 条记忆已经更新。"
 
     def forget(self, id: int) -> bool:
@@ -127,17 +136,27 @@ class MemoryBook:
         return "\n".join(lines)
 
     def handle(self, incoming: str) -> str:
-        message = incoming.strip().rstrip("。！!？?")
+        previous, self.last = self.last, None
+        raw = text_of(incoming)
+        message = simple_request(raw)
         if match := _LIST.fullmatch(message):
             return self._list(int(match[1] or 1))
-        if incoming.rstrip().endswith(("?", "？")):
+        if re.fullmatch(r"(?:你|你对我|关于我|我)?(?:现在|之前|还|都)*(?:记住|记下|记得|存了)了?(?:我|我的|关于我)?(?:哪些|什么|些啥|啥)(?:事情|事|内容|偏好|记忆)?", message):
+            return self._list(1)
+        if raw.endswith("?") or message.endswith(("吗", "么", "嘛")):
+            return ""
+        if guarded(incoming):
+            if match := _ADD.fullmatch(message):
+                return self.validate(match[1].strip()) or ""
             return ""
         if match := _FORGET.fullmatch(message):
-            key = int(match[1] or match[2])
+            key = _id(match)
             return f"已经删掉第 {key} 条记忆。" if self.forget(key) else "没找到这条记忆。"
         if match := _EDIT.fullmatch(message):
-            return self.edit(int(match[1] or match[2]), match[3])
-        if match := _ADD.fullmatch(message):
+            return self.edit(_id(match), match[3])
+        if previous and previous.active() and (match := _CORRECT.fullmatch(message)):
+            return self.edit(int(previous.value), match[1].strip())
+        if match := _ADD.fullmatch(message) or _NOTE.fullmatch(message):
             fact = match[1].strip()
             if fact.endswith(("吗", "么", "没")) or fact in {"了", "我", "这件事", "这条"}:
                 return ""

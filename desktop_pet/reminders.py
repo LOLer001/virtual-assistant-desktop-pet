@@ -4,27 +4,35 @@ from datetime import datetime, timedelta
 import re
 import sqlite3
 import time
-import unicodedata
 from zoneinfo import ZoneInfo
 
+from .command_language import FollowUp, guarded, minutes, number, simple_request
 from .connectors import ConnectorError, DeliveryUncertain
-from .workflows import _clock_number, daily_time, private_input
+from .workflows import daily_time, private_input
 
 
 _DAYS = "一二三四五六日"
 _LIST = re.compile(r"(?:请|帮我)?(?:看看|查一下|查看|查询|列出)?(?:我的)?提醒(?:列表|清单|有哪些|有什么)?")
 _CANCEL = re.compile(r"(?:请|帮我)?(?:取消|删除|删掉|关掉)提醒(?:编号)?\s*#?\s*([1-9][0-9]{0,16})(?:号)?")
 _NUMBER = r"(?:[0-9]{1,5}|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])"
-_DURATION = rf"(?:(?:{_NUMBER}个?)?半个?小时|{_NUMBER}(?:个?小时|分钟|分|天))"
-_DELAY = rf"(?:{_DURATION}之?后|再?过{_DURATION}(?:之?后)?)"
+_DURATION = rf"(?:(?:{_NUMBER}个?)?半个?(?:小时|钟头)|{_NUMBER}个?(?:小时|钟头)(?:{_NUMBER}分(?:钟)?)?|{_NUMBER}(?:分钟|分|天|刻钟))"
+_DELAY = rf"(?:{_DURATION}[之以]?后|再?过{_DURATION}(?:[之以]?后)?)"
 _DAY = r"(?:今天|明天|后天|今|明|后|每天|每日|(?:每个?)?工作日|(?:每|下)?(?:周|星期)[一二三四五六日天])"
 _PERIOD = r"(?:凌晨|早上|上午|中午|下午|傍晚|晚上|早|晚)"
-_HOUR_MINUTE = r"[0-9零一二三四五六七八九十两]{1,3}(?::[0-9]{2}|点(?:半|[0-9零一二三四五六七八九十]{1,3}分?)?)"
+_HOUR_MINUTE = r"[0-9零一二三四五六七八九十两]{1,3}(?::[0-9]{2}|点(?:半|一刻|三刻|整|[0-9零一二三四五六七八九十]{1,3}分?)?)"
 _WALL_TIME = re.compile(rf"(?P<day>{_DAY})?(?P<period>{_PERIOD})?(?P<clock>{_HOUR_MINUTE})")
 _WHEN = rf"(?:{_DELAY}|{_WALL_TIME.pattern})"
-_PREFIX = r"(?:(?:大肥鱼|鱼鱼|白龙娘)[, ]*)?(?:麻烦你?|请你?|帮我|你)?\s*"
-_BEFORE = re.compile(rf"{_PREFIX}在?(?P<when>.{{1,30}}?)[ ,]*(?:记得)?提醒我\s*[:,]?\s*(?P<text>.*)")
-_AFTER = re.compile(rf"{_PREFIX}(?:提醒我|设置提醒|设个提醒)\s*[:,]?\s*在?(?P<when>{_WHEN})[ ,:]*(?P<text>.*)")
+_PREFIX = r"(?:(?:大肥鱼|鱼鱼|白龙娘|白龙)[, ]*)?(?:(?:麻烦你?|请你?|帮我|你|记得|记住|记着|到时候)[ ,]*){0,4}"
+_CUE = r"(?:提醒(?:我一下|一下我|我一声|我)|喊我(?:一声|一下)?|叫我一声|通知我)"
+_ADJUST = re.compile(rf"(?:那|还是|不对,?|算了,?)?(?:把)?(?:(?:刚才|上面|这|那)(?:的|条|个)?(?:提醒)?)?"
+                     rf"(?:改到|改成|改为|挪到|调整到|换到|推迟到|提前到)({_WHEN})")
+_ID = rf"(?:第\s*)?#?\s*({_NUMBER})\s*(?:号|条|个)?"
+_BY_ID = re.compile(rf"(?:把|将)?(?:提醒\s*{_ID}|{_ID}提醒)(?:的时间)?(?:改到|改成|改为|挪到|调整到|推迟到)\s*({_WHEN})")
+_DROP = re.compile(rf"(?:把|将)?(?:取消|删除|删掉|关掉)(?:提醒\s*{_ID}|{_ID}提醒)")
+_BEFORE = re.compile(rf"{_PREFIX}在?(?P<when>.{{1,30}}?)[ ,]*(?:记得)?(?:{_CUE}|叫我)\s*[:,]?\s*(?P<text>.*)")
+_AFTER = re.compile(rf"{_PREFIX}(?:{_CUE}|设(?:置)?(?:一?个)?提醒)\s*[:,]?\s*在?(?P<when>{_WHEN})[ ,:]*(?P<text>.*)")
+_TRAILING = re.compile(rf"{_PREFIX}{_CUE}\s*(?P<text>.+?)[, ]*(?:时间(?:是|定在)?|定在)?(?P<when>{_WHEN})")
+_MISSING_TIME = re.compile(rf"{_PREFIX}{_CUE}\s*[:,]?\s*(.+)")
 _CREDENTIAL = re.compile(r"(?<![a-z0-9])(?:sk|rk|pk)[_-][a-z0-9_-]{8,}|[a-z]+://[^/\s]+@|\[已隐藏\]", re.I)
 _HELP = "告诉我具体时间和内容吧，比如「20分钟后提醒我喝水」或「每周一上午9点提醒我开会」。"
 
@@ -41,12 +49,8 @@ def _next_day(start: datetime, repeat: str) -> datetime:
 def _schedule(when: str, now: datetime) -> tuple[float, str] | None:
     when = re.sub(r"\s+", "", when)
     if re.fullmatch(_DELAY, when):
-        number = re.search(_NUMBER, when)
-        units = _clock_number(number[0]) if number else 0
-        minutes = units * (1440 if "天" in when else 60 if "小时" in when else 1)
-        if "半" in when:
-            minutes += 30
-        return (now.timestamp() + minutes * 60, "一次") if minutes else None
+        length = minutes(re.sub(r"^(?:再?过)|[之以]?后$", "", when))
+        return (now.timestamp() + length * 60, "一次") if length else None
 
     match = _WALL_TIME.fullmatch(when)
     if not match or not (clock := daily_time(match["clock"])):
@@ -82,6 +86,7 @@ def _schedule(when: str, now: datetime) -> tuple[float, str] | None:
 class Reminders:
     def __init__(self, db: sqlite3.Connection, zone: ZoneInfo):
         self.db, self.zone = db, zone
+        self.follow_up: FollowUp | None = None
         with self.db:
             self.db.execute("""
                 CREATE TABLE IF NOT EXISTS reminder (
@@ -108,32 +113,98 @@ class Reminders:
         return due.strftime("%m月%d日 %H:%M") if repeat == "一次" else f"{repeat} {due:%H:%M}"
 
     def handle(self, incoming: str) -> str:
-        """Leave unrelated conversation and commands for the other service handlers."""
-        message = unicodedata.normalize("NFKC", incoming).strip().rstrip("。！？!?.")
-        if match := _CANCEL.fullmatch(message):
-            rid = int(match[1])
-            return f"已取消提醒 #{rid}。" if self.cancel(rid) else f"没有找到提醒 #{rid}。"
-        if _LIST.fullmatch(message) or message in {"有哪些提醒", "你有什么提醒", "我有哪些提醒"}:
+        """A follow-up can fill or correct exactly one immediately preceding reminder."""
+        previous, self.follow_up = self.follow_up, None
+        message = simple_request(incoming)
+        if (_LIST.fullmatch(message) or re.fullmatch(
+                r"(?:现在|我|你|我现在|目前)?(?:还有|都有哪些|有哪些|有什么|还有哪些|有啥|都有什么)(?:没到的|待办)?提醒"
+                r"|(?:把)?(?:我的)?提醒(?:都)?(?:列出来|发给我|给我看看|列一下)", message)):
             rows = self.upcoming()
             if not rows:
                 return "现在没有待办提醒。"
             return "\n".join(f"#{r['id']}  {self._label(r['due_at'], r['repeat'])}  {r['text']}" for r in rows)
+        if guarded(incoming):
+            return ""
+        if match := _CANCEL.fullmatch(message):
+            return self._cancel_reply(int(match[1]))
+        if match := _DROP.fullmatch(message):
+            return self._cancel_reply(number(match[1] or match[2]))
+        if match := _BY_ID.fullmatch(message):
+            return self._move(number(match[1] or match[2]), match[3])
+        if previous and previous.active():
+            if message in {"算了", "取消", "不用了", "不设了", "先不设了"} and previous.kind != "saved":
+                return "好，没有新建提醒。"
+            if previous.kind == "saved":
+                if match := _ADJUST.fullmatch(message):
+                    return self._move(int(previous.value), match[1])
+                if re.fullmatch(r"(?:取消|删掉|删除)(?=刚才|刚刚|上面|这|那)(?:刚才|刚刚|上面)?(?:的|这|那)?(?:一?条|一个|个)?提醒"
+                                r"|(?:取消|删掉|删除)(?:刚才|刚刚|上面)?(?:这|那)一?条", message):
+                    return self._cancel_reply(int(previous.value))
+            if previous.kind == "when":
+                when = re.sub(r"^(?:就|定在|改到|那就|时间是)", "", message).replace(" ", "")
+                if re.fullmatch(_WHEN, when):
+                    return self._save(when, previous.value)
+            if previous.kind == "what" and re.fullmatch(r"(?:提醒我|就|内容是).{1,150}", message):
+                return self._save(previous.value, re.sub(r"^(?:提醒我|就|内容是)", "", message))
         return self.create(message)
 
+    def _cancel_reply(self, rid: int) -> str:
+        return f"已取消提醒 #{rid}。" if self.cancel(rid) else f"没有找到提醒 #{rid}。"
+
+    def _move(self, rid: int, when: str) -> str:
+        row = self.db.execute("SELECT due_at, recurrence FROM reminder WHERE id=? AND due_at IS NOT NULL",
+                              (rid,)).fetchone()
+        if not row:
+            return f"没有找到提醒 #{rid}。"
+        now = datetime.fromtimestamp(time.time(), self.zone)
+        clock = _WALL_TIME.fullmatch(when)
+        updated = _schedule(when, now)
+        if not updated:
+            return "这个时间没认准，原提醒没动。"
+        due, repeat = updated
+        if clock and not clock["day"]:
+            # A time-only correction keeps the previous date or recurrence.
+            old = datetime.fromtimestamp(row[0], self.zone)
+            chosen = datetime.fromtimestamp(due, self.zone)
+            due = old.replace(hour=chosen.hour, minute=chosen.minute).timestamp()
+            repeat = row[1]
+            if due <= now.timestamp():
+                if repeat == "一次":
+                    return "那个时间已经过去了，原提醒没动。"
+                due = _schedule(repeat + when, now)[0]
+        with self.db:
+            self.db.execute("UPDATE reminder SET due_at=?,recurrence=?,retry_at=0 WHERE id=?", (due, repeat, rid))
+        self.follow_up = FollowUp.start("saved", str(rid))
+        return f"提醒 #{rid} 改到{self._label(due, repeat)}了。"
+
     def create(self, incoming: str) -> str:
-        message = unicodedata.normalize("NFKC", incoming).strip().rstrip("。！？!?.")
-        message = re.sub(r"^(?:每)?周一[到至]周?五", "工作日", message)
-        match = _AFTER.fullmatch(message) or _BEFORE.fullmatch(message)
-        if not match:
+        if guarded(incoming):
             return ""
-        schedule = _schedule(match["when"], datetime.fromtimestamp(time.time(), self.zone))
+        message = simple_request(incoming)
+        message = re.sub(r"^(?:每)?周一[到至]周?五", "工作日", message)
+        message = re.sub(r"^明儿(?:个)?", "明天", message)
+        message = re.sub(r"^每早", "每天早上", message)
+        message = re.sub(r"^每晚", "每天晚上", message)
+        match = _AFTER.fullmatch(message) or _BEFORE.fullmatch(message) or _TRAILING.fullmatch(message)
+        if not match:
+            if (pending := _MISSING_TIME.fullmatch(message)) and not re.search(r"时间|几点|有没有|了没", pending[1]):
+                text = pending[1].strip()
+                if len(text) > 150 or private_input(text) != text or _CREDENTIAL.search(text):
+                    return "请去掉敏感信息，再用一句短话告诉我提醒内容。"
+                self.follow_up = FollowUp.start("when", text)
+                return "想让我什么时候提醒你？"
+            return ""
+        return self._save(match["when"], match["text"].strip())
+
+    def _save(self, when: str, text: str) -> str:
+        schedule = _schedule(when, datetime.fromtimestamp(time.time(), self.zone))
         if not schedule:
-            if re.match(r"^(?:[0-9一二三四五六七八九十两半]|今天|明天|今[早晚]|明[早晚]|后天|每[天日周]|工作日)", match["when"]):
+            if re.match(r"^(?:[0-9一二三四五六七八九十两半]|今天|明天|今[早晚]|明[早晚]|后天|每[天日周]|工作日)", when):
                 return _HELP
             return ""
-        text = match["text"].strip()
         if not text:
-            return _HELP
+            self.follow_up = FollowUp.start("what", when)
+            return "到时提醒你什么？直接说「提醒我」加上要做的事就好。"
         if len(text) > 150:
             return "提醒内容请控制在 150 字以内。"
         if private_input(text) != text or _CREDENTIAL.search(text):
@@ -148,6 +219,7 @@ class Reminders:
             )
             rid = self.db.execute("SELECT id FROM reminder WHERE text=? AND due_at=? AND recurrence=?",
                                   (text, due_at, repeat)).fetchone()[0]
+        self.follow_up = FollowUp.start("saved", str(rid))
         return f"记好了，{self._label(due_at, repeat)} 提醒你{text}。编号 #{rid}。"
 
     async def deliver(self, qq) -> str:

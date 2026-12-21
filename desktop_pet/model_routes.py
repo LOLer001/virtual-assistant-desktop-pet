@@ -19,6 +19,7 @@ _STATE = "model-routes.json"
 _DS = re.compile(r"deepseek-(?:v(\d{1,3})(?:\.(\d{1,3}))?-)?(pro|flash|lite)(?:-(latest|\d{4}|\d{8}))?")
 _GPT = re.compile(r"gpt-(\d{1,3})(?:\.(\d{1,3}))?(-astra)?(?:-(\d{4}-\d{2}-\d{2}))?")
 _LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_DS_LEVELS = ("low", "high", "max")
 _EFFORT = {"off": "关闭思考", "minimal": "最低", "low": "低", "medium": "中", "high": "高",
            "xhigh": "超高", "max": "最高", "ultra": "最高", None: "原配置"}
 _BASELINE = {"deepseekharness": ("deepseek-v4-pro", "deepseek-flash"), "codex": ("gpt-6.3-astra",)}
@@ -64,18 +65,20 @@ def _deepseek(items: list[dict]) -> Routes:
         capabilities = item.get("input_modalities")
         if isinstance(capabilities, list) and "text" not in capabilities:
             continue
-        if tier == "pro" and _levels(item) and "high" not in _levels(item):
+        advertised = _levels(item)
+        levels = tuple(level for level in _DS_LEVELS if level in advertised) if advertised else _DS_LEVELS
+        if tier == "pro" and not any(level in levels for level in ("high", "max")):
             continue
         versions = (parsed, _DS.fullmatch(display.lower()))
         version = max((int(m[1] or 0), int(m[2] or 0)) for m in versions if m is not None)
         # Stable aliases track patches; use a dated snapshot only without a stable id.
         rank = (tier != "lite", version, parsed[4] in (None, "latest"), parsed[4] or "", mid)
-        choices["pro" if tier == "pro" else "flash"].append((rank, mid, display))
+        choices["pro" if tier == "pro" else "flash"].append((rank, mid, display, levels))
     if not all(choices.values()):
         raise ProviderError("没有同时找到可用的 Pro 和 Flash 系列")
-    _, pro, pro_name = max(choices["pro"])
-    _, flash, flash_name = max(choices["flash"])
-    return Routes(Target(pro, "high", pro_name), Target(flash, "off", flash_name))
+    _, pro, pro_name, levels = max(choices["pro"])
+    _, flash, flash_name, _ = max(choices["flash"])
+    return Routes(Target(pro, levels[-1], pro_name), Target(flash, "off", flash_name), levels)
 
 
 def _codex(items: list[dict]) -> Routes:
@@ -131,7 +134,9 @@ def _validated_cache(host: str, data: dict) -> Routes | None:
         elif host == "deepseekharness":
             p, f = _DS.fullmatch(chat.model), _DS.fullmatch(bg.model)
             if (not p or not f or p[3] != "pro" or f[3] not in {"flash", "lite"}
-                    or chat.effort != "high" or bg.effort != "off"):
+                    or not pair.levels or tuple(v for v in _DS_LEVELS if v in pair.levels) != pair.levels
+                    or chat.effort != pair.levels[-1] or chat.effort not in ("high", "max")
+                    or bg.effort != "off"):
                 return None
         else:
             return None
@@ -202,8 +207,17 @@ class ModelRouter:
                         tested.add(target)
                 return pair, chat, background
             except UnsupportedEffort as error:
-                if self.host != "codex":
-                    raise
+                if self.host == "deepseekharness":
+                    # Only an explicit refusal of the requested chat effort can
+                    # change the candidate. Timeouts must preserve a verified pair.
+                    if error.requested != pair.chat.effort:
+                        raise
+                    levels = tuple(v for v in _DS_LEVELS if v in (error.supported or pair.levels)
+                                   and v in pair.levels and v != error.requested)
+                    if not levels or levels[-1] != "high":
+                        raise
+                    pair = Routes(Target(pair.chat.model, levels[-1], pair.chat.version), pair.background, levels)
+                    continue
                 supported = error.supported or pair.levels
                 levels = [level for level in _LEVELS if level in supported and level != error.requested]
                 if len(levels) < 2:
@@ -261,8 +275,8 @@ class ModelRouter:
     def describe(self) -> str:
         if not self.auto:
             return f"当前固定使用 {self.chat.name}，未启用自动选模。"
-        result = (f"私聊用 {self.chat.name}（{_EFFORT[self.chat.effort]}），"
-                  f"后台用 {self.background.name}（{_EFFORT[self.background.effort]}）。")
+        result = (f"私聊用 {self.chat.name}（{self.chat.effort}，{_EFFORT[self.chat.effort]}），"
+                  f"后台用 {self.background.name}（{self.background.effort}，{_EFFORT[self.background.effort]}）。")
         if not self.checked_at:
             return result + "正在检查模型列表。"
         next_time = datetime.fromtimestamp(self.next_check).strftime("%m月%d日 %H:%M")
