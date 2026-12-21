@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -18,6 +19,7 @@ from .comment_checks import CommentChecks
 from .continuity import CompanionJournal
 from .core import Store, _STYLES
 from .desk import Desk, daily_counts, focus_until, set_focus, set_reset_watch
+from .journal_icon import favicon, watch_window
 from .memory import MemoryBook
 from .overlay import read_status
 from .reminders import Reminders
@@ -26,6 +28,7 @@ from .workflows import PUBLIC_WORK, daily_time, public_topic
 
 
 _ROOT = Path(__file__).resolve().parent
+_log = logging.getLogger(__name__)
 _FILES = {
     "/": ("text/html; charset=utf-8", _ROOT / "panel/index.html"),
     "/journal.css": ("text/css; charset=utf-8", _ROOT / "panel/journal.css"),
@@ -203,6 +206,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host") != self.server.address:
             return self._json({}, 403)
+        if self.path in ("/journal.ico", "/favicon.ico"):
+            return self._write(favicon(self.server.settings["host"]), "image/x-icon")
         if self.path in self.server.files:
             mime, path = self.server.files[self.path]
             return self._write(path.read_bytes(), mime)
@@ -231,7 +236,10 @@ class _Handler(BaseHTTPRequestHandler):
             with closing(Store(self.server.home / "state.sqlite3")) as store:
                 panel = PanelData(self.server.home, self.server.settings, store)
                 if request is None:
-                    return self._json(panel.snapshot(private=self.path == "/api/private"))
+                    result = panel.snapshot(private=self.path == "/api/private")
+                    self._json(result)
+                    self.server.ready = True
+                    return
                 return self._json({"message": panel.change(request)})
         except ValueError as exc:
             return self._json({"error": str(exc) or "请检查输入。"}, 400)
@@ -246,6 +254,7 @@ class PanelServer(ThreadingHTTPServer):
         self.address = f"127.0.0.1:{self.server_port}"
         self.origin = f"http://{self.address}"
         self.key = secrets.token_urlsafe(32)
+        self.ready = False
         pet = PERSONAS[settings["host"]][0]
         self.files = {**_FILES, "/portrait.png": ("image/png", _ROOT / "assets" / f"{pet}.png")}
         self.last_request = time.monotonic()
@@ -261,13 +270,30 @@ def open_panel(home: Path, settings: dict) -> None:
     with PanelServer(home, settings) as server:
         url = f"{server.origin}/#{server.key}"
         edge = Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe"
+        app_icon = None
+        launched = False
         if os.name == "nt" and edge.is_absolute() and edge.is_file():
+            app_icon = watch_window(settings["host"])
             try:
                 subprocess.Popen([str(edge), f"--app={url}", "--window-size=1180,818"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                launched = True
             except OSError:
-                webbrowser.open_new_tab(url)
-        else:
-            webbrowser.open_new_tab(url)
-        while time.monotonic() - server.last_request < 180:
-            server.handle_request()
+                app_icon = None
+        if not launched and not webbrowser.open_new_tab(url):
+            raise RuntimeError("无法打开手记，请检查本机浏览器。")
+        initial = time.monotonic()
+        try:
+            while time.monotonic() - server.last_request < 180:
+                server.timeout = .25 if time.monotonic() - initial < 12 else 2
+                server.handle_request()
+                if app_icon and server.ready:
+                    try:
+                        app_icon.update()
+                    except Exception as exc:
+                        _log.warning("无法应用手记窗口图标 (%s)", type(exc).__name__)
+                        app_icon.close()
+                        app_icon = None
+        finally:
+            if app_icon:
+                app_icon.close()

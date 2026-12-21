@@ -8,13 +8,13 @@ from getpass import getpass
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .launcher import start_child as _child
 from .settings import (
     PERSONAS, PROVIDER_KEYS, apply_secrets, home_for, load_secrets, load_settings,
     qq_token, read_json, save_secrets, write_json,
@@ -60,16 +60,6 @@ def _status(host: str, activity: str, detail: str) -> dict:
         "host": host, "name": name, "pet": pet, "activity": activity, "detail": detail,
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "pid": os.getpid(),
     }
-
-
-def _child(home: Path, host: str, command: str) -> subprocess.Popen:
-    argv = [sys.executable, "-m", "desktop_pet", "--host", host, "--home", str(home), command]
-    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    with (home / f"{command}.log").open("ab") as output:
-        return subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-            creationflags=flags, start_new_session=os.name != "nt",
-        )
 
 
 def _model_configured(home: Path, host: str) -> bool:

@@ -15,6 +15,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -26,12 +27,15 @@ import webbrowser
 
 from . import desktop_screensense
 from .bubble_surface import BUBBLE_INSET, BubbleSurface
+from .launcher import start_child
+from .qq_status import BINDING, LABELS, NEEDS_USER
 
 if TYPE_CHECKING:
     from .desktop_interaction import DesktopNudge
     from .desktop_screensense import WindowTarget
 
 
+_log = logging.getLogger(__name__)
 _ASSETS = Path(__file__).with_name("assets")
 _CLEAR = "#ff01fd"
 _PANEL = "#182132"
@@ -508,11 +512,8 @@ def read_status(home: Path) -> Status:
     else:
         detail = _DETAIL_LABELS.get((activity, detail), detail)
     link_state = _text(state.get("qq_link"), 30)
-    if activity == "offline" and link_state:
-        from .qq_recovery import LABELS
-
-        if link_state in LABELS and link_state != "online":
-            caption, detail = LABELS[link_state]
+    if activity == "offline" and link_state in LABELS and link_state != "online":
+        caption, detail = LABELS[link_state]
     return Status(
         pet, name, activity, caption,
         detail,
@@ -651,6 +652,10 @@ class PetOverlay:
         self._focus_until = 0.0
         self._focus_modified = None
         self._qq_notice_shown = set()
+        self._poll_failed = False
+        self._missing_updates = 0
+        self._launch_error = ""
+        self._pending_windows = {}
         self.portrait = None
         self.photo = None
         self.animations: dict[str, _Animation] = {}
@@ -715,7 +720,7 @@ class PetOverlay:
         self.menu.add_command(label="打开桌宠手记", command=self._open_panel)
         self.menu.add_command(label="专注 25 分钟", command=self._toggle_focus)
         self.menu.add_checkbutton(label="在桌面自由走动", variable=self.roam_enabled)
-        if (self.home / "qq-recovery.json").is_file():
+        if (self.home / BINDING).is_file():
             self.menu.add_command(label="QQ 登录与重连", command=self._open_qq_login)
         self.motion_menu = tk.Menu(self.menu, tearoff=False, bg=_PANEL, fg=_TEXT,
                                    activebackground=_PANEL_EDGE, activeforeground=_TEXT, font=(_FONT, 10))
@@ -824,12 +829,36 @@ class PetOverlay:
                                   text=_GLYPHS.get(self.status.activity, ""))
 
     def _poll_status(self) -> None:
+        try:
+            self._refresh_status()
+        except Exception as exc:
+            # Exceptions in a Tk callback otherwise permanently cancel its next tick.
+            # Avoid writing status text or the operator's paths to the diagnostic log.
+            if not self._poll_failed:
+                _log.warning("桌宠状态刷新失败，稍后重试 (%s)", type(exc).__name__)
+            self._poll_failed = True
+        else:
+            self._poll_failed = False
+        finally:
+            try:
+                self.root.after(1000 if self._poll_failed else 500, self._poll_status)
+            except tk.TclError:
+                pass  # The window has already been destroyed.
+
+    def _refresh_status(self) -> None:
         self._read_focus()
         status = read_status(self.home)
+        # A short sharing violation while the service replaces status.json is
+        # not a QQ disconnect. Real offline events have a timestamp or link state.
+        if (status.activity == "offline" and not status.updated and not status.qq_link
+                and self.status.updated and self._missing_updates < 2):
+            self._missing_updates += 1
+            return
+        self._missing_updates = 0
         if self._focus_until > time.time() and status.activity != "focus":
             end = datetime.fromtimestamp(self._focus_until)
             status = Status(status.pet, status.name, "focus", "专注中", f"专注到 {end:%H:%M}，暂时收起主动互动。")
-        if status != self.status:
+        if self._poll_failed or status != self.status:
             previous = self.status
             self.status = status
             if self.status.pet != previous.pet or self.status.name != previous.name:
@@ -838,18 +867,15 @@ class PetOverlay:
             if self.bubble is not None:
                 self._update_bubble()
         self._notify_qq_login()
-        self.root.after(500, self._poll_status)
 
     def _notify_qq_login(self) -> None:
         if self.status.qq_link == "online":
             self._qq_notice_shown.clear()
-        elif (self.status.activity == "offline" and self.status.qq_link not in self._qq_notice_shown
+        elif (self.status.activity == "offline" and self.status.qq_link in NEEDS_USER
+              and self.status.qq_link not in self._qq_notice_shown
               and self._focus_until <= time.time()):
-            from .qq_recovery import NEEDS_USER
-
-            if self.status.qq_link in NEEDS_USER:
-                self._qq_notice_shown.add(self.status.qq_link)
-                self._show_bubble()
+            self._show_bubble()
+            self._qq_notice_shown.add(self.status.qq_link)
 
     def _read_focus(self) -> None:
         from contextlib import closing
@@ -882,20 +908,44 @@ class PetOverlay:
         self._hide_bubble()
 
     def _open_panel(self) -> None:
-        from .__main__ import _child
-
-        self._hide_bubble()
-        if self.desktop is not None:
-            self.desktop.cancel()
-        _child(self.home, self.host, "panel")
+        self._open_window("panel")
 
     def _open_qq_login(self) -> None:
-        from .__main__ import _child
+        self._open_window("qq-login")
 
+    def _open_window(self, command: str) -> None:
+        if command in self._pending_windows:
+            if self.bubble is not None:
+                self._launch_error = "手记正在打开，请稍等。" if command == "panel" else "正在打开 QQ 登录窗口。"
+                self._update_bubble()
+            return
         self._dismiss_bubbles()
-        if self.desktop is not None:
-            self.desktop.cancel()
-        _child(self.home, self.host, "qq-login")
+        try:
+            process = start_child(self.home, self.host, command)
+        except (OSError, ValueError):
+            self._window_failed(command)
+            return
+        self._pending_windows[command] = process
+        self.root.after(350, self._check_window, command, process, 0)
+
+    def _check_window(self, command, process, checks: int) -> None:
+        if self._pending_windows.get(command) is not process:
+            return
+        code = process.poll()
+        if code is None and checks < 5:
+            self.root.after(500, self._check_window, command, process, checks + 1)
+            return
+        self._pending_windows.pop(command, None)
+        if code:
+            self._window_failed(command)
+        elif self.bubble is not None and self._launch_error:
+            self._launch_error = ""
+            self._update_bubble()
+
+    def _window_failed(self, command: str) -> None:
+        self._launch_error = ("手记没能打开。请检查默认浏览器，再点「手记」重试。"
+                              if command == "panel" else "QQ 登录窗口没能打开，请检查本机登录设置后重试。")
+        self._show_bubble()
 
     def _can_roam(self) -> bool:
         return (self.roam_enabled.get() and not self.hovered and self.status.activity == "idle"
@@ -1220,7 +1270,7 @@ class PetOverlay:
             return
         self.title.configure(text=self.status.name, fg=_PETS[self.status.pet][1])
         self.state_label.configure(text=self.status.caption, fg=self.status.color)
-        self.detail_label.configure(text=self.status.detail)
+        self.detail_label.configure(text=self._launch_error or self.status.detail)
         self.time_label.configure(text=f"更新于 {self.status.updated}" if self.status.updated else "")
         if self.status.url:
             self.link_button.pack(side="right")
@@ -1249,6 +1299,7 @@ class PetOverlay:
             webbrowser.open_new_tab(self.status.url)
 
     def _hide_bubble(self) -> None:
+        self._launch_error = ""
         if self.bubble is not None:
             self.bubble.destroy()
             self.bubble = None

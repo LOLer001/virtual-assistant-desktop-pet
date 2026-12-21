@@ -7,7 +7,8 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit
 
-from .qq_recovery import LABELS, NapCat
+from .qq_recovery import NapCat
+from .qq_status import LABELS
 from .settings import PERSONAS, qq_token, read_json
 
 

@@ -28,6 +28,7 @@ from .model_routes import ModelRouter
 from .news_workbook import write_news_workbook
 from .profiles import ProfileActions
 from .provider import Model, ProviderError
+from .qq_status import LABELS
 from .reminders import Reminders
 from .stickers import STICKER_MOODS, choose_sticker, sticker_mood
 from .video_context import VideoContext
@@ -455,8 +456,6 @@ class ActivityDisplay:
                  "detail": detail, "url": url, "updated_at": datetime.now(timezone.utc).isoformat(),
                  "pid": os.getpid(), "qq_connected": self.qq_connected, "qq_link": self.qq_link}
         if activity == "offline" and not self.qq_connected and self.qq_link not in ("", "online"):
-            from .qq_recovery import LABELS
-
             if detail == "QQ 尚未连接，等待 OneBot" and self.qq_link in LABELS:
                 state["detail"] = LABELS[self.qq_link][1]
         temporary = None
