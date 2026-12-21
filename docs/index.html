@@ -1,0 +1,265 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
+<title>虚拟助手桌宠版 · GitHub 参考清单</title>
+<meta name="description" content="大肥鱼与白龙桌宠的 GitHub 参考项目，按功能和使用范围分类，支持搜索和复制仓库地址。">
+<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex,follow">
+<meta property="og:title" content="虚拟助手桌宠版 · GitHub 参考清单"><meta property="og:description" content="66 个相关项目，涵盖桌宠动画、QQ、B 站、人格记忆和桌面互动。"><meta property="og:type" content="website">
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px/1.65 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;color:#172b41;background:#f5f7f9;--ink:#10243b;--link:#136064}
+.wrap{width:min(1160px,94%);margin:auto}header{color:white;background:#10243b;border-top:5px solid #55d4bb}header .wrap{padding:34px 10px 32px}a{text-decoration:none;color:var(--link)}a:hover{text-decoration:underline;text-underline-offset:3px}
+.upper{letter-spacing:.07em;font-size:13px;color:#8de8d5}.upper span{color:#afc8dc;margin-left:15px}h1{font-size:clamp(24px,3.2vw,38px);line-height:1.35;letter-spacing:.025em;margin:11px 0}header p{margin:10px 0 14px;color:#cfdfec;max-width:920px}header a{color:#94ebda;font-size:14px;margin-right:20px}
+nav{position:sticky;top:0;background:#f5f7f9ed;border-bottom:1px solid #dce4e9;backdrop-filter:blur(12px);z-index:2}nav .wrap,.tabs{display:flex;gap:8px;align-items:center;flex-wrap:wrap}nav .wrap{padding:16px 10px}
+button,input{font:inherit;color:inherit;border:1px solid #cad7de;border-radius:9px;background:white;padding:8px 12px}button{font-size:14px;cursor:pointer}button:hover{background:#ecf6f5}button[aria-pressed=true],#allcopy{background:#146563;border-color:#146563;color:#fff}button:focus-visible,input:focus{outline:3px solid #72cab5;outline-offset:1px}
+input{min-width:185px;flex:1}#count{font-size:14px;color:#405a71;min-width:60px;text-align:center}
+main{padding:12px 10px 42px}h2{font-size:21px;letter-spacing:.015em;margin:25px 0 0}h2 span{font-size:15px;font-weight:500;color:#197470;margin-left:5px;font-variant-numeric:tabular-nums}
+section>p,footer p{color:#52677e;font-size:14px;margin:3px 0 12px}article{display:grid;grid-template-columns:30px minmax(0,1.2fr) minmax(0,1fr) auto;gap:13px;align-items:center;padding:16px 18px;background:white;border-top:1px solid #dfe8ed}article:first-of-type{border-radius:12px 12px 0 0}article:last-child{border-radius:0 0 12px 12px;border-bottom:1px solid #dfe8ed}article[hidden],section[hidden]{display:none}article:hover{background:#fbfffe}.num{font:14px Consolas,monospace;color:#678096}.slug{font:bold 16px/1.35 "Segoe UI",sans-serif;overflow-wrap:anywhere}.addr{display:block;color:#536880;font-size:13px;overflow-wrap:anywhere;line-height:1.5;margin-top:2px}.copy{color:#145e60;font-size:13px;padding:6px 10px}.note{font-size:14px;color:#3f5870}.note strong{color:#142f43}.source{white-space:nowrap;font-size:13px;text-decoration:underline;text-underline-offset:3px}small{font-size:12px;background:#e9f4ef;padding:2px 6px;border-radius:5px;color:#195b53;white-space:nowrap}.warn{background:#ffecd3;color:#904400}footer{padding:24px 0}#notice{position:fixed;bottom:25px;left:50%;transform:translateX(-50%);background:#132b42;color:white;border-radius:9px;padding:10px 18px;z-index:3}#notice:empty{display:none}
+@media(max-width:850px){nav{position:static}.tabs{width:100%}article{grid-template-columns:22px 1fr auto;gap:8px;padding:14px 10px}.name{grid-column:2/4}.note{grid-column:2/4}.copy{grid-column:2;justify-self:start}.num{align-self:start}.tabs button{padding:6px 8px}#allcopy{padding:8px 9px}.wrap{width:97%}}
+@media print{nav,.copy,#notice{display:none}article{break-inside:avoid;grid-template-columns:24px minmax(0,1fr) minmax(0,1fr);padding:9px 5px}header,header p,.upper span,header a,.upper{background:white;color:#132b42}header .wrap{padding:0}body{background:white}section h2{break-after:avoid}}
+#manual{width:min(590px,92vw);border:none;border-radius:15px;box-shadow:0 15px 70px #10243b40;padding:22px;color:var(--ink)}
+#manual::backdrop{background:#10243b80}#manual:not([open]){display:none}#manual[open]{position:fixed;inset:0;z-index:10;margin:auto;height:fit-content;background:white}
+#manual h2{margin-top:0}#manual textarea{display:block;width:100%;height:min(260px,45vh);padding:10px;line-height:1.5;font-size:16px;margin:10px 0;border:1px solid #b6c7cc;border-radius:6px}
+#manual button{margin-right:10px;min-height:44px}
+@media(max-width:850px){input{font-size:16px;min-width:150px}button,.copy{min-height:42px}.wrap,.name,.note{min-width:0}.tabs{gap:6px}.addr{line-height:1.65}}
+@media(max-width:420px){nav input{flex-basis:100%}#allcopy{margin-left:auto}.upper span{display:block;margin:2px 0}.tabs button{flex:1;padding:6px 3px;font-size:13px}}
+</style></head>
+<body><header><div class="wrap"><div class="upper">VIRTUAL ASSISTANT / DESKTOP PET VERSION <span>2026-12-21</span></div><h1>桌宠版 · GitHub 参考清单</h1><p>现版素材、交互和配套工具 16 项，早期接入与明确参考 8 项，选型调研 42 项。GitHub 核验到 65 个公开仓库，其中 1 个已归档。另有 1 个历史地址返回 404。</p>
+<a href="https://github.com/LOLer001/virtual-assistant-desktop-pet" target="_blank" rel="noopener noreferrer" class="">项目主页 ↗</a><a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md" target="_blank" rel="noopener noreferrer" class="">项目说明 ↗</a><a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/assets/NOTICE.md" target="_blank" rel="noopener noreferrer" class="">素材署名 ↗</a><a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/commit/c46095a96ad5cb23470fb00dd350631537955acd" target="_blank" rel="noopener noreferrer" class="">核对版本 c46095a ↗</a><a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/main/docs/references.md" target="_blank" rel="noopener noreferrer">纯文字版 ↗</a></div></header>
+<nav><div class="wrap"><div class="tabs"><button data-key="all" aria-pressed="true">全部 66</button><button data-key="main" aria-pressed="false">现版 16</button><button data-key="early" aria-pressed="false">早期 8</button><button data-key="survey" aria-pressed="false">调研 42</button></div><input type="search" id="q" placeholder="搜索项目、作者、功能或地址" aria-label="搜索项目"><span id="count" aria-live="polite">66 项</span><button id="allcopy">复制当前列表</button></div></nav>
+<main class="wrap"><p id="empty" hidden>没有匹配的项目，请更换关键词或切换为全部。</p><section data-kind="main"><h2>现版素材与代码 <span>5</span></h2><p>素材来源、算法移植和本机启动逻辑。</p>
+<article data-url="https://github.com/YunYueSama/codex-deepseek-pet"><b class="num">01</b><div class="name"><a href="https://github.com/YunYueSama/codex-deepseek-pet" target="_blank" rel="noopener noreferrer" class="slug">YunYueSama/codex-deepseek-pet</a> 
+<a href="https://github.com/YunYueSama/codex-deepseek-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/YunYueSama/codex-deepseek-pet</a></div>
+<div class="note"><strong>大肥鱼图集与动作</strong><div>大肥鱼原生透明图集、动作顺序和时长。桌面移动参考 walk.cjs，步行和跑步帧另有调整。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/assets/NOTICE.md#L5-L11" target="_blank" rel="noopener noreferrer" class="source">图集与动作说明</a></div></div><button class="copy" aria-label="复制 YunYueSama/codex-deepseek-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/weit0529/gpt-pet"><b class="num">02</b><div class="name"><a href="https://github.com/weit0529/gpt-pet" target="_blank" rel="noopener noreferrer" class="slug">weit0529/gpt-pet</a> 
+<a href="https://github.com/weit0529/gpt-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/weit0529/gpt-pet</a></div>
+<div class="note"><strong>白龙图集与动作</strong><div>白龙的原始帧图、双向移动和视线表现。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/assets/NOTICE.md#L13-L15" target="_blank" rel="noopener noreferrer" class="source">白龙图集说明</a></div></div><button class="copy" aria-label="复制 weit0529/gpt-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/Loping151/dsh-nekowhale-stickers"><b class="num">03</b><div class="name"><a href="https://github.com/Loping151/dsh-nekowhale-stickers" target="_blank" rel="noopener noreferrer" class="slug">Loping151/dsh-nekowhale-stickers</a> 
+<a href="https://github.com/Loping151/dsh-nekowhale-stickers" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Loping151/dsh-nekowhale-stickers</a></div>
+<div class="note"><strong>桌宠表情包</strong><div>桌面气泡使用的 6 个原版 GIF 的授权出处，原作者为雾雪。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/assets/NOTICE.md#L17-L21" target="_blank" rel="noopener noreferrer" class="source">表情授权说明</a></div></div><button class="copy" aria-label="复制 Loping151/dsh-nekowhale-stickers 的地址">复制地址</button></article>
+<article data-url="https://github.com/marx-otto/dafeiyu-dsh-plugins"><b class="num">04</b><div class="name"><a href="https://github.com/marx-otto/dafeiyu-dsh-plugins" target="_blank" rel="noopener noreferrer" class="slug">marx-otto/dafeiyu-dsh-plugins</a> 
+<a href="https://github.com/marx-otto/dafeiyu-dsh-plugins" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/marx-otto/dafeiyu-dsh-plugins</a></div>
+<div class="note"><strong>ScreenSense 识屏</strong><div>移植屏幕画面变化检测，帮助判断何时重新观察当前窗口。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/desktop_screensense.py#L104-L109" target="_blank" rel="noopener noreferrer" class="source">移植说明</a></div></div><button class="copy" aria-label="复制 marx-otto/dafeiyu-dsh-plugins 的地址">复制地址</button></article>
+<article data-url="https://github.com/microsoft/UFO"><b class="num">05</b><div class="name"><a href="https://github.com/microsoft/UFO" target="_blank" rel="noopener noreferrer" class="slug">microsoft/UFO</a> 
+<a href="https://github.com/microsoft/UFO" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/microsoft/UFO</a></div>
+<div class="note"><strong>UFO² 桌面操作</strong><div>改编应用启动逻辑。启动范围由桌宠的本机权限设置控制。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/desktop_ufo.py#L1-L9" target="_blank" rel="noopener noreferrer" class="source">启动器说明</a></div></div><button class="copy" aria-label="复制 microsoft/UFO 的地址">复制地址</button></article></section>
+<section data-kind="main"><h2>现版互动设计 <span>5</span></h2><p>项目说明或代码明确列出的行为参考。</p>
+<article data-url="https://github.com/CactusIsland/dafeiyu"><b class="num">06</b><div class="name"><a href="https://github.com/CactusIsland/dafeiyu" target="_blank" rel="noopener noreferrer" class="slug">CactusIsland/dafeiyu</a> 
+<a href="https://github.com/CactusIsland/dafeiyu" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/CactusIsland/dafeiyu</a></div>
+<div class="note"><strong>陪伴、记忆和表情</strong><div>近期对话与活动如何衔接、主动互动和 QQ 表情抽帧思路。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/core.py#L133-L139" target="_blank" rel="noopener noreferrer" class="source">代码注释</a></div></div><button class="copy" aria-label="复制 CactusIsland/dafeiyu 的地址">复制地址</button></article>
+<article data-url="https://github.com/Yuuyuko-uu/dsh-speak-up"><b class="num">07</b><div class="name"><a href="https://github.com/Yuuyuko-uu/dsh-speak-up" target="_blank" rel="noopener noreferrer" class="slug">Yuuyuko-uu/dsh-speak-up</a> 
+<a href="https://github.com/Yuuyuko-uu/dsh-speak-up" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Yuuyuko-uu/dsh-speak-up</a></div>
+<div class="note"><strong>主动聊天</strong><div>空闲时机和主动开口的触发条件。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/core.py#L133-L139" target="_blank" rel="noopener noreferrer" class="source">代码注释</a></div></div><button class="copy" aria-label="复制 Yuuyuko-uu/dsh-speak-up 的地址">复制地址</button></article>
+<article data-url="https://github.com/SIiOC/astrbot-plugin-humanizer"><b class="num">08</b><div class="name"><a href="https://github.com/SIiOC/astrbot-plugin-humanizer" target="_blank" rel="noopener noreferrer" class="slug">SIiOC/astrbot-plugin-humanizer</a> 
+<a href="https://github.com/SIiOC/astrbot-plugin-humanizer" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/SIiOC/astrbot-plugin-humanizer</a></div>
+<div class="note"><strong>Humanizer</strong><div>聊天频率、气氛与口语表达。早期 AstrBot 环境还启用过文字版。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md#L131" target="_blank" rel="noopener noreferrer" class="source">项目说明</a></div></div><button class="copy" aria-label="复制 SIiOC/astrbot-plugin-humanizer 的地址">复制地址</button></article>
+<article data-url="https://github.com/Sids15/desktop-sprite"><b class="num">09</b><div class="name"><a href="https://github.com/Sids15/desktop-sprite" target="_blank" rel="noopener noreferrer" class="slug">Sids15/desktop-sprite</a> 
+<a href="https://github.com/Sids15/desktop-sprite" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Sids15/desktop-sprite</a></div>
+<div class="note"><strong>桌面悬浮交互</strong><div>悬浮窗口、气泡和拖动的交互参考。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md#L177-L180" target="_blank" rel="noopener noreferrer" class="source">项目说明</a></div></div><button class="copy" aria-label="复制 Sids15/desktop-sprite 的地址">复制地址</button></article>
+<article data-url="https://github.com/PhantatP/desktop-pet-studio"><b class="num">10</b><div class="name"><a href="https://github.com/PhantatP/desktop-pet-studio" target="_blank" rel="noopener noreferrer" class="slug">PhantatP/desktop-pet-studio</a> 
+<a href="https://github.com/PhantatP/desktop-pet-studio" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/PhantatP/desktop-pet-studio</a></div>
+<div class="note"><strong>桌宠交互设计</strong><div>桌面状态展示、拖拽与气泡设计参考。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md#L177-L180" target="_blank" rel="noopener noreferrer" class="source">项目说明</a></div></div><button class="copy" aria-label="复制 PhantatP/desktop-pet-studio 的地址">复制地址</button></article></section>
+<section data-kind="main"><h2>宿主、协议与配套工具 <span>6</span></h2><p>包含运行宿主、接口规范和选装工具。</p>
+<article data-url="https://github.com/deepseek-ai/deepseek-harness"><b class="num">11</b><div class="name"><a href="https://github.com/deepseek-ai/deepseek-harness" target="_blank" rel="noopener noreferrer" class="slug">deepseek-ai/deepseek-harness</a> 
+<a href="https://github.com/deepseek-ai/deepseek-harness" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/deepseek-ai/deepseek-harness</a></div>
+<div class="note"><strong>DeepSeek Harness</strong><div>大肥鱼的运行宿主及桌面插件接入资料。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md#L177-L180" target="_blank" rel="noopener noreferrer" class="source">项目说明</a></div></div><button class="copy" aria-label="复制 deepseek-ai/deepseek-harness 的地址">复制地址</button></article>
+<article data-url="https://github.com/NapNeko/NapCatQQ"><b class="num">12</b><div class="name"><a href="https://github.com/NapNeko/NapCatQQ" target="_blank" rel="noopener noreferrer" class="slug">NapNeko/NapCatQQ</a> 
+<a href="https://github.com/NapNeko/NapCatQQ" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/NapNeko/NapCatQQ</a></div>
+<div class="note"><strong>NapCatQQ</strong><div>本机 QQ 后台消息桥接，通过 OneBot 接收私聊和发送回复。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/desktop_pet/connectors.py#L1-L8" target="_blank" rel="noopener noreferrer" class="source">QQ 连接器</a></div></div><button class="copy" aria-label="复制 NapNeko/NapCatQQ 的地址">复制地址</button></article>
+<article data-url="https://github.com/botuniverse/onebot-11"><b class="num">13</b><div class="name"><a href="https://github.com/botuniverse/onebot-11" target="_blank" rel="noopener noreferrer" class="slug">botuniverse/onebot-11</a> 
+<a href="https://github.com/botuniverse/onebot-11" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/botuniverse/onebot-11</a></div>
+<div class="note"><strong>OneBot 11</strong><div>QQ 的消息段、事件和动作协议。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md#L145" target="_blank" rel="noopener noreferrer" class="source">协议引用</a></div></div><button class="copy" aria-label="复制 botuniverse/onebot-11 的地址">复制地址</button></article>
+<article data-url="https://github.com/ggml-org/llama.cpp"><b class="num">14</b><div class="name"><a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener noreferrer" class="slug">ggml-org/llama.cpp</a> 
+<a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/ggml-org/llama.cpp</a></div>
+<div class="note"><strong>llama.cpp</strong><div>选配的本机视觉模型运行服务，供窗口内容识别。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md#L125" target="_blank" rel="noopener noreferrer" class="source">本地识屏说明</a></div></div><button class="copy" aria-label="复制 ggml-org/llama.cpp 的地址">复制地址</button></article>
+<article data-url="https://github.com/ggml-org/whisper.cpp"><b class="num">15</b><div class="name"><a href="https://github.com/ggml-org/whisper.cpp" target="_blank" rel="noopener noreferrer" class="slug">ggml-org/whisper.cpp</a> 
+<a href="https://github.com/ggml-org/whisper.cpp" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/ggml-org/whisper.cpp</a></div>
+<div class="note"><strong>whisper.cpp</strong><div>视频缺少可用字幕时的可选本机语音转录。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md#L155" target="_blank" rel="noopener noreferrer" class="source">语音转录说明</a></div></div><button class="copy" aria-label="复制 ggml-org/whisper.cpp 的地址">复制地址</button></article>
+<article data-url="https://github.com/FFmpeg/FFmpeg"><b class="num">16</b><div class="name"><a href="https://github.com/FFmpeg/FFmpeg" target="_blank" rel="noopener noreferrer" class="slug">FFmpeg/FFmpeg</a> 
+<a href="https://github.com/FFmpeg/FFmpeg" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/FFmpeg/FFmpeg</a></div>
+<div class="note"><strong>FFmpeg</strong><div>选配的本机音频解码工具。原说明链接到 FFmpeg 官网，此处补列官方 GitHub 镜像。 <a href="https://github.com/LOLer001/virtual-assistant-desktop-pet/blob/c46095a96ad5cb23470fb00dd350631537955acd/README.md#L155" target="_blank" rel="noopener noreferrer" class="source">语音转录说明</a></div></div><button class="copy" aria-label="复制 FFmpeg/FFmpeg 的地址">复制地址</button></article></section>
+<section data-kind="early"><h2>早期接入与功能参考 <span>8</span></h2><p>用于原型、迁移或方案研究。保留早期调用与当今实现的区别。</p>
+<article data-url="https://github.com/Jack-Cherish/DSQQ"><b class="num">17</b><div class="name"><a href="https://github.com/Jack-Cherish/DSQQ" target="_blank" rel="noopener noreferrer" class="slug">Jack-Cherish/DSQQ</a> 
+<a href="https://github.com/Jack-Cherish/DSQQ" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Jack-Cherish/DSQQ</a></div>
+<div class="note"><strong>DSQQ 一键部署</strong><div>早期 QQ 接入和部署参考，早期部署使用其发行包中的 NapCat。 </div></div><button class="copy" aria-label="复制 Jack-Cherish/DSQQ 的地址">复制地址</button></article>
+<article data-url="https://github.com/AstrBotDevs/AstrBot"><b class="num">18</b><div class="name"><a href="https://github.com/AstrBotDevs/AstrBot" target="_blank" rel="noopener noreferrer" class="slug">AstrBotDevs/AstrBot</a> 
+<a href="https://github.com/AstrBotDevs/AstrBot" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/AstrBotDevs/AstrBot</a></div>
+<div class="note"><strong>AstrBot</strong><div>早期私聊、模型及人格插件的运行框架。 </div></div><button class="copy" aria-label="复制 AstrBotDevs/AstrBot 的地址">复制地址</button></article>
+<article data-url="https://github.com/zhouwu97/AstrQQBridge"><b class="num">19</b><div class="name"><a href="https://github.com/zhouwu97/AstrQQBridge" target="_blank" rel="noopener noreferrer" class="slug">zhouwu97/AstrQQBridge</a> 
+<a href="https://github.com/zhouwu97/AstrQQBridge" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/zhouwu97/AstrQQBridge</a></div>
+<div class="note"><strong>AstrQQBridge</strong><div>早期接入桌面 QQ 私聊窗口的桥接方案，后来转向 NapCat。 </div></div><button class="copy" aria-label="复制 zhouwu97/AstrQQBridge 的地址">复制地址</button></article>
+<article data-url="https://github.com/yuanstarstar/dafeiyu-hub"><b class="num">20</b><div class="name"><a href="https://github.com/yuanstarstar/dafeiyu-hub" target="_blank" rel="noopener noreferrer" class="slug">yuanstarstar/dafeiyu-hub</a> 
+<a href="https://github.com/yuanstarstar/dafeiyu-hub" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/yuanstarstar/dafeiyu-hub</a></div>
+<div class="note"><strong>大肥鱼 B 站中枢</strong><div>早期脚本实际调用过它的扫码登录和评论模块。现版 B 站能力在插件自身的连接器中实现。 <a href="https://github.com/yuanstarstar/dafeiyu-hub/commit/5f90bf0781882d142abc72b1562dcda1e8aa71cc" target="_blank" rel="noopener noreferrer" class="source">早期调用版本</a></div></div><button class="copy" aria-label="复制 yuanstarstar/dafeiyu-hub 的地址">复制地址</button></article>
+<article data-url="https://github.com/zexuanw958-svg/dafeiyu-config-pack"><b class="num">21</b><div class="name"><a href="https://github.com/zexuanw958-svg/dafeiyu-config-pack" target="_blank" rel="noopener noreferrer" class="slug">zexuanw958-svg/dafeiyu-config-pack</a> 
+<a href="https://github.com/zexuanw958-svg/dafeiyu-config-pack" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/zexuanw958-svg/dafeiyu-config-pack</a></div>
+<div class="note"><strong>大肥鱼配置包</strong><div>早期人设、插件搭配与部署配置参考。 </div></div><button class="copy" aria-label="复制 zexuanw958-svg/dafeiyu-config-pack 的地址">复制地址</button></article>
+<article data-url="https://github.com/whyever77/dafeiyu-astrbot"><b class="num">22</b><div class="name"><a href="https://github.com/whyever77/dafeiyu-astrbot" target="_blank" rel="noopener noreferrer" class="slug">whyever77/dafeiyu-astrbot</a> 
+<a href="https://github.com/whyever77/dafeiyu-astrbot" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/whyever77/dafeiyu-astrbot</a></div>
+<div class="note"><strong>AstrBot 大肥鱼人设</strong><div>早期短句、接梗和角色语气参考。 </div></div><button class="copy" aria-label="复制 whyever77/dafeiyu-astrbot 的地址">复制地址</button></article>
+<article data-url="https://github.com/Vegra85/astrbot_plugin_fatfish_alive"><b class="num">23</b><div class="name"><a href="https://github.com/Vegra85/astrbot_plugin_fatfish_alive" target="_blank" rel="noopener noreferrer" class="slug">Vegra85/astrbot_plugin_fatfish_alive</a> 
+<a href="https://github.com/Vegra85/astrbot_plugin_fatfish_alive" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Vegra85/astrbot_plugin_fatfish_alive</a></div>
+<div class="note"><strong>大肥鱼聊天行为</strong><div>消息合并、拟人化表达和上下文衔接参考。 </div></div><button class="copy" aria-label="复制 Vegra85/astrbot_plugin_fatfish_alive 的地址">复制地址</button></article>
+<article data-url="https://github.com/Alterssss/dsh-bili-whale"><b class="num">24</b><div class="name"><a href="https://github.com/Alterssss/dsh-bili-whale" target="_blank" rel="noopener noreferrer" class="slug">Alterssss/dsh-bili-whale</a> 
+<a href="https://github.com/Alterssss/dsh-bili-whale" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Alterssss/dsh-bili-whale</a></div>
+<div class="note"><strong>B 站漫游参考</strong><div>研究根据简介、字幕和作息挑选内容、决定是否分享。 </div></div><button class="copy" aria-label="复制 Alterssss/dsh-bili-whale 的地址">复制地址</button></article></section>
+<section data-kind="survey"><h2>B 站、人格与记忆调研 <span>12</span></h2><p>核对过功能说明、源码或教程关联仓库，未据此认定当前在加载相应插件。</p>
+<article data-url="https://github.com/YOYOLnFu/dsh-bili-pond"><b class="num">25</b><div class="name"><a href="https://github.com/YOYOLnFu/dsh-bili-pond" target="_blank" rel="noopener noreferrer" class="slug">YOYOLnFu/dsh-bili-pond</a> 
+<a href="https://github.com/YOYOLnFu/dsh-bili-pond" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/YOYOLnFu/dsh-bili-pond</a></div>
+<div class="note"><strong>B 站鱼塘</strong><div>比较主动浏览、评论及互动权限设置。 </div></div><button class="copy" aria-label="复制 YOYOLnFu/dsh-bili-pond 的地址">复制地址</button></article>
+<article data-url="https://github.com/c1overzz/dsh-bili-scroll"><b class="num">26</b><div class="name"><a href="https://github.com/c1overzz/dsh-bili-scroll" target="_blank" rel="noopener noreferrer" class="slug">c1overzz/dsh-bili-scroll</a> 
+<a href="https://github.com/c1overzz/dsh-bili-scroll" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/c1overzz/dsh-bili-scroll</a></div>
+<div class="note"><strong>B 站刷视频</strong><div>比较定时浏览、观看历史、摘要及私信互动方案。 </div></div><button class="copy" aria-label="复制 c1overzz/dsh-bili-scroll 的地址">复制地址</button></article>
+<article data-url="https://github.com/Yuuyuko-uu/dsh-bili-subagent"><b class="num">27</b><div class="name"><a href="https://github.com/Yuuyuko-uu/dsh-bili-subagent" target="_blank" rel="noopener noreferrer" class="slug">Yuuyuko-uu/dsh-bili-subagent</a> 
+<a href="https://github.com/Yuuyuko-uu/dsh-bili-subagent" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Yuuyuko-uu/dsh-bili-subagent</a></div>
+<div class="note"><strong>B 站子助手</strong><div>研究选片与主角色评论、提及和私信之间如何分工。 </div></div><button class="copy" aria-label="复制 Yuuyuko-uu/dsh-bili-subagent 的地址">复制地址</button></article>
+<article data-url="https://github.com/AuraKaliya/dsh-dafeiyu"><b class="num">28</b><div class="name"><a href="https://github.com/AuraKaliya/dsh-dafeiyu" target="_blank" rel="noopener noreferrer" class="slug">AuraKaliya/dsh-dafeiyu</a> 
+<a href="https://github.com/AuraKaliya/dsh-dafeiyu" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/AuraKaliya/dsh-dafeiyu</a></div>
+<div class="note"><strong>DSH 大肥鱼</strong><div>B 站账号接入与互动功能调研。 </div></div><button class="copy" aria-label="复制 AuraKaliya/dsh-dafeiyu 的地址">复制地址</button></article>
+<article data-url="https://github.com/baishuyue/dsh-feiyu"><b class="num">29</b><div class="name"><a href="https://github.com/baishuyue/dsh-feiyu" target="_blank" rel="noopener noreferrer" class="slug">baishuyue/dsh-feiyu</a> 
+<a href="https://github.com/baishuyue/dsh-feiyu" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/baishuyue/dsh-feiyu</a></div>
+<div class="note"><strong>大肥鱼私享版</strong><div>B 站评论、接梗与回复方式参考。 </div></div><button class="copy" aria-label="复制 baishuyue/dsh-feiyu 的地址">复制地址</button></article>
+<article data-url="https://github.com/Yuuyuko-uu/dsh-fish-memory"><b class="num">30</b><div class="name"><a href="https://github.com/Yuuyuko-uu/dsh-fish-memory" target="_blank" rel="noopener noreferrer" class="slug">Yuuyuko-uu/dsh-fish-memory</a> 
+<a href="https://github.com/Yuuyuko-uu/dsh-fish-memory" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Yuuyuko-uu/dsh-fish-memory</a></div>
+<div class="note"><strong>鱼的记忆</strong><div>会话记忆及上下文管理调研。 </div></div><button class="copy" aria-label="复制 Yuuyuko-uu/dsh-fish-memory 的地址">复制地址</button></article>
+<article data-url="https://github.com/LINYT1416/dsh-feiyu-companion"><b class="num">31</b><div class="name"><a href="https://github.com/LINYT1416/dsh-feiyu-companion" target="_blank" rel="noopener noreferrer" class="slug">LINYT1416/dsh-feiyu-companion</a> 
+<a href="https://github.com/LINYT1416/dsh-feiyu-companion" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/LINYT1416/dsh-feiyu-companion</a></div>
+<div class="note"><strong>大肥鱼陪伴插件</strong><div>跨渠道情绪、分层记忆、日记和主动想法的机制比较。 </div></div><button class="copy" aria-label="复制 LINYT1416/dsh-feiyu-companion 的地址">复制地址</button></article>
+<article data-url="https://github.com/MX3a48c5/dsh-fish-tone"><b class="num">32</b><div class="name"><a href="https://github.com/MX3a48c5/dsh-fish-tone" target="_blank" rel="noopener noreferrer" class="slug">MX3a48c5/dsh-fish-tone</a> 
+<a href="https://github.com/MX3a48c5/dsh-fish-tone" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/MX3a48c5/dsh-fish-tone</a></div>
+<div class="note"><strong>大肥鱼语气</strong><div>聊天语气和表达风格调研。 </div></div><button class="copy" aria-label="复制 MX3a48c5/dsh-fish-tone 的地址">复制地址</button></article>
+<article data-url="https://github.com/a251231/whale_persona_plugin"><b class="num">33</b><div class="name"><a href="https://github.com/a251231/whale_persona_plugin" target="_blank" rel="noopener noreferrer" class="slug">a251231/whale_persona_plugin</a> 
+<a href="https://github.com/a251231/whale_persona_plugin" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/a251231/whale_persona_plugin</a></div>
+<div class="note"><strong>鲸鱼人格</strong><div>人设与陪伴行为候选。 </div></div><button class="copy" aria-label="复制 a251231/whale_persona_plugin 的地址">复制地址</button></article>
+<article data-url="https://github.com/aureth-labs/dsh-aurabot"><b class="num">34</b><div class="name"><a href="https://github.com/aureth-labs/dsh-aurabot" target="_blank" rel="noopener noreferrer" class="slug">aureth-labs/dsh-aurabot</a> <small class="">地址变更</small>
+<a href="https://github.com/aureth-labs/dsh-aurabot" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/aureth-labs/dsh-aurabot</a><a href="https://github.com/aureth-labs/dsh-aurabot-qq" target="_blank" rel="noopener noreferrer" class="addr">原地址 https://github.com/aureth-labs/dsh-aurabot-qq</a></div>
+<div class="note"><strong>AuraBot</strong><div>早期一体化大肥鱼与 QQ 互动方案，仓库已更名。 </div></div><button class="copy" aria-label="复制 aureth-labs/dsh-aurabot 的地址">复制地址</button></article>
+<article data-url="https://github.com/acceleratorcxy/astrbot_plugin_dafeiyu_core"><b class="num">35</b><div class="name"><a href="https://github.com/acceleratorcxy/astrbot_plugin_dafeiyu_core" target="_blank" rel="noopener noreferrer" class="slug">acceleratorcxy/astrbot_plugin_dafeiyu_core</a> 
+<a href="https://github.com/acceleratorcxy/astrbot_plugin_dafeiyu_core" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/acceleratorcxy/astrbot_plugin_dafeiyu_core</a></div>
+<div class="note"><strong>AstrBot 大肥鱼核心</strong><div>人格插件方案比较。 </div></div><button class="copy" aria-label="复制 acceleratorcxy/astrbot_plugin_dafeiyu_core 的地址">复制地址</button></article>
+<article data-url="https://github.com/lazytsuki/dafeiyu"><b class="num">36</b><div class="name"><a href="https://github.com/lazytsuki/dafeiyu" target="_blank" rel="noopener noreferrer" class="slug">lazytsuki/dafeiyu</a> 
+<a href="https://github.com/lazytsuki/dafeiyu" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/lazytsuki/dafeiyu</a></div>
+<div class="note"><strong>大肥鱼项目</strong><div>早期大肥鱼方案选型时查过仓库资料。 </div></div><button class="copy" aria-label="复制 lazytsuki/dafeiyu 的地址">复制地址</button></article></section>
+<section data-kind="survey"><h2>QQ 接入方案调研 <span>7</span></h2><p>适配器、客户端、官方机器人和备用部署方案。</p>
+<article data-url="https://github.com/AstrBotDevs/AstrBot-desktop"><b class="num">37</b><div class="name"><a href="https://github.com/AstrBotDevs/AstrBot-desktop" target="_blank" rel="noopener noreferrer" class="slug">AstrBotDevs/AstrBot-desktop</a> 
+<a href="https://github.com/AstrBotDevs/AstrBot-desktop" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/AstrBotDevs/AstrBot-desktop</a></div>
+<div class="note"><strong>AstrBot 桌面版</strong><div>早期 Windows 发行包和部署方式。 </div></div><button class="copy" aria-label="复制 AstrBotDevs/AstrBot-desktop 的地址">复制地址</button></article>
+<article data-url="https://github.com/tencent-connect/bot-docs"><b class="num">38</b><div class="name"><a href="https://github.com/tencent-connect/bot-docs" target="_blank" rel="noopener noreferrer" class="slug">tencent-connect/bot-docs</a> 
+<a href="https://github.com/tencent-connect/bot-docs" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/tencent-connect/bot-docs</a></div>
+<div class="note"><strong>腾讯 QQ 机器人文档</strong><div>官方机器人身份、权限与私聊接入路线比较。 </div></div><button class="copy" aria-label="复制 tencent-connect/bot-docs 的地址">复制地址</button></article>
+<article data-url="https://github.com/tencent-connect/botgo"><b class="num">39</b><div class="name"><a href="https://github.com/tencent-connect/botgo" target="_blank" rel="noopener noreferrer" class="slug">tencent-connect/botgo</a> 
+<a href="https://github.com/tencent-connect/botgo" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/tencent-connect/botgo</a></div>
+<div class="note"><strong>腾讯 BotGo</strong><div>官方 QQ 机器人 Go SDK 方案。 </div></div><button class="copy" aria-label="复制 tencent-connect/botgo 的地址">复制地址</button></article>
+<article data-url="https://github.com/DandanLLab/SnowCatQQ"><b class="num">40</b><div class="name"><a href="https://github.com/DandanLLab/SnowCatQQ" target="_blank" rel="noopener noreferrer" class="slug">DandanLLab/SnowCatQQ</a> <small class="">已归档</small>
+<a href="https://github.com/DandanLLab/SnowCatQQ" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/DandanLLab/SnowCatQQ</a></div>
+<div class="note"><strong>SnowCatQQ</strong><div>早期 QQ 桥接候选。 </div></div><button class="copy" aria-label="复制 DandanLLab/SnowCatQQ 的地址">复制地址</button></article>
+<article data-url="https://github.com/LuckyLilliaDev/LuckyLilliaBot"><b class="num">41</b><div class="name"><a href="https://github.com/LuckyLilliaDev/LuckyLilliaBot" target="_blank" rel="noopener noreferrer" class="slug">LuckyLilliaDev/LuckyLilliaBot</a> 
+<a href="https://github.com/LuckyLilliaDev/LuckyLilliaBot" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/LuckyLilliaDev/LuckyLilliaBot</a></div>
+<div class="note"><strong>LuckyLilliaBot</strong><div>比较个人 QQ 接入方案。 </div></div><button class="copy" aria-label="复制 LuckyLilliaDev/LuckyLilliaBot 的地址">复制地址</button></article>
+<article data-url="https://github.com/LuckyLilliaDev/LuckyLillia.CLI"><b class="num">42</b><div class="name"><a href="https://github.com/LuckyLilliaDev/LuckyLillia.CLI" target="_blank" rel="noopener noreferrer" class="slug">LuckyLilliaDev/LuckyLillia.CLI</a> 
+<a href="https://github.com/LuckyLilliaDev/LuckyLillia.CLI" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/LuckyLilliaDev/LuckyLillia.CLI</a></div>
+<div class="note"><strong>LuckyLillia 命令行版</strong><div>比较 QQ 接入端的命令行部署方式。 </div></div><button class="copy" aria-label="复制 LuckyLilliaDev/LuckyLillia.CLI 的地址">复制地址</button></article>
+<article data-url="https://github.com/LuckyLilliaDev/LuckyLillia.Desktop"><b class="num">43</b><div class="name"><a href="https://github.com/LuckyLilliaDev/LuckyLillia.Desktop" target="_blank" rel="noopener noreferrer" class="slug">LuckyLilliaDev/LuckyLillia.Desktop</a> 
+<a href="https://github.com/LuckyLilliaDev/LuckyLillia.Desktop" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/LuckyLilliaDev/LuckyLillia.Desktop</a></div>
+<div class="note"><strong>LuckyLillia 桌面版</strong><div>比较 Windows 客户端与桌面启动方案。 </div></div><button class="copy" aria-label="复制 LuckyLilliaDev/LuckyLillia.Desktop 的地址">复制地址</button></article></section>
+<section data-kind="survey"><h2>大肥鱼与桌宠动作调研 <span>10</span></h2><p>比较角色造型、动作、图集、桌面显示和素材授权。</p>
+<article data-url="https://github.com/fywdy/chatgpt-chibi-pets"><b class="num">44</b><div class="name"><a href="https://github.com/fywdy/chatgpt-chibi-pets" target="_blank" rel="noopener noreferrer" class="slug">fywdy/chatgpt-chibi-pets</a> 
+<a href="https://github.com/fywdy/chatgpt-chibi-pets" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/fywdy/chatgpt-chibi-pets</a></div>
+<div class="note"><strong>Q 版桌宠</strong><div>早期 Q 版造型与素材声明。 </div></div><button class="copy" aria-label="复制 fywdy/chatgpt-chibi-pets 的地址">复制地址</button></article>
+<article data-url="https://github.com/PC2005-cloud/dsh-pet"><b class="num">45</b><div class="name"><a href="https://github.com/PC2005-cloud/dsh-pet" target="_blank" rel="noopener noreferrer" class="slug">PC2005-cloud/dsh-pet</a> 
+<a href="https://github.com/PC2005-cloud/dsh-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/PC2005-cloud/dsh-pet</a></div>
+<div class="note"><strong>DSH Pet</strong><div>DeepSeek 桌宠实现候选。 </div></div><button class="copy" aria-label="复制 PC2005-cloud/dsh-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/MerZlin/dsh-pet-indesktop"><b class="num">46</b><div class="name"><a href="https://github.com/MerZlin/dsh-pet-indesktop" target="_blank" rel="noopener noreferrer" class="slug">MerZlin/dsh-pet-indesktop</a> 
+<a href="https://github.com/MerZlin/dsh-pet-indesktop" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/MerZlin/dsh-pet-indesktop</a></div>
+<div class="note"><strong>DSH 桌面宠物</strong><div>在桌面显示角色的方案候选。 </div></div><button class="copy" aria-label="复制 MerZlin/dsh-pet-indesktop 的地址">复制地址</button></article>
+<article data-url="https://github.com/xiaoweigen/deepseek-dafeiyu-assets"><b class="num">47</b><div class="name"><a href="https://github.com/xiaoweigen/deepseek-dafeiyu-assets" target="_blank" rel="noopener noreferrer" class="slug">xiaoweigen/deepseek-dafeiyu-assets</a> 
+<a href="https://github.com/xiaoweigen/deepseek-dafeiyu-assets" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/xiaoweigen/deepseek-dafeiyu-assets</a></div>
+<div class="note"><strong>大肥鱼素材库</strong><div>大肥鱼素材及使用条件调研。 </div></div><button class="copy" aria-label="复制 xiaoweigen/deepseek-dafeiyu-assets 的地址">复制地址</button></article>
+<article data-url="https://github.com/Buds-2025/DeepSeek-pet"><b class="num">48</b><div class="name"><a href="https://github.com/Buds-2025/DeepSeek-pet" target="_blank" rel="noopener noreferrer" class="slug">Buds-2025/DeepSeek-pet</a> 
+<a href="https://github.com/Buds-2025/DeepSeek-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Buds-2025/DeepSeek-pet</a></div>
+<div class="note"><strong>DeepSeek Pet</strong><div>DeepSeek 桌宠图集候选。 </div></div><button class="copy" aria-label="复制 Buds-2025/DeepSeek-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/bauerelizabeth07139/dsh-pet-dafeiyu"><b class="num">49</b><div class="name"><a href="https://github.com/bauerelizabeth07139/dsh-pet-dafeiyu" target="_blank" rel="noopener noreferrer" class="slug">bauerelizabeth07139/dsh-pet-dafeiyu</a> 
+<a href="https://github.com/bauerelizabeth07139/dsh-pet-dafeiyu" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/bauerelizabeth07139/dsh-pet-dafeiyu</a></div>
+<div class="note"><strong>DSH 大肥鱼</strong><div>大肥鱼桌宠美术方案候选。 </div></div><button class="copy" aria-label="复制 bauerelizabeth07139/dsh-pet-dafeiyu 的地址">复制地址</button></article>
+<article data-url="https://github.com/bianbian-666/Codex-dafeiyu"><b class="num">50</b><div class="name"><a href="https://github.com/bianbian-666/Codex-dafeiyu" target="_blank" rel="noopener noreferrer" class="slug">bianbian-666/Codex-dafeiyu</a> 
+<a href="https://github.com/bianbian-666/Codex-dafeiyu" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/bianbian-666/Codex-dafeiyu</a></div>
+<div class="note"><strong>Codex 大肥鱼</strong><div>Codex 版大肥鱼形象参考候选。 </div></div><button class="copy" aria-label="复制 bianbian-666/Codex-dafeiyu 的地址">复制地址</button></article>
+<article data-url="https://github.com/gmskywalker/deepseek-fat-fish-codex-pet"><b class="num">51</b><div class="name"><a href="https://github.com/gmskywalker/deepseek-fat-fish-codex-pet" target="_blank" rel="noopener noreferrer" class="slug">gmskywalker/deepseek-fat-fish-codex-pet</a> 
+<a href="https://github.com/gmskywalker/deepseek-fat-fish-codex-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/gmskywalker/deepseek-fat-fish-codex-pet</a></div>
+<div class="note"><strong>大肥鱼移动动作</strong><div>对比双向八帧小跑、手臂和裙摆的运动。 </div></div><button class="copy" aria-label="复制 gmskywalker/deepseek-fat-fish-codex-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/lilulj/dsh-dafeiyu-pet"><b class="num">52</b><div class="name"><a href="https://github.com/lilulj/dsh-dafeiyu-pet" target="_blank" rel="noopener noreferrer" class="slug">lilulj/dsh-dafeiyu-pet</a> 
+<a href="https://github.com/lilulj/dsh-dafeiyu-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/lilulj/dsh-dafeiyu-pet</a></div>
+<div class="note"><strong>DSH 大肥鱼桌宠</strong><div>角色动作与素材授权对比。 </div></div><button class="copy" aria-label="复制 lilulj/dsh-dafeiyu-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/minedalang/dafeiyu"><b class="num">53</b><div class="name"><a href="https://github.com/minedalang/dafeiyu" target="_blank" rel="noopener noreferrer" class="slug">minedalang/dafeiyu</a> 
+<a href="https://github.com/minedalang/dafeiyu" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/minedalang/dafeiyu</a></div>
+<div class="note"><strong>大肥鱼桌宠</strong><div>桌宠形象、动作及桌面功能比较。 </div></div><button class="copy" aria-label="复制 minedalang/dafeiyu 的地址">复制地址</button></article></section>
+<section data-kind="survey"><h2>白龙与 Codex 桌宠调研 <span>10</span></h2><p>白龙形象、移动动画、视线和 Codex 适配的候选方案。</p>
+<article data-url="https://github.com/jingh12312-rgb/bailong-desktop-pet"><b class="num">54</b><div class="name"><a href="https://github.com/jingh12312-rgb/bailong-desktop-pet" target="_blank" rel="noopener noreferrer" class="slug">jingh12312-rgb/bailong-desktop-pet</a> 
+<a href="https://github.com/jingh12312-rgb/bailong-desktop-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/jingh12312-rgb/bailong-desktop-pet</a></div>
+<div class="note"><strong>白龙桌宠</strong><div>白紫色 Q 版形象与透明动画对比。 </div></div><button class="copy" aria-label="复制 jingh12312-rgb/bailong-desktop-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/xiamoqingliang/bailong-codex-pet"><b class="num">55</b><div class="name"><a href="https://github.com/xiamoqingliang/bailong-codex-pet" target="_blank" rel="noopener noreferrer" class="slug">xiamoqingliang/bailong-codex-pet</a> 
+<a href="https://github.com/xiamoqingliang/bailong-codex-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/xiamoqingliang/bailong-codex-pet</a></div>
+<div class="note"><strong>白龙 Codex 桌宠</strong><div>Codex 适配、角色外观和状态展示。 </div></div><button class="copy" aria-label="复制 xiamoqingliang/bailong-codex-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/oy-hellohi/codex-dragon-pet"><b class="num">56</b><div class="name"><a href="https://github.com/oy-hellohi/codex-dragon-pet" target="_blank" rel="noopener noreferrer" class="slug">oy-hellohi/codex-dragon-pet</a> <small class="">地址变更</small>
+<a href="https://github.com/oy-hellohi/codex-dragon-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/oy-hellohi/codex-dragon-pet</a><a href="https://github.com/ouyang070125-cmyk/codex-dragon-pet" target="_blank" rel="noopener noreferrer" class="addr">原地址 https://github.com/ouyang070125-cmyk/codex-dragon-pet</a></div>
+<div class="note"><strong>Codex Dragon Pet</strong><div>白龙九组动作和多方向视线的候选，仓库地址有变动。 </div></div><button class="copy" aria-label="复制 oy-hellohi/codex-dragon-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/caritivememory-ops/chatgpt-longniang-pet"><b class="num">57</b><div class="name"><a href="https://github.com/caritivememory-ops/chatgpt-longniang-pet" target="_blank" rel="noopener noreferrer" class="slug">caritivememory-ops/chatgpt-longniang-pet</a> 
+<a href="https://github.com/caritivememory-ops/chatgpt-longniang-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/caritivememory-ops/chatgpt-longniang-pet</a></div>
+<div class="note"><strong>ChatGPT 龙娘桌宠</strong><div>白龙造型及图集候选。 </div></div><button class="copy" aria-label="复制 caritivememory-ops/chatgpt-longniang-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/yy20040412yy/gpt-dragon-girl-pet"><b class="num">58</b><div class="name"><a href="https://github.com/yy20040412yy/gpt-dragon-girl-pet" target="_blank" rel="noopener noreferrer" class="slug">yy20040412yy/gpt-dragon-girl-pet</a> 
+<a href="https://github.com/yy20040412yy/gpt-dragon-girl-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/yy20040412yy/gpt-dragon-girl-pet</a></div>
+<div class="note"><strong>GPT 龙娘桌宠</strong><div>龙娘动作与图集比较。 </div></div><button class="copy" aria-label="复制 yy20040412yy/gpt-dragon-girl-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/AcidHCL/codex-companion"><b class="num">59</b><div class="name"><a href="https://github.com/AcidHCL/codex-companion" target="_blank" rel="noopener noreferrer" class="slug">AcidHCL/codex-companion</a> 
+<a href="https://github.com/AcidHCL/codex-companion" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/AcidHCL/codex-companion</a></div>
+<div class="note"><strong>Codex Companion</strong><div>Codex 桌宠交互与素材方案调研。 </div></div><button class="copy" aria-label="复制 AcidHCL/codex-companion 的地址">复制地址</button></article>
+<article data-url="https://github.com/chenyi380/baili-codex"><b class="num">60</b><div class="name"><a href="https://github.com/chenyi380/baili-codex" target="_blank" rel="noopener noreferrer" class="slug">chenyi380/baili-codex</a> 
+<a href="https://github.com/chenyi380/baili-codex" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/chenyi380/baili-codex</a></div>
+<div class="note"><strong>Baili Codex</strong><div>角色造型选型。 </div></div><button class="copy" aria-label="复制 chenyi380/baili-codex 的地址">复制地址</button></article>
+<article data-url="https://github.com/Wunsch2048/codex-bailong-desktop-pet"><b class="num">61</b><div class="name"><a href="https://github.com/Wunsch2048/codex-bailong-desktop-pet" target="_blank" rel="noopener noreferrer" class="slug">Wunsch2048/codex-bailong-desktop-pet</a> 
+<a href="https://github.com/Wunsch2048/codex-bailong-desktop-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Wunsch2048/codex-bailong-desktop-pet</a></div>
+<div class="note"><strong>Codex 白龙桌宠</strong><div>白龙桌面版参考候选。 </div></div><button class="copy" aria-label="复制 Wunsch2048/codex-bailong-desktop-pet 的地址">复制地址</button></article>
+<article data-url="https://github.com/bittercandy/qingyu-gpt-dragon"><b class="num">62</b><div class="name"><a href="https://github.com/bittercandy/qingyu-gpt-dragon" target="_blank" rel="noopener noreferrer" class="slug">bittercandy/qingyu-gpt-dragon</a> 
+<a href="https://github.com/bittercandy/qingyu-gpt-dragon" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/bittercandy/qingyu-gpt-dragon</a></div>
+<div class="note"><strong>青羽 GPT Dragon</strong><div>白龙角色素材比较。 </div></div><button class="copy" aria-label="复制 bittercandy/qingyu-gpt-dragon 的地址">复制地址</button></article>
+<article data-url="https://github.com/Zheng-baiting/gpt-dragon-pet"><b class="num">63</b><div class="name"><a href="https://github.com/Zheng-baiting/gpt-dragon-pet" target="_blank" rel="noopener noreferrer" class="slug">Zheng-baiting/gpt-dragon-pet</a> 
+<a href="https://github.com/Zheng-baiting/gpt-dragon-pet" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/Zheng-baiting/gpt-dragon-pet</a></div>
+<div class="note"><strong>GPT Dragon Pet</strong><div>白龙图集候选。 </div></div><button class="copy" aria-label="复制 Zheng-baiting/gpt-dragon-pet 的地址">复制地址</button></article></section>
+<section data-kind="survey"><h2>识屏与桌面控制调研 <span>3</span></h2><p>Windows 窗口和视觉交互方案的比较。</p>
+<article data-url="https://github.com/pywinauto/pywinauto"><b class="num">64</b><div class="name"><a href="https://github.com/pywinauto/pywinauto" target="_blank" rel="noopener noreferrer" class="slug">pywinauto/pywinauto</a> 
+<a href="https://github.com/pywinauto/pywinauto" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/pywinauto/pywinauto</a></div>
+<div class="note"><strong>pywinauto</strong><div>Windows 控件读取及桌面交互路线调研。 </div></div><button class="copy" aria-label="复制 pywinauto/pywinauto 的地址">复制地址</button></article>
+<article data-url="https://github.com/microsoft/WindowsAgentArena"><b class="num">65</b><div class="name"><a href="https://github.com/microsoft/WindowsAgentArena" target="_blank" rel="noopener noreferrer" class="slug">microsoft/WindowsAgentArena</a> 
+<a href="https://github.com/microsoft/WindowsAgentArena" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/microsoft/WindowsAgentArena</a></div>
+<div class="note"><strong>Windows Agent Arena</strong><div>Windows 桌面智能体交互方案及测试环境参考。 </div></div><button class="copy" aria-label="复制 microsoft/WindowsAgentArena 的地址">复制地址</button></article>
+<article data-url="https://github.com/obscurid/visionagent"><b class="num">66</b><div class="name"><a href="https://github.com/obscurid/visionagent" target="_blank" rel="noopener noreferrer" class="slug">obscurid/visionagent</a> <small class="warn">404</small>
+<a href="https://github.com/obscurid/visionagent" target="_blank" rel="noopener noreferrer" class="addr">https://github.com/obscurid/visionagent</a></div>
+<div class="note"><strong>VisionAgent 历史链接</strong><div>当时尝试查阅的视觉交互项目。此次 GitHub API 返回 404，保留原地址供辨认。 </div></div><button class="copy" aria-label="复制 obscurid/visionagent 的地址">复制地址</button></article></section>
+<footer><p>根据项目源码、素材署名、早期桥接脚本和调研记录整理。仅在搜索结果中出现、没有进一步查阅记录的项目未计入。表中地址指向上游仓库，具体采用范围见用途说明。</p><p>点击项目名可打开 GitHub。复制当前列表会跳过返回 404 的历史链接，已更名的项目只复制新地址。归档项目仍可查看。</p></footer></main><div id="notice" role="status"></div>
+<dialog id="manual" aria-labelledby="copyTitle"><h2 id="copyTitle">手动复制地址</h2><p>当前浏览器限制了剪贴板访问。请选中下方地址，按 Ctrl+C 或长按复制。</p><textarea readonly aria-label="项目地址"></textarea><button id="selectAll">全选地址</button><button id="closeManual">关闭</button></dialog>
+<script>
+const $=s=>document.querySelector(s), all=s=>Array.from(document.querySelectorAll(s));
+let filter='all',timer;
+function update(){
+const keys=$('#q').value.trim().toLowerCase().split(/\s+/);let count=0;
+all('section').forEach(section=>{let n=0;const head=section.querySelector('h2').firstChild.textContent.trim();
+section.querySelectorAll('article').forEach(row=>{
+ const body=(head+' '+row.textContent).toLowerCase();row.hidden=(filter!=='all'&&section.dataset.kind!==filter)||!keys.every(k=>body.includes(k));if(!row.hidden)n++;
+});section.hidden=!n;section.querySelector('h2 span').textContent=n;count+=n});
+$('#empty').hidden=count>0;$('#count').textContent=count+' 项';$('#allcopy').disabled=!count;
+}
+function info(message){clearTimeout(timer);$('#notice').textContent=message;timer=setTimeout(()=>$('#notice').textContent='',2400)}
+async function copy(values){
+if(!values.length){info('当前仅有失效地址');return}
+const body=values.join('\n');let ok=false;
+try{await navigator.clipboard.writeText(body);ok=true}catch(e){
+const area=document.createElement('textarea');area.value=body;area.style.cssText='position:fixed;left:-9999px';document.body.append(area);area.select();try{ok=document.execCommand('copy')}catch(e){}area.remove()}
+if(ok){info('已复制 '+values.length+' 个地址');return}
+const popup=$('#manual');$('#manual textarea').value=body;
+if(typeof popup.showModal==='function'){if(!popup.open)popup.showModal()}else{popup.setAttribute('open','')}
+selectAll();
+}
+function selectAll(){const area=$('#manual textarea');area.focus();area.select();area.setSelectionRange(0,area.value.length)}
+$('#selectAll').onclick=selectAll;
+$('#closeManual').onclick=()=>{const d=$('#manual');if(typeof d.close==='function')d.close();else d.removeAttribute('open')};
+$('#q').addEventListener('input',update);
+all('[data-key]').forEach(button=>button.onclick=()=>{filter=button.dataset.key;all('[data-key]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));update()});
+all('.copy').forEach(button=>button.onclick=()=>copy([button.closest('article').dataset.url]));
+$('#allcopy').onclick=()=>copy(all('article').filter(r=>!r.hidden&&!r.querySelector('.warn')).map(r=>r.dataset.url));
+</script></body></html>
