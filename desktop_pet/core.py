@@ -504,7 +504,8 @@ class Service:
         self.memories = MemoryBook(store.db)
         self.profiles = ProfileActions(store, qq, bili, CHARACTERS[self.host][1])
         self.reminders = Reminders(store.db, self.zone)
-        self.checks = CommentChecks(store.db, self.bilibili.get("mention_uid"))
+        self.checks = CommentChecks(store.db, self.bilibili.get("mention_uid"),
+                                    video_lookup=getattr(bili, "comment_video", None))
         self.desk = Desk(store, self.journal, self.zone, self.checks)
         self.videos = self.desk.videos
         self.follow_up: FollowUp | None = None

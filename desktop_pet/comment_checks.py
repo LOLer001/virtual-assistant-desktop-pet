@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from http.client import HTTPException
 import json
 import re
@@ -22,7 +24,7 @@ _RETRY_DELAYS = (120, 900, 3600)
 _LABELS = {
     "pending": "待核对",
     "visible": "公开可见",
-    "missing": "暂未查到评论",
+    "missing": "访客暂未查到评论",
     "unavailable": "暂时无法核对",
 }
 
@@ -54,11 +56,16 @@ def _has_mention(content: object, recipient: int | None) -> bool:
     return False
 
 
-def _check_public(bvid: str, rpid: int, recipient: int | None) -> _Result:
+def _check_public(bvid: str, rpid: int, recipient: int | None,
+                  video_lookup: Callable[[str], dict] | None = None) -> _Result:
     """Only accept the requested root comment on its original video, without login cookies."""
     if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or not _account(rpid):
         return _Result("unavailable")
-    video = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}))
+    # Metadata may require a signed-in viewer. The comment itself must always
+    # come from a fresh visitor request, without cookies or shared openers.
+    video = video_lookup(bvid) if video_lookup else _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}))
+    if not isinstance(video, dict):
+        return _Result("unavailable")
     aid = _account(video.get("aid"))
     if not aid or video.get("bvid") != bvid:
         return _Result("unavailable")
@@ -90,8 +97,10 @@ def _check_public(bvid: str, rpid: int, recipient: int | None) -> _Result:
 class CommentChecks:
     """Check recent root receipts once, with bounded retries for missing or incomplete results."""
 
-    def __init__(self, db: sqlite3.Connection, mention_uid: int | str | None):
+    def __init__(self, db: sqlite3.Connection, mention_uid: int | str | None, *,
+                 video_lookup: Callable[[str], dict] | None = None):
         self.db = db
+        self.video_lookup = video_lookup
         self.mention_uid = _account(mention_uid)
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS comment_check (
@@ -115,7 +124,8 @@ class CommentChecks:
             return False
         target, rpid, requested, attempts = row
         try:
-            report = await asyncio.to_thread(_check_public, target, rpid, self.mention_uid if requested else None)
+            lookup = partial(_check_public, video_lookup=self.video_lookup) if self.video_lookup else _check_public
+            report = await asyncio.to_thread(lookup, target, rpid, self.mention_uid if requested else None)
         except (BilibiliError, HTTPException, OSError, ValueError, RecursionError):
             report = _Result("unavailable")
         now = time.time()

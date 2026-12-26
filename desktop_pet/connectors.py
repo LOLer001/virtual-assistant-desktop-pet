@@ -837,6 +837,13 @@ class BiliClient:
         except FileNotFoundError:
             return {}
 
+    def comment_video(self, bvid: str) -> dict:
+        """Resolve only the public video identifiers. Never return the session or request headers."""
+        if not isinstance(bvid, str) or not _BV.fullmatch(bvid):
+            raise ValueError("Invalid video ID.")
+        video = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=_cookie_header(self._cookies())))
+        return {key: video.get(key) for key in ("bvid", "aid", "title")}
+
     def describe(self, url: str, *, research_topic: str = "") -> dict | None:
         """Return public metadata and any accessible caption excerpt for a video URL."""
         target = url.strip() if isinstance(url, str) else ""
