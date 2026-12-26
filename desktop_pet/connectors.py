@@ -763,7 +763,8 @@ def _topic_title_rank(title: object, terms: tuple[str, ...]) -> tuple[int, int]:
     return aliases_present, full_names_present
 
 
-def _search_videos(keywords: tuple[str, ...], headers: dict, *, partial: bool = False) -> list:
+def _search_videos(keywords: tuple[str, ...], headers: dict, *, partial: bool = False,
+                   page: int = 1, limit: int = 12) -> list:
     nav = _bili_data(_http(_API, _NAV, headers=headers), extra_codes=(-101,))
     results = []
     last_failure = None
@@ -771,7 +772,7 @@ def _search_videos(keywords: tuple[str, ...], headers: dict, *, partial: bool = 
         try:
             body = _bili_data(_http(
                 _API, _SEARCH, headers=headers,
-                params=_signed(nav, {"search_type": "video", "keyword": keyword, "page": 1}),
+                params=_signed(nav, {"search_type": "video", "keyword": keyword, "page": page}),
             ))
         except BilibiliError as exc:
             if not partial or exc.code in _COMMENT_BLOCKED:
@@ -779,7 +780,7 @@ def _search_videos(keywords: tuple[str, ...], headers: dict, *, partial: bool = 
             last_failure = exc
             continue
         items = body.get("result")
-        results.append(items[:12] if isinstance(items, list) else [])
+        results.append(items[:limit] if isinstance(items, list) else [])
     if not results and last_failure is not None:
         raise last_failure
     return [item for group in zip_longest(*results) for item in group if item is not None]
@@ -871,6 +872,11 @@ class BiliClient:
         return video
 
     def discover(self, topics: tuple[str, ...]) -> list[dict]:
+        # Direct user searches can intentionally revisit a previously shared video.
+        return self.discover_unseen(topics, frozenset())
+
+    def discover_unseen(self, topics: tuple[str, ...], excluded: frozenset[str]) -> list[dict]:
+        """Skip prior discoveries before spending the four places in the shortlist."""
         cookies = self._cookies()
         headers = _cookie_header(cookies)
         choices = [normalize("NFKC", value).strip() for value in topics if isinstance(value, str)]
@@ -878,51 +884,63 @@ class BiliClient:
                    and not _PRIVATE_VALUE.search(value)]
         if topics and not choices:
             return []
-        multi_query = False
-        if choices:
-            topic = random.choice(choices)
+        keywords = ()
+        limit = 20 if excluded else 12
+        topic = random.choice(choices) if choices else ""
+        if topic:
             keywords = _topic_search_keywords(topic)
             if not keywords:
                 return []
-            multi_query = len(keywords) > 1
-            candidates = _search_videos(keywords, headers)
+            candidates = _search_videos(keywords, headers, limit=limit)
         elif cookies:
-            topic = ""
             nav = _verified_login(cookies)
             body = _bili_data(_http(_API, _FEED, headers=headers, params=_signed(
-                nav, {"fresh_type": 3, "ps": 12, "fresh_idx": 1},
+                nav, {"fresh_type": 3, "ps": limit, "fresh_idx": 1},
             )))
             candidates = body.get("item")
         else:
-            topic = ""
-            body = _bili_data(_http(_API, _POPULAR, headers=headers, params={"pn": 1, "ps": 12}))
+            body = _bili_data(_http(_API, _POPULAR, headers=headers, params={"pn": 1, "ps": limit}))
             candidates = body.get("list")
         if not isinstance(candidates, list):
             return []
+        multi_query = len(keywords) > 1
         if multi_query:
             terms = _topic_terms(topic)
             candidates = [item for item in candidates if isinstance(item, dict)]
             candidates.sort(key=lambda item: _topic_title_rank(item.get("title"), terms), reverse=True)
         seen = set()
         result = []
-        for item in (candidates if multi_query else candidates[:12]):
-            bvid = item.get("bvid") if isinstance(item, dict) else None
-            if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or bvid in seen:
-                continue
-            if len(seen) == 12:
-                break
-            seen.add(bvid)
-            try:
-                details = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=headers))
-            except BilibiliError as exc:
-                if exc.code in _COMMENT_BLOCKED:
-                    raise
-                continue
-            public_video = _public_video(bvid, details)
-            if public_video and (not topic or _topic_matches(item, topic, details)):
-                result.append(public_video)
-            if not multi_query and len(result) >= 4:
-                break
+
+        def collect(batch: list) -> bool:
+            skipped = False
+            for item in (batch if multi_query else batch[:limit]):
+                bvid = item.get("bvid") if isinstance(item, dict) else None
+                if not isinstance(bvid, str) or not _BV.fullmatch(bvid) or bvid in seen:
+                    continue
+                if bvid in excluded:
+                    skipped = True
+                    continue
+                if len(seen) >= 12:
+                    break
+                seen.add(bvid)
+                try:
+                    details = _bili_data(_http(_API, _VIDEO, params={"bvid": bvid}, headers=headers))
+                except BilibiliError as exc:
+                    if exc.code in _COMMENT_BLOCKED:
+                        raise
+                    continue
+                public_video = _public_video(bvid, details)
+                if public_video and (not topic or _topic_matches(item, topic, details)):
+                    result.append(public_video)
+                if not multi_query and len(result) >= 4:
+                    break
+            return skipped
+
+        skipped = collect(candidates)
+        # Only one additional page, with the original keyword and the same
+        # twelve-detail budget. Never retry an access rejection or switch topics.
+        if skipped and not result and len(seen) < 12 and len(keywords) == 1:
+            collect(_search_videos(keywords, headers, page=2, limit=limit))
         if multi_query:
             result.sort(key=lambda video: _topic_title_rank(video["title"], terms), reverse=True)
         return result[:4]

@@ -392,6 +392,16 @@ class Store:
     def has_attempt(self, kind: str, target: str) -> bool:
         return self.db.execute("SELECT 1 FROM action WHERE kind=? AND target=?", (kind, target)).fetchone() is not None
 
+    def discovery_exclusions(self) -> frozenset[str]:
+        """Snapshot on the DB thread, including uncertain writes that must not be replayed."""
+        rows = self.db.execute("""
+            SELECT target FROM action WHERE kind='discover'
+            UNION
+            SELECT target FROM action WHERE kind IN ('share', 'comment')
+            GROUP BY target HAVING COUNT(DISTINCT kind)=2
+        """)
+        return frozenset(row[0] for row in rows)
+
     def reserve(self, kind: str, target: str) -> bool:
         # An uncertain platform write must not be replayed after a crash or disconnect.
         with self.db:
@@ -1258,7 +1268,12 @@ class Service:
         initial_topics = self.store.get("topics", [])
         topics = self._browse_topics()
         self.display.write("browsing", "正在浏览 B 站" + (" · " + topics[0] if topics else ""))
-        candidates = await asyncio.to_thread(self.bili.discover, topics)
+        discover_unseen = getattr(self.bili, "discover_unseen", None)
+        if callable(discover_unseen):
+            candidates = await asyncio.to_thread(discover_unseen, topics, self.store.discovery_exclusions())
+        else:
+            candidates = await asyncio.to_thread(self.bili.discover, topics)
+        # Keep the live check: a concurrent QQ request can consume a result during the search.
         picks = [item for raw in candidates if (item := verified_work(raw))]
         available = [item for item in picks if not self.store.has_attempt("discover", item["id"])
                      and (not self.store.has_attempt("share", item["id"])
