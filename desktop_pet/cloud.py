@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tarfile
 import time
-from urllib.parse import urlsplit
 
 from .cloud_link import LINK, LinkError, check_link, check_target, compose, linked, read_link, remote_dir, request, ssh
 from .cloud_state import MAX_DATABASE, portable_settings, snapshot
@@ -298,31 +297,51 @@ def resume(home: Path, host: str) -> None:
 
 
 def bili_scan(home: Path, host: str) -> None:
-    import qrcode
-    import tempfile
-    import webbrowser
-    link = read_link(home, host)
-    command = (f'cd {remote_dir(host)} && test "$(cat owner)" = {link["node"]} && '
-               f'{compose(host)} exec -T assistant python -B -m desktop_pet.cloud_node bilibili')
-    with subprocess.Popen(ssh(link["target"], command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
-        try:
-            data = json.loads(proc.stdout.readline(8192))
-            url = urlsplit(data["url"])
-            if (data["node"] != link["node"] or url.scheme != "https" or url.netloc != "account.bilibili.com"
-                    or url.path != "/h5/account-h5/auth/scan-web"):
-                raise LinkError("云端身份或登录地址不正确。")
-            with tempfile.TemporaryDirectory() as temp:
-                path = Path(temp) / "login.png"
-                qrcode.make(data["url"]).save(path)
-                if not webbrowser.open(path.as_uri()):
-                    raise LinkError("无法打开 B 站登录窗口。")
-                if proc.wait(205) or proc.stdout.readline(20).strip() != b"ok":
+    """The same entry point works before deployment, in the cloud and after a return."""
+    from .__main__ import instance_lock
+    from .bili_signin import checked_url, present
+    from .connectors import bilibili_login
+
+    link = read_link(home, host) if linked(home) else None
+    if link and link.get("returning"):
+        raise LinkError("请先完成回迁再登录 B 站。")
+    settings = read_json(home / "settings.json")
+    if settings.get("host") != host:
+        raise LinkError("本机助手配置不匹配。")
+
+    def action(display, attempt):
+        if not link:
+            if linked(home):
+                raise LinkError("助手已切换运行位置，请重新打开登录窗口。")
+            bili = settings.get("bilibili", {})
+            path = home / (bili.get("session_path") or "bilibili-session.json")
+            bilibili_login(path, show=display, exclude=bili.get("mention_uid"),
+                           identity_ok=lambda _: not attempt.cancelled.is_set() and not linked(home))
+            return
+        if read_link(home, host) != link:
+            raise LinkError("云端绑定已改变，请重新打开登录窗口。")
+        command = (f'cd {remote_dir(host)} && test "$(cat owner)" = {link["node"]} && '
+                   f'{compose(host)} exec -T assistant python -B -m desktop_pet.cloud_node bilibili')
+        with subprocess.Popen(ssh(link["target"], command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+            try:
+                attempt.attach(proc)
+                data = json.loads(proc.stdout.readline(8192))
+                if data.get("node") != link["node"]:
+                    raise LinkError("云端身份不正确。")
+                display(checked_url(data.get("url")))
+                if proc.wait(205) or proc.stdout.readline(20).strip() != b"ok" or read_link(home, host) != link:
                     raise LinkError("B 站未确认登录，请检查是否使用了助手账号。")
-                print("云端 B 站登录已核验。")
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+
+    with instance_lock(home / "bili-login.lock") as own:
+        if not own:
+            raise LinkError("已有 B 站登录窗口，请在原窗口操作。")
+        present(host, bool(link), action)
+    print("云端 B 站登录已核验。" if link else "本机 B 站登录已核验。")
 
 
 def merge_return(home: Path, link: dict, result: dict) -> None:

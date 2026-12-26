@@ -41,6 +41,7 @@ desktop_pet/assets/stickers/fish-surprised.gif
 desktop_pet/avatar.py
 desktop_pet/avatar_intent.py
 desktop_pet/bili_profile.py
+desktop_pet/bili_signin.py
 desktop_pet/bubble_surface.py
 desktop_pet/chat_intents.py
 desktop_pet/cloud.py

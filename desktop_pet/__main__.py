@@ -263,15 +263,8 @@ def main(argv: list[str] | None = None) -> int:
                 if own:
                     show(home, settings)
         elif args.command == "bilibili-login":
-            if linked(home):
-                from .cloud import bili_scan
-                bili_scan(home, host)
-                return 0
-            from .connectors import bilibili_login
-
-            session = settings.get("bilibili", {}).get("session_path", "bilibili-session.json")
-            bilibili_login(home / session)
-            print("B 站扫码登录成功。")
+            from .cloud import bili_scan
+            bili_scan(home, host)
         else:
             running = bool(_run_metadata(home))
             try:
