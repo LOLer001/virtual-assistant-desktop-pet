@@ -837,6 +837,10 @@ class BiliClient:
         except FileNotFoundError:
             return {}
 
+    def comment_author_view(self, bvid: str, aid: int, rpid: int, recipient: int | None) -> bool | None:
+        from .comment_checks import _author_confirmation
+        return _author_confirmation(bvid, aid, rpid, recipient, self._cookies())
+
     def comment_video(self, bvid: str) -> dict:
         """Resolve only the public video identifiers. Never return the session or request headers."""
         if not isinstance(bvid, str) or not _BV.fullmatch(bvid):

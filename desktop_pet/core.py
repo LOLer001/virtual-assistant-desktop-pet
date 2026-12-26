@@ -505,7 +505,8 @@ class Service:
         self.profiles = ProfileActions(store, qq, bili, CHARACTERS[self.host][1])
         self.reminders = Reminders(store.db, self.zone)
         self.checks = CommentChecks(store.db, self.bilibili.get("mention_uid"),
-                                    video_lookup=getattr(bili, "comment_video", None))
+                                    video_lookup=getattr(bili, "comment_video", None),
+                                    author_lookup=getattr(bili, "comment_author_view", None))
         self.desk = Desk(store, self.journal, self.zone, self.checks)
         self.videos = self.desk.videos
         self.follow_up: FollowUp | None = None

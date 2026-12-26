@@ -125,6 +125,12 @@ try {
         $runtimeArgs = @('-m', 'desktop_pet', '--home', (Join-Path $installRoot $hostName), '--host', $hostName)
         Invoke-PetNative -Executable $petPython -ArgumentList ($runtimeArgs + @('status'))
 
+        try {
+            & (Join-Path $PSScriptRoot 'install-recall.ps1') -Target $hostName
+        } catch {
+            Write-Warning "Recall shortcut unavailable for $hostName. Run scripts\install-recall.ps1 to retry."
+        }
+
         if (!$SkipHostRegistration -and $hostName -eq 'codex') {
             $codex = Find-HostExecutable -CandidateCommands @('codex.exe', 'codex.cmd') -ProcessName 'codex'
             if ($codex) {

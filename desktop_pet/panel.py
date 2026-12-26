@@ -1,6 +1,7 @@
 """On-demand local desktop journal. Both pet hosts use their own SQLite file."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import closing
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from . import cloud_link
 from .comment_checks import CommentChecks
+from .connectors import BiliClient
 from .continuity import CompanionJournal
 from .core import Store, _STYLES
 from .desk import Desk, daily_counts, focus_until, set_focus, set_reset_watch
@@ -132,6 +134,22 @@ class PanelData:
         action, value = request.get("action"), request.get("value")
         rid = request.get("id")
         valid_id = type(rid) is int and 0 < rid < 2**53
+        if action == "recheck":
+            # Only review the assistant's own recent receipts. No arbitrary URLs,
+            # no retries of the original write and no changes to posting controls.
+            item = next((x for x in self.checks.recent(12) if x["url"] == value), None)
+            if not item or not isinstance(value, str):
+                raise ValueError("请从最近的评论中选择。")
+            if time.time() - item["checked_at"] < 60:
+                return "刚核验过这条评论，稍后再试。"
+            path = self.home / (self.bili.get("session_path") or "bilibili-session.json")
+            client = BiliClient(path, self.bili.get("mention_uid"))
+            self.checks.video_lookup = client.comment_video
+            self.checks.author_lookup = client.comment_author_view
+            if not asyncio.run(self.checks.recheck(value.rsplit("/", 1)[-1])):
+                raise ValueError("没有找到这条评论的回执。")
+            current = next((x for x in self.checks.recent(12) if x["url"] == value), None)
+            return current["label"] if current else "已更新评论核验结果。"
         if action == "focus":
             set_focus(self.store, value)
             return "已开始专注。" if value else "专注已结束。"

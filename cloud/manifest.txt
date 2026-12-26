@@ -68,6 +68,7 @@ desktop_pet/model_routes.py
 desktop_pet/news_workbook.py
 desktop_pet/overlay.py
 desktop_pet/panel.py
+desktop_pet/pet_visibility.py
 desktop_pet/panel/index.html
 desktop_pet/panel/journal.css
 desktop_pet/panel/journal.js

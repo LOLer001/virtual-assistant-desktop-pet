@@ -187,10 +187,13 @@ def _stop(home: Path) -> None:
     raise RuntimeError("停止请求已提交，后台仍在结束当前操作")
 
 
-def _show(home: Path, host: str) -> None:
+def _show(home: Path, host: str, *, recall: bool = False) -> None:
     from .overlay import run
+    from .pet_visibility import request_recall
 
     with instance_lock(home / "pet.lock") as own:
+        if recall or not own:
+            request_recall(home)
         if own:
             run(home, host)
 
@@ -206,7 +209,7 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
     bind = commands.add_parser("bind-napcat", help="绑定本机 NapCat 的登录状态和扫码入口")
     bind.add_argument("--runtime", type=Path, required=True, help="包含 config/webui.json 的工作目录")
     bind.add_argument("--engine", type=Path, help="可选，仅用于自动拉起已核验的独立 QQ 运行目录")
-    for name in ("status", "stop", "run", "pet", "panel", "demo", "bilibili-login", "qq-login"):
+    for name in ("status", "stop", "run", "pet", "recall", "panel", "demo", "bilibili-login", "qq-login"):
         commands.add_parser(name)
     return parser.parse_args(argv)
 
@@ -239,8 +242,8 @@ def main(argv: list[str] | None = None) -> int:
             _start(home, host, args.no_pet)
         elif args.command == "stop":
             _stop(home)
-        elif args.command == "pet":
-            _show(home, host)
+        elif args.command in {"pet", "recall"}:
+            _show(home, host, recall=args.command == "recall")
         elif args.command == "panel":
             from .panel import open_panel
 

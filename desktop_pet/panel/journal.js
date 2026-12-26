@@ -162,9 +162,16 @@ function checkRow(item,compact=false) {
   const color = item.status === "visible" ? "green" : item.status === "pending" ? "purple" : "peach";
   const status = `<span class="pill ${color}">${escapeText(item.label)}</span>`;
   const checked = item.checked_at ? `核验于 ${stamp(item.checked_at,true)}` : "等待核验";
+  const mention = item.author_mention_verified
+    ? "作者页的 @ 对象正确。暂时无法确认对方是否收到通知。"
+    : "已请求 @，公开提及尚未核实。";
+  const appeal = item.status === "missing"
+    ? '<a class="link" href="https://www.bilibili.com/blackboard/cmmnty-appeal.html" target="_blank" rel="noreferrer noopener">B 站官方申诉</a>'
+    : "";
   return `<div class="row"><div class="copy">${anchor(item.url,item.title || "打开这条视频")}
     <p>${escapeText(item.body)}</p><div class="inline hint">${status}<small>${checked}</small></div>
-    ${!compact && item.mention_requested && !item.mention_verified && item.status!=="visible" ? '<p>已请求 @，公开提及尚未核实。</p>' : ""}
+    ${!compact && item.mention_requested && !item.mention_verified && item.status!=="visible" ? `<p>${mention}</p>` : ""}
+    ${!compact ? `<div class="inline">${button("重新核验","recheck","link",item.url,"reload")}${appeal}</div>` : ""}
     </div></div>`;
 }
 function works() {
@@ -316,6 +323,11 @@ document.addEventListener("click",async event=>{
     if(!data) return;
     if(action==="checks") return await navigate("works","checks");
     if(action==="works" || action==="tasks") return await navigate(action);
+    if(action==="recheck") {
+      btn.disabled = true;
+      try { return await mutate({action,value:id}); }
+      finally { btn.disabled = false; }
+    }
     if(action==="save") return await mutate({action,value:id});
     if(action==="unsave") return await mutate({action,id:Number(id)});
     if(action==="focus") return await mutate({action,value:Number(id)});

@@ -31,6 +31,7 @@ import webbrowser
 from . import cloud_link, desktop_screensense
 from .bubble_surface import BUBBLE_INSET, BubbleSurface
 from .launcher import start_child
+from .pet_visibility import Visibility, home_position, raise_overlay
 from .qq_status import BINDING, LABELS, NEEDS_USER
 
 if TYPE_CHECKING:
@@ -659,6 +660,8 @@ class PetOverlay:
         self._missing_updates = 0
         self._launch_error = ""
         self._pending_windows = {}
+        self._visibility = Visibility(home)
+        self._visibility_failed = False
         self.portrait = None
         self.photo = None
         self.animations: dict[str, _Animation] = {}
@@ -831,7 +834,41 @@ class PetOverlay:
         self.canvas.itemconfigure(self.glyph, fill=self.status.color,
                                   text=_GLYPHS.get(self.status.activity, ""))
 
+    def _return_to_work_area(self, x: int, y: int) -> None:
+        self._finish_travel(monotonic())
+        self.next_roam = monotonic() + 12
+        self.drag = None
+        self.dragged = False
+        _place(self.root, x, y)
+        raise_overlay(self.root)
+        if self.bubble is not None:
+            self._update_bubble()
+
+    def _recall(self) -> None:
+        from .settings import write_json
+
+        self._dismiss_bubbles()
+        if not self.root.winfo_ismapped():
+            self.root.deiconify()
+        self.root.update_idletasks()
+        x, y = home_position(_work_area(self.root, 0, 0), self.WIDTH, self.HEIGHT)
+        self._return_to_work_area(x, y)
+        self._preview_animation("waving")
+        try:
+            write_json(self.home / "pet-position.json", {"x": x, "y": y})
+        except OSError:
+            pass
+
     def _poll_status(self) -> None:
+        guard = getattr(self, "_visibility", None)
+        if guard is not None:
+            try:
+                guard.tick(self)
+                self._visibility_failed = False
+            except Exception as exc:
+                if not self._visibility_failed:
+                    _log.warning("桌宠显示检查失败，稍后重试 (%s)", type(exc).__name__)
+                self._visibility_failed = True
         try:
             self._refresh_status()
         except Exception as exc:
