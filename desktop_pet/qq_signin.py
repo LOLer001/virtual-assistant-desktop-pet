@@ -123,7 +123,10 @@ def show(home: Path, settings: dict):
         nonlocal session
         try:
             if session is None:
-                session = LoginSession(NapCat(home, settings["qq"], qq_token(home)))
+                from .cloud_link import RemoteLogin, linked
+                client = (RemoteLogin(home, settings["host"]) if linked(home)
+                          else NapCat(home, settings["qq"], qq_token(home)))
+                session = LoginSession(client)
             return session.poll(time.monotonic(), force)
         except (ValueError, KeyError, TypeError):
             return "config", None
@@ -177,4 +180,6 @@ def show(home: Path, settings: dict):
     try:
         root.mainloop()
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        if session is not None and hasattr(session.client, "close"):
+            pool.submit(session.client.close)
+        pool.shutdown(wait=False)

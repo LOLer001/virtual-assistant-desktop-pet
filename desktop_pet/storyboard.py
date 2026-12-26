@@ -163,9 +163,68 @@ def fetch_frame_sheet(bvid: str, cid: int, duration_seconds: int) -> tuple[bytes
         return None
 
 
+def _linux_lines(montage: Image.Image):
+    lines = _tesseract(montage)
+    # Large titles become much taller than a normal OCR line after the 2x
+    # subtitle pass. Re-read just once at a size closer to ordinary print.
+    if any(line.height * montage.height >= 56 for line in lines):
+        smaller = montage.resize((round(montage.width * 3 / 8), round(montage.height * 3 / 8)),
+                                 Image.Resampling.LANCZOS)
+        candidates = _tesseract(smaller)
+        for i, line in enumerate(lines):
+            if line.height * montage.height < 56:
+                continue
+            matches = [alt for alt in candidates if abs((line.y + line.height / 2) - (alt.y + alt.height / 2))
+                       < line.height / 3 and alt.x < line.x + line.width and line.x < alt.x + alt.width]
+            for alt in matches:
+                if len(alt.text) > len(line.text) and line.text in alt.text:
+                    lines[i] = alt
+                    break
+    return lines
+
+
+def _tesseract(montage: Image.Image):
+    """Local, bounded OCR of public Bilibili frames only. Never pass provider credentials."""
+    import subprocess
+    from .desktop_screensense import VisualLine
+
+    stream = BytesIO()
+    montage.save(stream, "PNG")
+    try:
+        run = subprocess.run(
+            ["/usr/bin/tesseract", "stdin", "stdout", "-l", "chi_sim+eng", "--psm", "11", "tsv"],
+            input=stream.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12,
+            env={"LANG": "C.UTF-8", "OMP_THREAD_LIMIT": "1"}, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if run.returncode or len(run.stdout) > 1024 * 1024:
+        return []
+    groups = {}
+    for row in run.stdout.decode("utf-8", errors="replace").splitlines()[:6000]:
+        cells = row.split("\t", 11)
+        if len(cells) != 12 or cells[0] != "5" or not cells[-1].strip():
+            continue
+        try:
+            x, y, w, h = map(int, cells[6:10])
+            if (not 55 <= float(cells[10]) <= 100 or not 0 <= x < x + w <= montage.width
+                    or not 0 <= y < y + h <= montage.height):
+                continue
+        except ValueError:
+            continue
+        groups.setdefault(tuple(cells[1:5]), []).append((x, y, x + w, y + h, cells[-1].strip()))
+    lines = []
+    for tokens in groups.values():
+        text = " ".join(item[-1] for item in tokens)
+        text = re.sub(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])", "", text)
+        x, y = min(t[0] for t in tokens), min(t[1] for t in tokens)
+        w, h = max(t[2] for t in tokens) - x, max(t[3] for t in tokens) - y
+        lines.append(VisualLine(text, x / montage.width, y / montage.height, w / montage.width, h / montage.height))
+    return lines
+
+
 def read_frame_text(image: bytes, timestamps: Sequence[int]) -> str:
-    """Read visible text from the actual storyboard samples using local Windows OCR."""
-    if (sys.platform != "win32" or not isinstance(image, bytes) or not 4 <= len(image) <= _IMAGE_LIMIT
+    """Read visible text from storyboard samples using Windows OCR or local Linux Tesseract."""
+    if (sys.platform not in ("win32", "linux") or not isinstance(image, bytes) or not 4 <= len(image) <= _IMAGE_LIMIT
             or not isinstance(timestamps, (tuple, list)) or not 1 <= len(timestamps) <= 4
             or any(type(second) is not int or not 0 <= second <= 86400 for second in timestamps)
             or any(earlier >= later for earlier, later in zip(timestamps, timestamps[1:]))):
@@ -188,9 +247,11 @@ def read_frame_text(image: bytes, timestamps: Sequence[int]) -> str:
                 tile = sheet.crop((x, y, x + width, y + height)).convert("RGB")
                 montage.paste(tile.resize(scaled, Image.Resampling.LANCZOS), (0, index * row_stride))
 
-        from .desktop_screensense import _recognize_visual
-
-        recognized = _recognize_visual(montage)
+        if sys.platform == "linux":
+            recognized = _linux_lines(montage)
+        else:
+            from .desktop_screensense import _recognize_visual
+            recognized = _recognize_visual(montage)
     except (ImportError, OSError, ValueError, struct.error, Image.DecompressionBombError):
         return ""
 

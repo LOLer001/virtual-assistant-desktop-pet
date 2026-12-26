@@ -15,6 +15,7 @@ import time
 import webbrowser
 from zoneinfo import ZoneInfo
 
+from . import cloud_link
 from .comment_checks import CommentChecks
 from .continuity import CompanionJournal
 from .core import Store, _STYLES
@@ -91,6 +92,16 @@ class PanelData:
         except (OSError, ValueError):
             live = {}
         online = bool(live.get("qq_connected") and status.activity not in ("offline", "stopped", "waiting_configuration"))
+        from .model_routes import saved_status
+        from .cloud_node import healthy
+        cloud = (self.home / "node.json").is_file()
+        if cloud and not healthy(self.home):
+            online = False
+        try:
+            provider = read_json(self.home / "settings.json").get("provider", {})
+        except (OSError, ValueError):
+            provider = {}
+        models = saved_status(self.home, self.host, provider)
         session = self.bili.get("session_path") or "bilibili-session.json"
         cards = self.memories.items() if private else []
         current = self.store.get("news")
@@ -103,6 +114,9 @@ class PanelData:
             current = {"time": current["time"], "due_at": due.timestamp()}
         return {
             "name": PERSONAS[self.host][1], "host": self.host, "online": online, "paired": self.qq_paired,
+            "mode": "cloud" if cloud else "local", "service_ok": healthy(self.home) if cloud else online,
+            "models": {key: models.get(key) for key in ("mode", "verified", "chat", "model", "background", "next_check", "check_ok")},
+            "updated_at": live.get("updated_at", ""),
             "bili_saved": (self.home / session).is_file(), "activity": status.caption, "detail": status.detail,
             "url": status.url if PUBLIC_WORK.fullmatch(status.url) else "", "timezone": self.zone.key,
             "focus_until": focus_until(self.store), "counts": daily_counts(self.store.db, self.zone),
@@ -233,6 +247,15 @@ class _Handler(BaseHTTPRequestHandler):
     def _access(self, request: dict | None = None):
         self.server.last_request = time.monotonic()
         try:
+            if cloud_link.linked(self.server.home):
+                op = "action" if request is not None else "private" if self.path == "/api/private" else "overview"
+                try:
+                    result = self.server.remote.request(op, request)
+                except cloud_link.LinkError:
+                    return self._json({"error": "云端尚未确认操作，请刷新核对，避免重复提交。"}, 503)
+                self._json(result)
+                self.server.ready = True
+                return
             with closing(Store(self.server.home / "state.sqlite3")) as store:
                 panel = PanelData(self.server.home, self.server.settings, store)
                 if request is None:
@@ -251,6 +274,7 @@ class PanelServer(ThreadingHTTPServer):
     def __init__(self, home: Path, settings: dict):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.home, self.settings = home, settings
+        self.remote = cloud_link.Session(home, settings["host"])
         self.address = f"127.0.0.1:{self.server_port}"
         self.origin = f"http://{self.address}"
         self.key = secrets.token_urlsafe(32)
@@ -259,6 +283,11 @@ class PanelServer(ThreadingHTTPServer):
         self.files = {**_FILES, "/portrait.png": ("image/png", _ROOT / "assets" / f"{pet}.png")}
         self.last_request = time.monotonic()
         self.timeout = 2
+
+    def server_close(self):
+        if hasattr(self, "remote"):
+            self.remote.close()
+        super().server_close()
 
     def get_request(self):
         connection, address = super().get_request()

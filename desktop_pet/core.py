@@ -484,6 +484,7 @@ class Service:
         self.local_vision = local_vision
         self.journal = CompanionJournal(home)
         self.host = settings.get("host", "codex")
+        self.cloud = (home / "node.json").is_file()
         self.sharing = settings.get("sharing", {})
         self.bilibili = settings.get("bilibili", {})
         news = settings.get("news", {})
@@ -817,10 +818,25 @@ class Service:
         await self.qq.send(reply)
         return ""
 
+    def _first_delivery(self, event: str) -> bool:
+        """Bound replay protection to this sender and event, never to the words they chose."""
+        message_id = getattr(event, "message_id", "")
+        sent_at = getattr(event, "sent_at", 0)
+        if not message_id or not sent_at:
+            return True
+        qq = self.settings.get("qq", {})
+        raw = f"{qq.get('bot_id')}/{qq.get('peer_id')}/{message_id}/{sent_at}"
+        key = blake2s(raw.encode(), digest_size=16).hexdigest()
+        prior = self.store.get("recent_qq_fingerprints", [])
+        if key in prior:
+            return False
+        self.store.set("recent_qq_fingerprints", prior[-255:] + [key])
+        return True
+
     async def on_message(self, incoming: str) -> None:
         event = incoming
         incoming = private_input(incoming.strip())[:1400]
-        if not incoming:
+        if not incoming or not self._first_delivery(event):
             return
         self._last_message = time.monotonic()
         arrived = time.time()
@@ -830,6 +846,21 @@ class Service:
             self.display.write("thinking", "正在想怎么回这条 QQ 消息")
             try:
                 previous, self.follow_up = self.follow_up, None
+                query = simple_request(incoming)
+                if (query in {"云端状态", "云端在线吗", "运行在哪", "你跑在哪里", "服务状态", "运行状态",
+                              "你在云端吗", "你在服务器上吗", "你现在跑在哪", "你在哪运行"}
+                        or re.fullmatch(r"(?:如果|要是)?(?:我|这台)?(?:把)?(?:我的)?(?:电脑|电脑端)?"
+                                        r"(?:关机|关了|关掉|下线|断网)(?:了|后|以后|之后|的话)?[ ,]*"
+                                        r"(?:你|咱俩|我们)?(?:还|也)?(?:可以|能|会|在|正常|继续){0,4}"
+                                        r"(?:正常|继续)?(?:聊天|收发消息|回我|回复我|回消息|工作|运行|在线)(?:吗|么|不)?", query)):
+                    place = "云端独立运行，电脑关机后仍可私聊" if self.cloud else "电脑本地运行，关机后会离线"
+                    model_info = self.router.describe() if self.router else ""
+                    upcoming = len(self.reminders.upcoming(100))
+                    note = "屏幕观察和桌面动作要等电脑开机。" if self.cloud else ""
+                    await self.qq.send(f"我在{place}。{note}当前有 {upcoming} 条待办提醒。{model_info}")
+                    self.profiles.end_topic()
+                    self.reminders.follow_up = self.memories.last = None
+                    return
                 active = fresh(event)
                 if not active and re.search(
                         r"头像|昵称|改名|人设|记住|提醒|记忆|收藏|专注|定时|以后|开启|关闭|取消|每[天周日隔]", incoming):
@@ -847,7 +878,7 @@ class Service:
                     self.profiles.end_topic()
                     await self.qq.send(private_action)
                     subject = "记忆卡" if memory_action else "提醒"
-                    self.journal.record("qq", "local_request", f"刚才处理了私人{subject}请求，内容只在本机，不能猜测详情。")
+                    self.journal.record("qq", "local_request", f"刚才处理了私人{subject}请求，不可猜测或复述私人内容。")
                     return
                 if active and await self.profiles.handle(event, model=self.model):
                     if self.profiles.note:
@@ -869,6 +900,7 @@ class Service:
                               "记喜好用「记住我喜欢无糖拿铁」「记忆列表」。\n"
                               "想换我的 QQ 或 B 站头像、昵称，发「头像帮助」。\n"
                               "发「模型状态」可以看我在用哪个模型，「检查模型更新」能查新版本。\n"
+                              "想知道关机后能否继续聊天，可以问「云端状态」。\n"
                               "还可以说「今天小结」「最近评论记录」「专注25分钟」。")
                 comparison = self.videos.comparison(incoming) if not direct else []
                 if comparison:
@@ -889,6 +921,11 @@ class Service:
                 messages = [] if direct else self._private_chat_context(incoming)
                 system = (f"{self._preferred_style()}\n这轮的说话节奏：{delivery}\n"
                           f"当前实际设置：{self.describe_settings()}\n{_CHAT_JSON}")
+                if self.cloud:
+                    system = system.replace("本机", "助手服务器") + (
+                        "\n你在云端独立运行。关机后仍可私聊、查资料和执行定时任务。"
+                        "只有电脑开机且桌宠联网时才有桌面动作摘要，你看不到屏幕、文件或窗口内容。"
+                        "没有最近记录时，不推测电脑是否在线，也不要声称已完成任何桌面操作。")
                 try:
                     local_only = direct or direct_lookup or len(topics) > 1 or (topics and previous and previous.kind == "topics")
                     answer = {} if local_only else await self.model.json(system, messages)

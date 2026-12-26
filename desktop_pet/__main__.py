@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .cloud_link import follow, linked
 from .launcher import start_child as _child
 from .settings import (
     PERSONAS, PROVIDER_KEYS, apply_secrets, home_for, load_secrets, load_settings,
@@ -130,10 +131,12 @@ async def _run(home: Path, host: str, settings: dict) -> None:
     with instance_lock(home / "service.lock") as own:
         if not own:
             raise ValueError("此宿主的后台已在运行")
-        apply_secrets(home)
+        cloud = linked(home)
+        if not cloud:
+            apply_secrets(home)
         run_id = uuid4().hex
         write_json(home / "service-meta.json", {"pid": os.getpid(), "run_id": run_id})
-        service = asyncio.create_task(run(home, settings))
+        service = asyncio.create_task(follow(home, host) if cloud else run(home, settings))
         try:
             while not service.done():
                 try:
@@ -226,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
                 run(preview, host)
             return 0
         settings = load_settings(home, host)
+        if linked(home) and args.command in {"configure", "bind-napcat"}:
+            raise ValueError("当前使用云端，修改本机绑定前请先完成回迁。")
         if args.command == "configure":
             _configure(home, host, settings, args.api_key_only)
         elif args.command == "run":
@@ -252,12 +257,16 @@ def main(argv: list[str] | None = None) -> int:
             from .qq_recovery import BINDING
             from .qq_signin import show
 
-            if not (home / BINDING).is_file():
+            if not linked(home) and not (home / BINDING).is_file():
                 raise ValueError("未绑定本机 QQ 登录服务，请先在本机完成配置。")
             with instance_lock(home / "qq-login.lock") as own:
                 if own:
                     show(home, settings)
         elif args.command == "bilibili-login":
+            if linked(home):
+                from .cloud import bili_scan
+                bili_scan(home, host)
+                return 0
             from .connectors import bilibili_login
 
             session = settings.get("bilibili", {}).get("session_path", "bilibili-session.json")
@@ -276,7 +285,25 @@ def main(argv: list[str] | None = None) -> int:
                 "qq_connected": bool(running and displayed.get("qq_connected")),
                 "qq_link": displayed.get("qq_link", ""),
             }
-            if args.command == "doctor":
+            result["mode"] = "cloud" if linked(home) else "local"
+            if linked(home) and (args.command == "doctor" or not running):
+                from .cloud_link import request
+                if args.command == "doctor" and args.probe_api:
+                    from .cloud import verify_models
+                    verify_models(home, host)
+                    result["model_probe"] = "ok"
+                snapshot = request(home, host, "state")
+                result["desktop_running"] = running
+                result["running"] = bool(snapshot["healthy"])
+                result["bilibili_session_saved"] = snapshot["bilibili_session_saved"]
+                result["audio_ready"] = snapshot["audio_ready"]
+                for key in ("activity", "detail"):
+                    if snapshot.get("healthy") and key in snapshot["status"]:
+                        result[key] = snapshot["status"][key]
+                result.update({"cloud_healthy": snapshot["healthy"], "models": snapshot["models"],
+                               "qq_connected": bool(snapshot["healthy"] and snapshot["status"].get("qq_connected")),
+                               "qq_link": snapshot["status"].get("qq_link", "")})
+            elif args.command == "doctor":
                 from .model_routes import ModelRouter, saved_status
                 from .qq_recovery import diagnose
 

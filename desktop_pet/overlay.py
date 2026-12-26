@@ -21,11 +21,14 @@ import os
 import sqlite3
 import sys
 import time
-import tkinter as tk
-from tkinter import ttk
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except ImportError:  # The headless panel uses read_status without a display toolkit.
+    tk = ttk = None
 import webbrowser
 
-from . import desktop_screensense
+from . import cloud_link, desktop_screensense
 from .bubble_surface import BUBBLE_INSET, BubbleSurface
 from .launcher import start_child
 from .qq_status import BINDING, LABELS, NEEDS_USER
@@ -720,7 +723,7 @@ class PetOverlay:
         self.menu.add_command(label="打开桌宠手记", command=self._open_panel)
         self.menu.add_command(label="专注 25 分钟", command=self._toggle_focus)
         self.menu.add_checkbutton(label="在桌面自由走动", variable=self.roam_enabled)
-        if (self.home / BINDING).is_file():
+        if (self.home / BINDING).is_file() or cloud_link.linked(self.home):
             self.menu.add_command(label="QQ 登录与重连", command=self._open_qq_login)
         self.motion_menu = tk.Menu(self.menu, tearoff=False, bg=_PANEL, fg=_TEXT,
                                    activebackground=_PANEL_EDGE, activeforeground=_TEXT, font=(_FONT, 10))
@@ -900,6 +903,28 @@ class PetOverlay:
         from .core import Store
         from .desk import focus_until, set_focus
 
+        if cloud_link.linked(self.home):
+            if getattr(self, "_focus_pending", False):
+                return
+            self._focus_pending = True
+            self._hide_bubble()
+            value = 0 if self._focus_until > time.time() else 25
+            pool = ThreadPoolExecutor(max_workers=1)
+            future = pool.submit(cloud_link.request, self.home, self.host, "action", {"action": "focus", "value": value})
+            pool.shutdown(wait=False)
+
+            def done():
+                if not future.done():
+                    self.root.after(160, done)
+                    return
+                self._focus_pending = False
+                try:
+                    self._launch_error = future.result()["message"]
+                except Exception:
+                    self._launch_error = "云端没有确认专注设置，请在手记里核对。"
+                self._show_bubble()
+            self.root.after(160, done)
+            return
         store = Store(self.home / "state.sqlite3")
         try:
             self._focus_until = set_focus(store, 0 if focus_until(store) else 25)
@@ -1727,6 +1752,8 @@ def run(home: Path, host: str | None = None) -> None:
     """Show a floating local companion until the overlay is closed."""
     from PIL import Image, ImageTk
 
+    if tk is None:
+        raise RuntimeError("本机缺少 Tk 桌面组件，无界面服务器请用 run。")
     root = tk.Tk()
     PetOverlay(root, Path(home), Image, ImageTk, desktop_host=host)
     root.mainloop()

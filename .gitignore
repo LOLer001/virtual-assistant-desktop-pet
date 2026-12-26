@@ -56,3 +56,26 @@ onebot11*.json
 qrcode.png
 qq-profile/
 napcat-runtime/
+
+# SSH binding metadata, Compose volumes, and infrastructure state stay private.
+cloud-link.json
+cloud-change.lock
+cloud-prepared.json
+cloud-previous.json
+cloud-models.json
+node.json
+heartbeat.json
+private/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+*.pem
+*.ppk
+*.key
+id_ed25519*
+id_rsa*
+.terraform.lock.hcl
+crash.log

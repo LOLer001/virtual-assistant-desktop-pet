@@ -544,7 +544,7 @@ def _verified_login(cookies: dict[str, str]) -> dict:
     return data
 
 
-def bilibili_login(session_path: str | Path) -> int:
+def bilibili_login(session_path: str | Path, *, show=None, exclude=None, identity_ok=None) -> int:
     """Open a local QR image and write session data once the official app confirms."""
     import qrcode
 
@@ -560,10 +560,13 @@ def bilibili_login(session_path: str | Path) -> int:
     ):
         raise BilibiliError("Bilibili returned an unexpected QR address.")
     with tempfile.TemporaryDirectory(prefix="virtual-assistant-bilibili-") as temporary:
-        picture = Path(temporary) / "bilibili-login.png"
-        qrcode.make(address).save(picture)
-        webbrowser.open(picture.as_uri())
-        print(f"请用哔哩哔哩 App 扫码并确认。二维码图片位于 {picture}", flush=True)
+        if show is not None:
+            show(address)
+        else:
+            picture = Path(temporary) / "bilibili-login.png"
+            qrcode.make(address).save(picture)
+            webbrowser.open(picture.as_uri())
+            print(f"请用哔哩哔哩 App 扫码并确认。二维码图片位于 {picture}", flush=True)
         deadline = time.monotonic() + 175
         while time.monotonic() < deadline:
             time.sleep(2.5)
@@ -580,6 +583,10 @@ def bilibili_login(session_path: str | Path) -> int:
                 if entry.name in (_COOKIE_NAMES | _OPTIONAL_COOKIES) and entry.value
             })
             identity = _verified_login(cookies)
+            if exclude and _account(identity["mid"]) == _account(exclude):
+                raise BilibiliError("请使用助手的 B 站账号扫码，不能用被提及的个人账号。")
+            if identity_ok is not None and not identity_ok(identity["mid"]):
+                raise BilibiliError("本次扫码与原助手的 B 站账号不一致，未保存。")
             _save_session(Path(session_path), cookies)
             return _account(identity["mid"])
     raise BilibiliError("二维码已超时，请重新运行扫码登录。")

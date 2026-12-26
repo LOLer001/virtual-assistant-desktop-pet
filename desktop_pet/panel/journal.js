@@ -15,7 +15,7 @@ const symbols = {
 const names = {today:"今天", works:"视频动态", tasks:"任务提醒", memory:"记忆卡", settings:"偏好设置"};
 const mark = '<span class="mark"><img src="/portrait.png" alt=""></span>';
 let data, page = "today", tab = "recent", toastTimer, formAction;
-let lastView = "", serial = 0;
+let lastView = "", serial = 0, refreshing = false;
 
 function escapeText(text) {
   return String(text ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -55,7 +55,7 @@ function showToast(message) {
   toastTimer = setTimeout(() => {toast.hidden = true;}, 3800);
 }
 async function api(path, body) {
-  const options = {headers:{"X-Pet-Key":key || ""}, cache:"no-store", signal: AbortSignal.timeout(8500)};
+  const options = {headers:{"X-Pet-Key":key || ""}, cache:"no-store", signal: AbortSignal.timeout(26000)};
   if (body) {
     options.method = "POST";
     options.body = JSON.stringify(body);
@@ -65,6 +65,29 @@ async function api(path, body) {
   const result = await response.json();
   if (!response.ok) throw Error(result.error || "会话已结束，请从桌宠重新打开手记。");
   return result;
+}
+
+function modeLabel() {
+  return data.mode === "cloud" ? (data.service_ok ? "云端运行" : "等待云端响应") : "电脑本地";
+}
+function routing() {
+  const models = data.models || {};
+  const label = target => {
+    if (!target?.model) return "等待核验";
+    const effort = target.effort === "off" ? "关闭思考" : target.effort;
+    return escapeText([target.version || target.model, effort].filter(Boolean).join(" · "));
+  };
+  const chat = models.mode === "fixed" ? escapeText(models.model || "固定模型") : label(models.chat);
+  const bg = models.mode === "fixed" ? chat : label(models.background);
+  const details = data.mode === "cloud"
+    ? (!data.service_ok ? "暂时收不到云端心跳，正在重新核对" :
+       data.online ? "电脑关机后，私聊和定时任务仍由云端处理" : "云端后台已启动，QQ 还没有连上")
+    : "聊天和定时任务需要这台电脑保持运行";
+  return `<section class="runtime" aria-label="运行位置与模型">
+    <div><strong>${modeLabel()}</strong><small>${details}</small></div>
+    <div><span>私聊与追问</span><strong>${chat}</strong></div>
+    <div><span>后台浏览</span><strong>${bg}</strong></div>
+  </section>`;
 }
 
 function today() {
@@ -102,7 +125,7 @@ function today() {
   const agenda = card("接下来", taskRows(true), button("全部任务","tasks","link","","next"),"compact");
   const newest = data.checks[0];
   const note = newest ? card("最近一条评论", checkRow(newest, true), button("更多","checks","link","","next")) : "";
-  return hero + `<div class="stats">${stats}</div><div class="grid">${activity}<div class="stack">${agenda}${note}</div></div>`;
+  return hero + routing() + `<div class="stats">${stats}</div><div class="grid">${activity}<div class="stack">${agenda}${note}</div></div>`;
 }
 function taskRows(compact) {
   const tasks = data.reminders.map(item=>({
@@ -133,7 +156,7 @@ function tasks() {
           button(data.news ? "调整时间":"设置时间","news","secondary"),badge("news","peach"))+
       row("Codex 重置监控",data.reset?.last_checked_at ? `上次成功检查　${stamp(data.reset.last_checked_at,true)}` : "发现新的重置消息时通过 QQ 提醒",
           button(data.reset?"调整间隔":"开启监控","reset","secondary"),badge("reload","green"))) +
-    `<p class="hint">本机时区　${escapeText(data.timezone)}　·　提醒通过已配对的 QQ 发送。离线错过的提醒会在重连后补发。</p>`;
+    `<p class="hint">任务时区　${escapeText(data.timezone)}　·　提醒通过已配对的 QQ 发送。离线错过的提醒会在重连后补发。</p>`;
 }
 function checkRow(item,compact=false) {
   const color = item.status === "visible" ? "green" : item.status === "pending" ? "purple" : "peach";
@@ -145,7 +168,7 @@ function checkRow(item,compact=false) {
     </div></div>`;
 }
 function works() {
-  const choices={recent:"浏览记录",checks:"评论核验",saved:"本地收藏"};
+  const choices={recent:"浏览记录",checks:"评论核验",saved:"我的收藏"};
   const tabs=Object.entries(choices).map(([key,label])=>
     `<button class="${tab===key ? "selected":""}" data-tab="${key}">${label}</button>`).join("");
   let body;
@@ -154,8 +177,8 @@ function works() {
   } else {
     body = data[tab].map(item=>{
       const saved = data.saved.find(x=>x.url===item.url);
-      const control = saved ? iconButton("bookmarked","移出本地收藏","unsave",saved.id,true)
-                            : iconButton("bookmark","保存到本地收藏","save",item.url);
+      const control = saved ? iconButton("bookmarked","移出我的收藏","unsave",saved.id,true)
+                            : iconButton("bookmark","保存到我的收藏","save",item.url);
       return row(anchor(item.url,item.title), (item.note ? escapeText(item.note)+"<br>" : "") + stamp(item.created_at,true),control);
     }).join("") || empty(tab==="saved" ? "点浏览记录右侧的星标，就能在这里找回视频。" : "还没有浏览记录。");
   }
@@ -176,7 +199,7 @@ function settings() {
     ["comments","B 站评论","可在作品下留言，并接着回复你的评论"],["mentions","评论中 @ 我","由她判断什么时候适合邀你一起看"]];
   const controls=switches.map(([k,label,note])=>{
     const blocked=(k==="comments"&&!data.controls.can_comment)||(k==="mentions"&&!data.controls.can_mention);
-    const detail=blocked ? k==="comments" ? "需要先在本机授权 B 站评论" : "需要开启评论，并配置提及对象" : note;
+    const detail=blocked ? k==="comments" ? "需要先授权 B 站评论" : "需要开启评论，并配置提及对象" : note;
     return row(label,detail,`<button class="toggle" role="switch" aria-label="${label}"
       aria-checked="${data.controls[k]}" data-toggle="${k}" ${blocked ? "disabled" : ""}></button>`);
   }).join("");
@@ -185,7 +208,8 @@ function settings() {
     card("优先分享的题材",`<div class="inline settings">${topics||"自由挑选"}</div>`,button("编辑题材","topics","link","","edit"))+
     card("主动互动",controls)+
     card("连接情况",row("QQ 私聊",data.online?"在线":data.paired?"等待连接":"尚未配对", "",badge("chatbox","green"))+
-    row("B 站",data.bili_saved?"本机已保存登录信息":"尚未登录","",badge("play")));
+    row("B 站",data.bili_saved?"已保存登录信息，使用时核验":"尚未登录","",badge("play"))+
+    row("运行位置",modeLabel(),"",badge("home")));
 }
 function render() {
   const contents={today,works,tasks,memory,settings};
@@ -219,7 +243,8 @@ async function update() {
     render();
   } catch(error) {
     if (token!==serial) return;
-    $("#notice").textContent = "手记连接已断开，请从桌宠重新打开。";
+    $("#notice").textContent = data?.mode==="cloud" ? "云端未响应。以下是上次读取的数据，正在重连。" :
+      "暂时无法读取手记，正在重连。若仍未恢复，请从桌宠重新打开。";
     $("#notice").hidden=false;
     if (!data) content.textContent="";
   }
@@ -249,7 +274,7 @@ function editor(action, id) {
     news:["每日新闻表","每天的发送时间","news","time","",data.news?.time || "08:30"],
     reset:["Codex 重置监控","每隔多少小时检查一次？","reset","number","",data.reset?.interval_hours || 6],
     cancel:["取消这条提醒？","取消后，这条提醒会从日程中移除。","cancel"],
-    forget:["删除这条记忆？","删除后，这张记忆卡会从本机移除。","forget"],
+    forget:["删除这条记忆？","删除后，这张记忆卡会从助手的记忆库中移除。","forget"],
     "news-off":["停发每日新闻表？","你可以随时重新设置时间。","news"],
     "reset-off":["停用重置监控？","停用后将暂停检查 Codex 重置消息。","reset"],
   };
@@ -316,4 +341,8 @@ $("#editor").addEventListener("submit",async event=>{
 });
 dialog.addEventListener("close",()=>{$("#fields").replaceChildren();});
 update();
-setInterval(update, 5000);
+setInterval(async () => {
+  if (refreshing || document.hidden || dialog.open) return;
+  refreshing = true;
+  try { await update(); } finally { refreshing = false; }
+}, 5000);

@@ -1,0 +1,13 @@
+**
+!pyproject.toml
+!desktop_pet/
+!desktop_pet/*.py
+!desktop_pet/vendor_*.txt
+!desktop_pet/assets/
+!desktop_pet/assets/**
+!desktop_pet/panel/
+!desktop_pet/panel/*.html
+!desktop_pet/panel/*.css
+!desktop_pet/panel/*.js
+!cloud/
+!cloud/Dockerfile

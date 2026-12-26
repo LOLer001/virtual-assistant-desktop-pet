@@ -1,0 +1,76 @@
+# Run under a dedicated Linux SSH account. No host ports or Docker socket.
+x-runtime: &runtime
+  image: desktop-pet-redistributable:${PET_HOST:?missing host}
+  build:
+    context: .
+    dockerfile: cloud/Dockerfile
+  user: "${PET_UID:?missing uid}:${PET_GID:?missing gid}"
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:size=256m,mode=1777
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment:
+    HOME: /data
+    TZ: Asia/Shanghai
+    PYTHONDONTWRITEBYTECODE: "1"
+  logging:
+    driver: local
+    options:
+      max-size: "4m"
+      max-file: "2"
+
+services:
+  gateway:
+    image: ${NAPCAT_IMAGE:?use a trusted multi-arch image pinned by digest}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      NAPCAT_UID: "${PET_UID}"
+      NAPCAT_GID: "${PET_GID}"
+      TZ: Asia/Shanghai
+    volumes:
+      - ./private/live/qq:/app/.config/QQ
+      - ./private/live/config:/app/napcat/config
+      - ./private/live/cache:/app/napcat/cache
+      - ./private/live/reports:/data/reports:ro
+    logging:
+      driver: none
+  assistant:
+    <<: *runtime
+    # Keep OneBot and the login API on 127.0.0.1 within this pair.
+    network_mode: service:gateway
+    depends_on:
+      gateway:
+        condition: service_started
+        restart: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: [run]
+    volumes:
+      - ./private/live/state:/data
+      - ./private/live/reports:/data/reports
+      - ./private/live/config:/srv/gateway/config:ro
+      - ./private/live/keys:/srv/keys:ro
+      - ./private/models:/srv/models:ro
+    healthcheck:
+      test: ["CMD", "python", "-B", "-m", "desktop_pet.cloud_node", "health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+  initialize:
+    <<: *runtime
+    profiles: [setup]
+    command: [init]
+    network_mode: none
+    volumes:
+      - ./private:/transfer
+  probe:
+    <<: *runtime
+    profiles: [setup]
+    command: [probe]
+    # The provider test runs before cutover, with no access to any data volume.
+    logging:
+      driver: none
