@@ -247,6 +247,16 @@ def main(mode: str) -> int:
     if mode == "probe":
         probe(json.loads(sys.stdin.buffer.read(16384)))
         return 0
+    if mode == "checkpoint":
+        from .cloud_recovery import pairing
+        from .cloud_state import snapshot
+        info = read_json(DATA / READY)
+        if not healthy(DATA):
+            raise ValueError("本次云端心跳无效，保留上一份本地副本。")
+        print(json.dumps({"host": info["host"], "node": info["node"], "saved_at": int(time.time()),
+                          "pairing": pairing(DATA, info), "tables": snapshot(DATA / "state.sqlite3", include_history=False)},
+                         ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+        return 0
     if mode == "export":
         from .cloud_state import snapshot
         state = TRANSFER / "live/state"

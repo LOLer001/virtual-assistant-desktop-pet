@@ -411,14 +411,20 @@ def main(argv=None):
     setup.add_argument("--gateway", required=True, help="已核对的 NapCat 镜像，必须使用 @sha256 摘要")
     switch = tasks.add_parser("activate")
     switch.add_argument("--with-history", action="store_true", help="同时传输旧对话、作品和非桌面活动记录")
-    for task in ("resume", "status", "return-local", "bilibili-login", "check", "upgrade", "rollback"):
+    emergency = tasks.add_parser("recover-local", help="仅在原云端已永久停用且无法正常回迁时恢复本机")
+    emergency.add_argument("--cloud-retired", action="store_true", help="确认原实例已释放，或已关机且不会重启")
+    emergency.add_argument("--original-local", action="store_true", help="放弃使用恢复副本，仅使用本机原有数据")
+    for task in ("resume", "status", "return-local", "bilibili-login", "check", "upgrade", "rollback",
+                 "save-local", "recovery-status"):
         tasks.add_parser(task)
     args = parser.parse_args(argv)
     host = args.host
     home = (args.home or home_for(host)).resolve()
     from .__main__ import instance_lock
+    from . import cloud_recovery
     try:
-        if args.task in {"prepare", "activate", "resume", "return-local", "upgrade", "rollback"}:
+        if args.task in {"prepare", "activate", "resume", "return-local", "upgrade", "rollback",
+                         "save-local", "recover-local"}:
             with instance_lock(home / "cloud-change.lock") as own:
                 if not own:
                     raise LinkError("正在切换运行位置，请等当前操作完成。")
@@ -435,8 +441,22 @@ def main(argv=None):
                     upgrade(home, host, Path(__file__).resolve().parent.parent)
                 elif args.task == "rollback":
                     rollback(home, host)
+                elif args.task == "save-local":
+                    when = cloud_recovery.save(home, host)
+                    print("已在本机加密保存恢复副本。保存时间 " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when)))
+                elif args.task == "recover-local":
+                    cloud_recovery.recover(home, host, retired=args.cloud_retired, original=args.original_local)
                 else:
                     return_local(home, host)
+        elif args.task == "recovery-status":
+            result = cloud_recovery.status(home, host)
+            if not result["local_data"]:
+                raise LinkError("本机数据不完整，请先检查助手目录。")
+            if result["backup_verified"]:
+                print("本机数据已保留。最近可用的加密副本 " +
+                      time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(result["saved_at"])))
+            else:
+                print("本机数据已保留。当前没有通过校验的云端恢复副本。")
         elif args.task == "check":
             print(json.dumps(preflight(home, host), ensure_ascii=False))
         elif args.task == "bilibili-login":

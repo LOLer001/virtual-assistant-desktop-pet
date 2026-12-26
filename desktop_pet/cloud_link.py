@@ -214,11 +214,13 @@ async def follow(home: Path, host: str) -> None:
     """A broken desktop connection is not a reason to run the service twice."""
     from .__main__ import _status
     from .continuity import CompanionJournal
+    from .cloud_recovery import INTERVAL, refresh
     from .core import Store
     link = read_link(home, host)
     delay = 1
     journal = CompanionJournal(home)
     last_sent, check_after = 0, 0.0
+    backup_after, backup = 0.0, None
     with closing(Store(home / "state.sqlite3")) as store:
         while True:
             process = None
@@ -234,6 +236,10 @@ async def follow(home: Path, host: str) -> None:
                     line = await asyncio.wait_for(process.stdout.readline(), 25)
                     data = unpack(link, line)
                     mirror(home, host, link["node"], data, store, journal)
+                    if (os.name == "nt" and data.get("healthy") and time.monotonic() >= backup_after
+                            and (backup is None or backup.done())):
+                        backup = asyncio.create_task(refresh(home, host))
+                        backup_after = time.monotonic() + INTERVAL
                     if events:
                         last_sent = events[-1]["id"]
                     if time.monotonic() >= check_after:

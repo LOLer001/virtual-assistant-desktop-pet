@@ -1,13 +1,15 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('status', 'check', 'prepare', 'activate', 'resume', 'qq-login', 'bilibili-login', 'return-local', 'journal', 'upgrade', 'rollback')]
+    [ValidateSet('status', 'check', 'prepare', 'activate', 'resume', 'qq-login', 'bilibili-login', 'return-local', 'journal', 'upgrade', 'rollback', 'save-local', 'recovery-status', 'recover-local')]
     [string] $Action = 'status',
     [ValidateSet('deepseekharness', 'codex')]
     [string] $Assistant = 'deepseekharness',
     [string] $Target,
     [string] $Gateway,
-    [switch] $WithHistory
+    [switch] $WithHistory,
+    [switch] $CloudRetired,
+    [switch] $OriginalLocal
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +24,9 @@ if ($WithHistory -and $Action -ne 'activate') {
 if ($Action -ne 'prepare' -and ($Target -or $Gateway)) {
     throw 'Target and Gateway are only valid with prepare.'
 }
+if (($CloudRetired -or $OriginalLocal) -and $Action -ne 'recover-local') {
+    throw 'Retirement confirmation only applies to recover-local.'
+}
 $module = 'desktop_pet.cloud'
 $arguments = @('--host', $Assistant, $Action)
 if ($Action -eq 'prepare') {
@@ -29,6 +34,9 @@ if ($Action -eq 'prepare') {
     $arguments += @('--target', $Target, '--gateway', $Gateway)
 } elseif ($Action -eq 'activate' -and $WithHistory) {
     $arguments += '--with-history'
+} elseif ($Action -eq 'recover-local') {
+    if ($CloudRetired) { $arguments += '--cloud-retired' }
+    if ($OriginalLocal) { $arguments += '--original-local' }
 } elseif ($Action -in @('qq-login', 'journal')) {
     $module = 'desktop_pet'
     if ($Action -eq 'journal') { $arguments[2] = 'panel' }

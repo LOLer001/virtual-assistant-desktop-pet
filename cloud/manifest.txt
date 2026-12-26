@@ -46,6 +46,7 @@ desktop_pet/chat_intents.py
 desktop_pet/cloud.py
 desktop_pet/cloud_link.py
 desktop_pet/cloud_node.py
+desktop_pet/cloud_recovery.py
 desktop_pet/cloud_state.py
 desktop_pet/codex_reset.py
 desktop_pet/command_language.py
