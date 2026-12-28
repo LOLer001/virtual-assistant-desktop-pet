@@ -81,6 +81,7 @@ class WindowObservation:
     text_origin: str = "ocr"
     visual_lines: tuple[VisualLine, ...] = field(default=(), repr=False)
     image: bytes | None = field(default=None, repr=False)
+    stamp: bytes = field(default=b"", repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -723,7 +724,7 @@ def _text_observation(target: WindowTarget, text: str, origin: str, fingerprint:
                              fingerprint or blake2s(text.encode("utf-8"), digest_size=8).hexdigest(), origin, lines)
 
 
-def _jpeg(frame: Image.Image) -> bytes:
+def local_preview(frame: Image.Image) -> bytes:
     preview = frame.convert("RGB")
     preview.thumbnail((1100, 1100), Image.Resampling.LANCZOS)
     with io.BytesIO() as buffer:
@@ -731,8 +732,74 @@ def _jpeg(frame: Image.Image) -> bytes:
         return buffer.getvalue()
 
 
+def user_present(seconds: int = 180) -> bool:
+    """Read the age of the last input, never the key, pointer or clipboard."""
+    if sys.platform != "win32" or not _on_user_desktop():
+        return False
+    try:
+        # Both values are ticks modulo 2**32, including on 64-bit Windows.
+        elapsed = (_KERNEL32.GetTickCount() - win32api.GetLastInputInfo()) & 0xFFFFFFFF
+        return elapsed <= seconds * 1000
+    except (OSError, AttributeError, pywintypes.error):
+        return False
+
+
+def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> WindowObservation | None:
+    """Short-lived foreground read. Never hand out raw pixels or cache a transcript."""
+    frame = _capture_visible_client(target, still_current)
+    method = b"V"
+    if frame is None and still_current():
+        # A moving overlay can invalidate the visible-region check. Ask only
+        # the verified foreground client to render itself, never copy the full screen.
+        method = b"P"
+        frame = _capture_client(target, still_current)
+    if not still_current():
+        return None
+    stamp = method + _content_probe(frame) if frame is not None else b""
+    if stamp and skip_unchanged and skip_unchanged(stamp):
+        return None
+    chat = target.app in _CHAT_APPS
+    text = ""
+    # Visible text ranges preserve punctuation and checkbox markers in native editors.
+    native = target.app in {"notepad.exe", "wordpad.exe", "winword.exe", "windowsterminal.exe"}
+    if native:
+        text = _read_window_text(target, pinned=False) or ""
+        if not still_current():
+            return None
+    if frame is not None and not _has_body_text(text):
+        lines = _read_visual_frame(frame, chat=chat)
+        if not still_current():
+            return None
+        if lines:
+            return replace(_text_observation(target, _recognized_text(lines), "ocr", _mean_hash(frame), lines),
+                           stamp=stamp)
+    if not text and not native and not chat:
+        text = _read_window_text(target, pinned=False) or ""
+    if not still_current() or not (text or frame is not None or target.title):
+        return None
+    return replace(_text_observation(target, text, "uia" if text else "title",
+                                     _mean_hash(frame) if frame is not None else ""), stamp=stamp)
+
+
+def matching_frame(target: WindowTarget, stamp: bytes) -> Image.Image | None:
+    """Recheck the exact visible content before local vision or delayed speech."""
+    if not stamp or not _LOCK.acquire(blocking=False):
+        return None
+    try:
+        current = lambda: foreground_target() == target
+        if not current():
+            return None
+        capture = _capture_client if stamp[:1] == b"P" else _capture_visible_client
+        frame = capture(target, current)
+        if frame is not None and _content_probe(frame) == stamp[1:] and current():
+            return frame
+        return None
+    finally:
+        _LOCK.release()
+
+
 def observe_window(target: WindowTarget | None = None, *, fresh: bool = False,
-                   include_image: bool = False) -> WindowObservation | None:
+                   include_image: bool = False, ready=None, skip_unchanged=None) -> WindowObservation | None:
     """Read the current client or a pinned menu target without persisting the image or text."""
     global _cache
     if sys.platform != "win32" or not _LOCK.acquire(blocking=False):
@@ -740,6 +807,9 @@ def observe_window(target: WindowTarget | None = None, *, fresh: bool = False,
     try:
         pinned = target is not None
         if not pinned:
+            if ready is not None and not user_present():
+                _cache = None
+                return None
             target = _active_target()
         if _cache is not None and _cache.target != target:
             _cache = None
@@ -752,8 +822,14 @@ def observe_window(target: WindowTarget | None = None, *, fresh: bool = False,
 
         def finish(observation: WindowObservation, frame: Image.Image | None) -> WindowObservation | None:
             if pinned and include_image and frame is not None:
-                observation = replace(observation, image=_jpeg(frame))
+                observation = replace(observation, image=local_preview(frame))
             return observation if still_current() else None
+
+        if ready is not None:
+            _cache = None
+            if pinned or not ready(target) or not still_current():
+                return None
+            return _ambient_read(target, still_current, skip_unchanged)
 
         chat = target.app in _CHAT_APPS
         accessible = ""

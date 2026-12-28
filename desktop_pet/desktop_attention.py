@@ -1,0 +1,152 @@
+"""Timing and short-lived, content-free memory for spontaneous desktop reactions."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from hashlib import blake2s
+from random import uniform
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .desktop_screensense import WindowTarget
+
+
+@dataclass(frozen=True)
+class Rhythm:
+    dwell: tuple[float, float]
+    revisit: tuple[float, float]
+    same_page: tuple[float, float]
+    new_page: tuple[float, float]
+    change: float
+    expressions: float
+
+
+RHYTHMS = {
+    "quiet": Rhythm((12, 21), (32, 52), (220, 350), (130, 210), 65, 0.35),
+    "natural": Rhythm((5, 10), (15, 26), (80, 145), (43, 76), 20, 0.68),
+    "lively": Rhythm((3, 6), (10, 18), (46, 85), (25, 43), 12, 0.82),
+}
+RHYTHM_NAMES = {"quiet": "安静", "natural": "自然", "lively": "活泼"}
+
+
+def digest(value: str) -> bytes:
+    return blake2s(value.encode("utf-8", "replace"), digest_size=16).digest()
+
+
+def page_id(target: WindowTarget) -> bytes:
+    # The filename, tab caption or conversation name must not become a history.
+    return digest(f"{target.pid}/{target.window}/{target.title.lstrip('*• ')}")
+
+
+@dataclass(frozen=True)
+class Beat:
+    page: bytes
+    moment: float
+    kind: str
+    value: int
+    topic: bytes
+
+
+@dataclass(frozen=True)
+class Impression:
+    """Pending memory for one bubble. Contains no client text, pixels or generated reply."""
+
+    scene: bytes
+    stamp: bytes
+    words: frozenset[bytes]
+    event: tuple[bytes, str, int] | None
+
+
+class Attention:
+    """Sample stable windows, and spend a separate, slower budget on talking.
+
+    The UI acknowledges delivery between worker jobs. Store opaque signatures,
+    bounded counters and trusted event names, never OCR text or frames.
+    """
+
+    def __init__(self) -> None:
+        self._page = b""
+        self._due = 0.0
+        self._last_poll = 0.0
+        self._last_spoken = b""
+        self._same_after = self._new_after = self._change_after = 0.0
+        self._recent: deque[tuple[bytes, float]] = deque(maxlen=96)
+        self._beats: deque[Beat] = deque(maxlen=24)
+        self._paragraphs: deque[tuple[bytes, frozenset[bytes], float]] = deque(maxlen=6)
+        self._rate = "natural"
+
+    def reset_window(self) -> None:
+        self._page, self._due = b"", 0.0
+
+    def ready(self, target: WindowTarget, now: float, rate: str) -> bool:
+        page = page_id(target)
+        pace = RHYTHMS[rate]
+        if rate != self._rate:
+            self._same_after = self._new_after = self._change_after = 0.0
+            self._rate = rate
+            self.reset_window()
+        # Gaps include sleep, menus, focus mode, and long captures. Dwell again.
+        if page != self._page or now - self._last_poll > 35:
+            self._page = page
+            self._due = now + uniform(*pace.dwell)
+        self._last_poll = now
+        if now < self._due:
+            return False
+        self._due = now + uniform(*pace.revisit)
+        return True
+
+    def recheck(self, now: float, delay: float) -> None:
+        self._due = min(self._due, now + delay)
+
+    def can_speak(self, page: bytes, now: float, *, transition: bool = False) -> bool:
+        if transition:
+            return now >= self._change_after
+        return now >= (self._same_after if page == self._last_spoken else self._new_after)
+
+    def seen(self, key: bytes, now: float) -> bool:
+        return any(key == item and now < until for item, until in self._recent)
+
+    def remember(self, key: bytes, now: float, seconds: float) -> None:
+        self._recent.append((key, now + seconds))
+
+    def spoke(self, page: bytes, now: float, rate: str) -> None:
+        pace = RHYTHMS[rate]
+        self._last_spoken = page
+        self._same_after = now + uniform(*pace.same_page)
+        self._new_after = now + uniform(*pace.new_page)
+        self._change_after = now + pace.change
+
+    @staticmethod
+    def shingles(text: str) -> frozenset[bytes]:
+        # Ignore minor edits or a scrolling overlap. Only short hashes live past this tick.
+        if len(text) < 18:
+            return frozenset()
+        return frozenset(digest(text[i:i + 5])[:8] for i in range(min(len(text) - 4, 400)))
+
+    def overlaps(self, page: bytes, text: str, now: float) -> bool:
+        current = self.shingles(text)
+        if not current:
+            return False
+        return any(seen_page == page and now - at < 600
+                   and len(current & old) >= 0.77 * max(len(current), len(old))
+                   for seen_page, old, at in self._paragraphs)
+
+    def delivered(self, page: bytes, note: Impression, line: str, rate: str, now: float) -> None:
+        self.remember(b"line/" + digest(line), now, 1200)
+        self.remember(b"topic/" + note.scene, now, 900 if note.event else 1500)
+        if note.stamp:
+            self.remember(page + note.stamp, now, 480)
+        if note.event:
+            topic, kind, value = note.event
+            self.note(page, topic, now, kind, value)
+        elif note.words:
+            self._paragraphs.append((page, note.words, now))
+        self.spoke(page, now, rate)
+
+    def previous(self, page: bytes, topic: bytes, now: float) -> Beat | None:
+        return next((item for item in reversed(self._beats)
+                     if item.page == page and item.topic == topic and now - item.moment < 900), None)
+
+    def note(self, page: bytes, topic: bytes, now: float, kind: str, value: int) -> None:
+        self._beats.append(Beat(page, now, kind, value, topic))

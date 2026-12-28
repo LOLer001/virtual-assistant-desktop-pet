@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
-from hashlib import blake2s
+from dataclasses import dataclass, field
 from pathlib import Path
-from random import uniform
+from threading import Event
 import os
 import re
 import time
 import unicodedata
 
-from . import desktop_screensense, desktop_ufo
+from . import desktop_reactions as reactions, desktop_screensense, desktop_ufo
+from .desktop_attention import Attention, Impression, RHYTHMS, digest, page_id
 from .local_window_reader import LocalWindowReader
 from .settings import read_json, write_json
 
 
-_DEFAULT = {"enabled": True, "auto_launch": True, "launch_mode": "calculator", "allowed_apps": []}
+_DEFAULT = {"interaction_rate": "natural", "enabled": True, "auto_launch": True, "launch_mode": "calculator", "allowed_apps": []}
 _MODES = {"calculator", "allowlist", "all"}
 _STABLE_SECONDS = 4
 _LAUNCH_INTERVAL = 300
@@ -76,12 +76,16 @@ _UNHELPFUL_READ = re.compile(
 
 @dataclass(frozen=True)
 class DesktopNudge:
-    text: str
+    text: str = field(repr=False)
     app_id: str | None = None
     source_window: int = 0
     created_at: float = 0.0
-    evidence: str = ""
+    evidence: str = field(default="", repr=False)
     retryable: bool = False
+    reaction: reactions.Reaction | None = None
+    page: bytes = field(default=b"", repr=False)
+    rate: str = "natural"
+    impression: Impression | None = field(default=None, repr=False)
 
 
 def _settings_values(value: dict) -> dict:
@@ -92,6 +96,9 @@ def _settings_values(value: dict) -> dict:
             fields[key] = value[key]
     if isinstance(mode, str) and mode in _MODES:
         fields["launch_mode"] = mode
+    rate = value.get("interaction_rate")
+    if isinstance(rate, str) and rate in RHYTHMS:
+        fields["interaction_rate"] = rate
     ids = value.get("allowed_apps")
     if isinstance(ids, list):
         fields["allowed_apps"] = list(dict.fromkeys(app_id for app_id in ids[:1024]
@@ -115,6 +122,30 @@ def _visible_reading(window: desktop_screensense.WindowObservation) -> list[dict
     if chat:
         return chat
     return [{"文字": line} for line in _usable_text(window.text, 3200).splitlines()]
+
+
+def _reading_area(window, rows: list[dict[str, str]], chat: bool) -> str:
+    """Keep navigation rails out of the paragraph and private messages out of summaries."""
+    if rows and "位置" in rows[0]:
+        return "\n".join(item["文字"] for item in rows)
+    visual = getattr(window, "visual_lines", ())
+    if window.text_origin == "ocr" and visual:
+        center = [line.text for line in visual if line.y + line.height > 0.075 and line.y < 0.93
+                  and (line.x + line.width > 0.245 or line.width > 0.18) and line.x < 0.88]
+        if chat or center:
+            return _usable_text("\n".join(center), 2300)
+    return "\n".join(item["文字"] for item in rows)
+
+
+def _chat_material(window, rows: list[dict[str, str]]) -> list[str]:
+    if rows and "位置" in rows[0]:
+        return reactions.chat_excerpt(rows)
+    # Some chat clients expose no left/right lanes. Use only substantial
+    # lines in the central message pane, not the contact list or input bar.
+    lines = [line.text for line in getattr(window, "visual_lines", ())
+             if 0.24 <= line.x < 0.83 and 0.15 < line.y < 0.86 and line.width > 0.075
+             and len(re.findall(r"[\u3400-\u9fff]", line.text)) >= 5]
+    return reactions.chat_excerpt([{"位置": "正文", "文字": value} for value in lines[-2:]])
 
 
 def _chat_exchange(rows: list[dict[str, str]], *, manual: bool) -> tuple[str, str] | None:
@@ -230,20 +261,28 @@ def _launch_guard(path: Path):
 
 
 class DesktopInteraction:
-    def __init__(self, home: Path, host: str) -> None:
+    def __init__(self, home: Path, host: str, *, identity: Callable[[], dict] | None = None,
+                 wait_for_display: bool = False) -> None:
+        self._wait_for_display = wait_for_display
         self.host = host
         self.directory = home.parent if home.name == host else home
         self.settings_path = self.directory / "desktop-interaction.json"
         self.launch_path = self.directory / "desktop-launch.json"
         self.guard_path = self.directory / "desktop-launch.lock"
-        self.reader_path = self.directory / "screen-reader.json"
-        self.reader = LocalWindowReader(self.reader_path)
-        self._candidate: tuple[int, bytes] | None = None
+        desktop_reader = self.directory / "desktop-reader.json"
+        shared_reader = self.directory / "screen-reader.json"
+        self.reader_path = desktop_reader if desktop_reader.is_file() else shared_reader
+        self.reader = LocalWindowReader(self.reader_path, fallback=shared_reader if desktop_reader.is_file() else None)
+        self._candidate: tuple[bytes, bytes] | None = None
         self._candidate_since = 0.0
-        self._recent_observations: deque[tuple[int, bytes]] = deque(maxlen=12)
-        self._next_observation = 0.0
+        self._attention = Attention()
+        self.reading = Event()
+        self._identity = identity
+        self._ignored: set[tuple[int, int]] = set()
+        self._revision = self._observing = 0
 
     def close(self) -> None:
+        self.interrupt()
         self.reader.close()
 
     def settings(self) -> dict:
@@ -260,6 +299,7 @@ class DesktopInteraction:
             if not acquired and os.name == "nt":
                 raise OSError("桌宠正在更新应用权限，请稍后重试")
             write_json(self.settings_path, _settings_values({**self.settings(), **updates}))
+            self.interrupt()
 
     def app_catalog(self) -> dict[str, str]:
         return desktop_ufo.app_catalog()
@@ -288,80 +328,277 @@ class DesktopInteraction:
                 return app_id, label, evidence
         return None
 
+    def interrupt(self) -> None:
+        """Invalidate in-flight work without waiting for Windows OCR on the UI thread."""
+        self._revision += 1
+
+    def ignore(self, target: desktop_screensense.WindowTarget | None) -> None:
+        self.interrupt()
+        if target is None:
+            self._ignored.clear()
+        else:
+            self._ignored.add((target.window, target.pid))
+
+    def ignored(self, target: desktop_screensense.WindowTarget) -> bool:
+        return (target.window, target.pid) in self._ignored
+
+    @property
+    def has_ignored(self) -> bool:
+        return bool(self._ignored)
+
+    def _suitable(self, app: str, title: str) -> bool:
+        return not (any(name in app.casefold() for name in _PRIVATE_APPS) or _PRIVATE.search(title)
+                    or reactions.blocked(title))
+
+    def _tone(self) -> str:
+        try:
+            return reactions.tone_for(self._identity()) if self._identity is not None else ""
+        except (OSError, ValueError):
+            return ""
+
+    def _manual(self, window, rows, still_current, local: bool) -> DesktopNudge:
+        if local:
+            image = getattr(window, "image", None)
+            note = self.reader.react(_usable_text(window.title, 80), rows, image, still_current)
+            if not still_current():
+                return DesktopNudge("窗口切走了，刚才那段我先收起来。")
+            if note and (reply := _usable_text(note, 108)) and not _UNHELPFUL_READ.search(reply):
+                return DesktopNudge(reply)
+        text = "\n".join(row["文字"] for row in rows)
+        reaction = (_chat_exchange(rows, manual=True) or
+                    _reflection(text, window.title, window.app.casefold(), manual=True, text_origin=window.text_origin))
+        if reaction:
+            return DesktopNudge(reaction[1])
+        heading = _usable_text(window.title, 56)
+        if text and heading:
+            return DesktopNudge(f"「{heading}」里有几段断开的字，我还拼不成一句可靠的反应。")
+        if heading:
+            return DesktopNudge(f"我看到「{heading}」了。这次只读到了窗口标题。")
+        return DesktopNudge("窗口找到了，这次没有读到可用的内容。")
+
+    def _same_body(self, target, stamp: bytes, lines: list[str], still_current) -> bool:
+        # A caret, media player or moving pet can change pixels without changing the paragraph.
+        if not still_current():
+            return False
+        if stamp and desktop_screensense.matching_frame(target, stamp) is not None:
+            return still_current()
+        if not lines:
+            return False
+        again = desktop_screensense.observe_window(ready=lambda active: active == target and still_current())
+        if not again or not still_current() or reactions.blocked(again.text):
+            return False
+        if reactions.is_chat(again.app.casefold(), again.title):
+            return _chat_material(again, _visible_reading(again)) == lines
+        fresh = _usable_text(again.text, 3200)
+        return all(line in fresh for line in lines)
+
+    def _automatic(self, window, rows, target, still_current, settings: dict, now: float) -> DesktopNudge | None:
+        app = window.app.casefold()
+        page = page_id(target) if target else digest(f"{window.window_id}/{window.title}")
+        pace = settings["interaction_rate"]
+        chat = reactions.is_chat(app, window.title)
+        text = _reading_area(window, rows, chat)
+        # App permission is always evaluated by the deterministic, two-read path.
+        choice = (self._pick_app(_usable_text(window.text), app, settings, window.title)
+                  if settings["auto_launch"] and app in _EDITORS
+                  and time.time() - self._last_launch() >= _LAUNCH_INTERVAL else None)
+        if choice or target is None:
+            evidence = choice[2] if choice else text or window.title
+            candidate = (page, digest(evidence))
+            if self._candidate != candidate:
+                self._candidate, self._candidate_since = candidate, now
+                self._attention.recheck(now, _STABLE_SECONDS)
+                return None
+            if now - self._candidate_since < _STABLE_SECONDS:
+                self._attention.recheck(now, 1)
+                return None
+        else:
+            self._candidate = None
+        if choice:
+            app_id, label, detail = choice
+            key = b"launch/" + page + digest(detail)
+            if self._attention.seen(key, now) or not still_current():
+                return None
+            self._attention.remember(key, now, 1800)
+            nudge = (f"读到了「{detail}」，我想用计算器核一下。" if app_id == "calculator"
+                     else f"窗口里这句提到了{label}，我想打开它帮个忙。")
+            return DesktopNudge(nudge, app_id, window.window_id, time.monotonic(), detail,
+                                page=page if target else b"")
+
+        cue = reactions.detect(text, chat=chat, terminal=app in _TERMINALS)
+        previous = self._attention.previous(page, cue.topic, now) if cue else None
+        changed = bool(cue and cue.follows(previous))
+        if not self._attention.can_speak(page, now, transition=changed):
+            return None
+        stamp = getattr(window, "stamp", b"")
+        if not stamp and not text:
+            self._attention.recheck(now, 5)
+        if chat:
+            prose = [] if cue else _chat_material(window, rows)
+            if not cue and not prose:
+                if stamp:
+                    self._attention.remember(page + stamp, now, 240)
+                return None
+        else:
+            prose = [] if cue else reactions.prose(text, ocr=window.text_origin == "ocr")
+        heading = ""
+        video = _BILI_TITLE.match(window.title) if app in _BROWSERS and not chat else None
+        if video:
+            heading = video[1].strip()
+        elif not chat and (app in _DOCUMENT_TOOLS or app in _BROWSERS):
+            section = window.title.split(" - ", 1)[0].strip("*• ")
+            if any(pattern.search(section) for pattern, _ in _DOC_SUBJECTS):
+                heading = section
+        if heading and not reactions.blocked(heading) and len(heading) <= 80 and not _PRIVATE.search(heading):
+            if video:
+                # A tab title can support a reaction to its subject, not to unseen footage.
+                prose = [heading]
+            elif not prose and len(heading) >= 6:
+                prose = [heading]
+        visual = bool(not cue and not chat and not prose and target and stamp and reactions.visual_app(app))
+        summary = re.sub(r"[\W\d_]+", "", " ".join(prose).casefold())
+        key = (cue.key if cue else digest(summary or heading or (window.fingerprint if visual else text)))
+        if (self._attention.seen(b"topic/" + key, now) and not changed
+                or summary and not chat and self._attention.overlaps(page, summary, now)):
+            if stamp:
+                self._attention.remember(page + stamp, now, 480)
+            return None
+        tone = self._tone()
+        reply = None
+        if cue:
+            reply = reactions.respond(cue, self.host, previous, tone)
+        elif (target and self.reader_path.is_file() and (prose or visual) and still_current()
+              and not self._attention.seen(b"attempt/" + key, now)):
+            image = None
+            if visual:
+                frame = desktop_screensense.matching_frame(target, stamp)
+                if frame is None:
+                    return None
+                image = desktop_screensense.local_preview(frame)
+            self.reading.set()
+            try:
+                if chat:
+                    reply = self.reader.aside(prose, None, still_current, host=self.host, emote_only=True)
+                else:
+                    reply = self.reader.aside(prose, image, still_current, host=self.host, tone=tone)
+            except (OSError, RuntimeError, ValueError):
+                reply = None
+            finally:
+                self.reading.clear()
+            if not still_current():
+                return None
+            if (not (heading and prose == [heading])
+                    and not self._same_body(target, stamp, prose, still_current)):
+                self._attention.recheck(now, 5)
+                return None
+            if not reply:
+                self._attention.remember(b"attempt/" + key, now, 90)
+
+        if not reply and heading:
+            reply = reactions.title_reaction(heading, video=bool(video), fish=self.host == "deepseekharness")
+        if not reply and not chat and not video and not _calculation(text):
+            fallback = _reflection(text, "", app, manual=False, text_origin=window.text_origin)
+            if fallback:
+                reply = reactions.Reaction(fallback[1], "curious", "think")
+        if not still_current() or not self.settings()["enabled"]:
+            return None
+        if not reply:
+            if stamp:
+                self._attention.remember(page + stamp, now, 95)
+            return None
+        if not cue and not chat and tone not in {"quiet", "cool"}:
+            reply = reactions.with_invitation(reply, self.host)
+        end = time.monotonic()
+        if self._attention.seen(b"line/" + digest(reply.text), end):
+            return None
+        memory = Impression(key, stamp, self._attention.shingles(summary) if not chat and not cue else frozenset(),
+                            (cue.topic, cue.kind, cue.value) if cue else None)
+        nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=end,
+                             reaction=reply, page=page, rate=pace, impression=memory)
+        # Synchronous callers consume the result here. Tk may discard it before painting.
+        if not self._wait_for_display:
+            self.presented(nudge)
+        return nudge
+
+    def presented(self, nudge: DesktopNudge) -> None:
+        if nudge.impression is not None:
+            self._attention.delivered(nudge.page, nudge.impression, nudge.text, nudge.rate, time.monotonic())
+
     def observe(self, force: bool = False, target: desktop_screensense.WindowTarget | None = None) -> DesktopNudge | None:
+        revision = self._revision
+        if revision != self._observing:
+            self._attention.reset_window()
+            self._candidate = None
+            self._observing = revision
         settings = self.settings()
         now = time.monotonic()
         if not settings["enabled"] and not force:
+            self.reader.release_idle(after=0)
             return None
-        if not force and now < self._next_observation:
-            return None
-        local_reading = force and target is not None and self.reader_path.is_file()
-        if local_reading:
+        local = force and target is not None and self.reader_path.is_file()
+        automatic_target = None
+        checked = False
+
+        def ready(active) -> bool:
+            nonlocal automatic_target, checked
+            checked = True
+            if (revision != self._revision or self.ignored(active) or not self._suitable(active.app, active.title)
+                    or not desktop_screensense.user_present()):
+                self._attention.reset_window()
+                self._candidate = None
+                return False
+            if not self._attention.ready(active, now, settings["interaction_rate"]):
+                return False
+            automatic_target = active
+            return True
+
+        def unchanged(stamp: bytes) -> bool:
+            return bool(automatic_target and self._attention.seen(page_id(automatic_target) + stamp, now))
+
+        if local:
             window = desktop_screensense.observe_window(target, include_image=True)
-        else:
+        elif force:
             window = desktop_screensense.observe_window(target) if target else desktop_screensense.observe_window()
+        else:
+            self.reader.release_idle()
+            window = desktop_screensense.observe_window(ready=ready, skip_unchanged=unchanged)
 
         def still_current() -> bool:
-            if window is None:
+            if window is None or revision != self._revision:
                 return False
+            if automatic_target:
+                return desktop_screensense.foreground_target() == automatic_target and desktop_screensense.user_present()
             return (desktop_screensense.target_is_current(target) if target
                     else desktop_screensense.window_is_current(window.window_id))
 
         if not still_current():
-            self._candidate = None
+            if not checked or automatic_target:
+                self._candidate = None
+                if not checked:
+                    self._attention.reset_window()
             return DesktopNudge("我没跟上刚才的窗口。切回去再点我一下，我再看看。", retryable=True) if force else None
-        source = window.app.casefold()
-        if any(name in source for name in _PRIVATE_APPS) or _PRIVATE.search(window.title):
+        if (not self._suitable(window.app, window.title) or reactions.blocked(window.text)
+                or any(reactions.blocked(line.text) for line in getattr(window, "visual_lines", ()))):
             self._candidate = None
             return DesktopNudge("这个窗口我先跳过。") if force else None
         rows = _visible_reading(window)
-        text = "\n".join(row["文字"] for row in rows)
-        reaction = (_chat_exchange(rows, manual=force)
-                    or _reflection(text, window.title, source, manual=force, text_origin=window.text_origin))
         if force:
-            if local_reading:
-                image = getattr(window, "image", None)
-                note = self.reader.react(_usable_text(window.title, 80), rows, image, still_current)
-                if not still_current():
-                    return DesktopNudge("窗口切走了，刚才那段我先收起来。")
-                if note and (reply := _usable_text(note, 108)) and not _UNHELPFUL_READ.search(reply):
-                    return DesktopNudge(reply)
-            if reaction:
-                return DesktopNudge(reaction[1])
-            heading = _usable_text(window.title, 56)
-            if text and heading:
-                return DesktopNudge(f"「{heading}」里有几段断开的字，我还拼不成一句可靠的反应。")
-            if heading:
-                return DesktopNudge(f"我看到「{heading}」了。这次只读到了窗口标题。")
-            return DesktopNudge("窗口找到了，这次没有读到可用的内容。")
-        choice = (self._pick_app(_usable_text(window.text), source, settings, window.title)
-                  if settings["auto_launch"] and time.time() - self._last_launch() >= _LAUNCH_INTERVAL else None)
-        if not reaction and not choice:
-            self._candidate = None
-            return None
-        evidence = choice[2] if choice else reaction[0]
-        candidate = window.window_id, blake2s(evidence.encode("utf-8"), digest_size=16).digest()
-        if self._candidate != candidate:
-            self._candidate, self._candidate_since = candidate, now
-            return None
-        if candidate in self._recent_observations or now - self._candidate_since < _STABLE_SECONDS:
-            return None
-        self._recent_observations.append(candidate)
-        self._next_observation = now + uniform(55, 85)
-        if choice:
-            app_id, label, detail = choice
-            nudge = (f"读到了「{detail}」，我想用计算器核一下。" if app_id == "calculator"
-                     else f"窗口里这句提到了{label}，我想打开它帮个忙。")
-            return DesktopNudge(nudge, app_id, window.window_id, time.monotonic(), detail)
-        return DesktopNudge(reaction[1], source_window=window.window_id) if reaction else None
+            return self._manual(window, rows, still_current, local)
+        return self._automatic(window, rows, automatic_target, still_current, settings, now)
 
     def finish(self, nudge: DesktopNudge) -> str:
         if (not nudge.app_id or not nudge.evidence or time.monotonic() - nudge.created_at > 12
                 or not desktop_screensense.window_is_current(nudge.source_window)):
             return ""
         window = desktop_screensense.observe_window(fresh=True)
-        if not window or window.window_id != nudge.source_window or _PRIVATE.search(window.title):
+        if (not window or window.window_id != nudge.source_window
+                or not self._suitable(window.app, window.title) or reactions.blocked(window.text)):
             return ""
+        if nudge.page:
+            active = desktop_screensense.foreground_target()
+            if (not active or page_id(active) != nudge.page or self.ignored(active)
+                    or not desktop_screensense.user_present()):
+                return ""
         with _launch_guard(self.guard_path) as acquired:
             if not acquired or not desktop_screensense.window_is_current(nudge.source_window):
                 return ""
