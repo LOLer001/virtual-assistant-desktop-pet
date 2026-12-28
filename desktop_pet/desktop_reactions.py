@@ -160,6 +160,10 @@ _EMOTES = {
     "晚安": ("好梦。", "sleepy", "sleep"),
     "加油": ("加油！", "wave", "happy"),
     "开饭": ("饿啦。", "happy", "hungry"),
+    "思考": ("让我想想。", "curious", "think"),
+    "好奇": ("咦？", "curious", "peek"),
+    "灵感": ("有主意啦！", "proud", "understood"),
+    "喜欢": ("喜欢！", "love", "happy"),
 }
 
 
@@ -421,12 +425,20 @@ def grounded_reply(evidence: str, reply: str, lines: list[str], *, visual: bool 
             return None
     elif not any(key in item and (key in line or _has_anchor(line, item)) for item in lines):
         return None
+    if (not visual and re.search(r"白饭|米饭|小鱼干|饭碗|炒饭|吃饭", line)
+            and not any(re.search(r"饭|鱼干|肚子|菜谱|好吃|美食|夜宵|料理|食物", part) for part in lines)):
+        return None
     plain = re.sub(r"\W", "", line)
     if len(plain) < len(key) + 3:
         return None
     for item in lines:
         sentence = re.sub(r"\W", "", item)
-        if plain in sentence or any(plain[i:i + 10] in sentence for i in range(len(plain) - 9)):
+        if plain in sentence:
+            return None
+        # Keep a short shared subject if there is also a substantial new thought.
+        # Reject near-copies, quotations and long verbatim runs.
+        width = min(14, max(8, len(plain) - 9))
+        if any(plain[i:i + width] in sentence for i in range(len(plain) - width + 1)):
             return None
     return Reaction(line, _expression(line))
 

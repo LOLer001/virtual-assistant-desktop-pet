@@ -1366,7 +1366,8 @@ class PetOverlay:
                                          justify="left", wraplength=274)
             self.detail_label.pack(anchor="w", pady=(5, 9))
             if self.desktop is not None:
-                self.interaction_label = tk.Label(body, bg=_PANEL, fg=_MUTED, font=(_FONT, 9), anchor="w")
+                self.interaction_label = tk.Label(body, bg=_PANEL, fg=_MUTED, font=(_FONT, 9),
+                                                  anchor="w", justify="left", wraplength=258)
                 self.interaction_label.pack(anchor="w", pady=(0, 5))
             footer = tk.Frame(body, bg=_PANEL)
             footer.pack(fill="x")
@@ -1437,6 +1438,7 @@ class _DesktopOverlay:
     """Bridge a single background observation job to Tk's UI thread."""
 
     glancing = False
+    pending_reaction: tuple[DesktopNudge, float] | None = None
     in_focus = False
     source_page = b""
     _tick_failed = False
@@ -1450,7 +1452,7 @@ class _DesktopOverlay:
         self.journal = CompanionJournal(pet.home)
         self.controller = DesktopInteraction(pet.home, host, identity=self.journal.identity, wait_for_display=True)
         self.replies = 0
-        self.next_peek = 0.0
+        self.last_response_time = ""
         self.check_page_at = 0.0
         self.max_expiry = 0.0
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-desktop")
@@ -1526,7 +1528,8 @@ class _DesktopOverlay:
     def status_line(self) -> str:
         if not self.enabled.get() or self.pet.status.activity == "focus":
             return "主动观察已暂停"
-        return f"主动互动 · {RHYTHM_NAMES[self.rate.get()]}    本次已回应 {self.replies} 次"
+        recent = f"　上次 {self.last_response_time}" if self.last_response_time else ""
+        return f"互动 · {RHYTHM_NAMES[self.rate.get()]}　已回应 {self.replies} 次{recent}"
 
     def _set_rate(self) -> None:
         self.cancel()
@@ -1555,6 +1558,7 @@ class _DesktopOverlay:
         scanning = self.scanning
         self.epoch += 1
         self.controller.interrupt()
+        self._clear_glance()
         self.intent = None
         self.manual_at = None
         self.manual_target = None
@@ -1637,19 +1641,40 @@ class _DesktopOverlay:
             self.pet.next_idle_motion = monotonic() + uniform(9, 16)
             self.pet._preview_animation(pose)
 
-    def _show_reaction(self, nudge: DesktopNudge, now: float) -> None:
-        if self.pet.status.activity == "focus" or not self.enabled.get():
-            return
+    def _can_present(self, nudge: DesktopNudge, now: float) -> bool:
+        if (self.pet.status.activity == "focus" or not self.enabled.get() or self.visible
+                or now - nudge.created_at > 4):
+            return False
         target = desktop_screensense.foreground_target()
-        if not target or page_id(target) != nudge.page or not desktop_screensense.user_present():
+        return bool(target and page_id(target) == nudge.page and desktop_screensense.user_present()
+                    and not self.controller.ignored(target))
+
+    def _queue_reaction(self, nudge: DesktopNudge, now: float) -> None:
+        # Reading in the worker may finish without a remark. Announce a peek
+        # only when there is a checked bubble ready to accompany the gesture.
+        if not self._can_present(nudge, now):
             return
-        if self.controller.ignored(target) or now - nudge.created_at > 4:
+        self.pending_reaction = nudge, now + 0.55
+        self.glancing = True
+        self.pet._draw_status()
+        if not self.pet.hovered:
+            self.pet._preview_animation("native-peek" if "native-peek" in self.pet.animations else "review")
+
+    def _clear_glance(self) -> None:
+        self.pending_reaction = None
+        if self.glancing:
+            self.glancing = False
+            self.pet._draw_status()
+
+    def _show_reaction(self, nudge: DesktopNudge, now: float) -> None:
+        if not self._can_present(nudge, now):
             return
         reaction = nudge.reaction
         sticker = reaction.emote_only or not self.replies or random() < RHYTHMS[nudge.rate].expressions
         if self._show_thought(reaction.text, mood=reaction.mood if sticker else "", reaction=reaction):
             self.controller.presented(nudge)
             self.replies += 1
+            self.last_response_time = datetime.now().strftime("%H:%M")
             self.source_page = nudge.page
             self.check_page_at = now + 0.45
             self.next_idle_thought = now + uniform(260, 425)
@@ -1664,16 +1689,6 @@ class _DesktopOverlay:
         response = Reaction(reaction.answer, reaction.answer_mood, gesture)
         if self._show_thought(response.text, mood=response.mood):
             self._perform(response)
-
-    def _refresh_glance(self, now: float) -> None:
-        reading = (self.job is not None and self.job[:2] == ("observe", self.epoch)
-                   and self.controller.reading.is_set() and self.pet.status.activity != "focus")
-        if reading != self.glancing:
-            self.glancing = reading
-            self.pet._draw_status()
-            if reading and now >= self.next_peek and not self.pet.hovered and self._ready():
-                self.next_peek = now + 45
-                self.pet._preview_animation("native-peek" if "native-peek" in self.pet.animations else "review")
 
     def _guard_thought(self, now: float) -> None:
         if self.source_page and now >= self.check_page_at:
@@ -1712,14 +1727,21 @@ class _DesktopOverlay:
                 self.in_focus = True
                 self.controller.interrupt()
                 self.next_release = now + 3
-                if self.source_page or self.intent is not None:
+                if self.source_page or self.intent is not None or self.pending_reaction:
                     self.cancel()
             if self.job is None and self.manual_at is None and now >= self.next_release:
                 self.next_release = now + 60
                 self._submit("idle-reader", self.controller.reader.release_idle, after=0)
         else:
             self.in_focus = False
-        self._refresh_glance(now)
+        if self.pending_reaction is not None:
+            nudge, due = self.pending_reaction
+            if not self._ready() or not self._can_present(nudge, now):
+                self._clear_glance()
+            elif now >= due:
+                self._clear_glance()
+                self._show_reaction(nudge, now)
+            return
         if self.job is not None and self.job[2].done():
             kind, epoch, future = self.job
             self.job = None
@@ -1727,6 +1749,8 @@ class _DesktopOverlay:
                 if kind == "manual":
                     self.pet._draw_status()
                 self._complete(kind, future, now)
+                if self.pending_reaction is not None:
+                    return
         if self.visible:
             self._guard_thought(now)
         if self.job is None and self.intent is not None and now >= self.intent[1]:
@@ -1802,7 +1826,7 @@ class _DesktopOverlay:
             self._offer_observation_retry(result.text if result else "")
         elif kind == "observe" and result is not None and isinstance(result.reaction, Reaction):
             if self._ready():
-                self._show_reaction(result, now)
+                self._queue_reaction(result, now)
         elif self._ready() and result is not None:
             wants_launch = kind == "observe" and bool(result.app_id)
             shown = self._show_thought(result.text, cancellable=wants_launch)
@@ -1874,7 +1898,10 @@ class _DesktopOverlay:
         self.thought = popup
         duration = 10 if url else 8 if cancellable else 6
         if reaction:
-            duration = 5 if reaction.emote_only else max(10 if reaction.button else 7, min(14, len(text) / 4 + 3))
+            if self.rate.get() == "lively":
+                duration = 9 if reaction.emote_only else max(14 if reaction.button else 11, min(17, len(text) / 4 + 5))
+            else:
+                duration = 5 if reaction.emote_only else max(10 if reaction.button else 7, min(14, len(text) / 4 + 3))
         self.expires_at = monotonic() + duration
         self.max_expiry = self.expires_at + 14
         return True

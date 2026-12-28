@@ -25,7 +25,7 @@ class Rhythm:
 RHYTHMS = {
     "quiet": Rhythm((12, 21), (32, 52), (220, 350), (130, 210), 65, 0.35),
     "natural": Rhythm((5, 10), (15, 26), (80, 145), (43, 76), 20, 0.68),
-    "lively": Rhythm((3, 6), (10, 18), (46, 85), (25, 43), 12, 0.82),
+    "lively": Rhythm((3, 6), (8, 13), (28, 45), (18, 32), 10, 0.90),
 }
 RHYTHM_NAMES = {"quiet": "安静", "natural": "自然", "lively": "活泼"}
 
@@ -133,7 +133,7 @@ class Attention:
                    for seen_page, old, at in self._paragraphs)
 
     def delivered(self, page: bytes, note: Impression, line: str, rate: str, now: float) -> None:
-        self.remember(b"line/" + digest(line), now, 1200)
+        self.remember(b"line/" + digest(line), now, 360 if rate == "lively" else 1200)
         self.remember(b"topic/" + note.scene, now, 900 if note.event else 1500)
         if note.stamp:
             self.remember(page + note.stamp, now, 480)

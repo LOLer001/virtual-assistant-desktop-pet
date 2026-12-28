@@ -420,6 +420,7 @@ class AmbientUI(unittest.TestCase):
         ui = overlay._DesktopOverlay.__new__(overlay._DesktopOverlay)
         ui.pet = Mock()
         ui.pet.status.activity = "focus"
+        ui.thought = None
         ui._show_thought = Mock()
         target = sense.WindowTarget(4, 5, "app.exe", "读书")
         ui.enabled = Mock()

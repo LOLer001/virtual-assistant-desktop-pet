@@ -12,7 +12,7 @@ import re
 import time
 import unicodedata
 
-from . import desktop_reactions as reactions, desktop_screensense, desktop_ufo
+from . import desktop_lively as lively, desktop_reactions as reactions, desktop_screensense, desktop_ufo
 from .desktop_attention import Attention, Impression, RHYTHMS, digest, page_id
 from .local_window_reader import LocalWindowReader
 from .settings import read_json, write_json
@@ -376,7 +376,7 @@ class DesktopInteraction:
             return DesktopNudge(f"我看到「{heading}」了。这次只读到了窗口标题。")
         return DesktopNudge("窗口找到了，这次没有读到可用的内容。")
 
-    def _same_body(self, target, stamp: bytes, lines: list[str], still_current) -> bool:
+    def _same_body(self, target, stamp: bytes, lines: list[str], still_current, reply: str = "") -> bool:
         # A caret, media player or moving pet can change pixels without changing the paragraph.
         if not still_current():
             return False
@@ -385,12 +385,21 @@ class DesktopInteraction:
         if not lines:
             return False
         again = desktop_screensense.observe_window(ready=lambda active: active == target and still_current())
-        if not again or not still_current() or reactions.blocked(again.text):
+        if (not again or not still_current() or reactions.blocked(again.text)
+                or any(reactions.blocked(line.text) for line in getattr(again, "visual_lines", ()))):
             return False
+        rows = _visible_reading(again)
         if reactions.is_chat(again.app.casefold(), again.title):
-            return _chat_material(again, _visible_reading(again)) == lines
-        fresh = _usable_text(again.text, 3200)
-        return all(line in fresh for line in lines)
+            # A new message takes priority over a reaction to the preceding exchange.
+            recent = _chat_material(again, rows)
+            return recent == lines or (len(recent) == len(lines) == 2 and
+                                       all(a == b or lively.equivalent(a, b) for a, b in zip(lines, recent)))
+        fresh = _reading_area(again, rows, False)
+        return all(line in fresh for line in lines) or lively.still_readable(lines, fresh, reply)
+
+    def _lively_reaction(self, kind: str, tone: str, now: float) -> reactions.Reaction | None:
+        options = lively.variants(kind, self.host, tone)
+        return next((r for r in options if not self._attention.seen(b"line/" + digest(r.text), now)), None)
 
     def _automatic(self, window, rows, target, still_current, settings: dict, now: float) -> DesktopNudge | None:
         app = window.app.casefold()
@@ -433,14 +442,23 @@ class DesktopInteraction:
         stamp = getattr(window, "stamp", b"")
         if not stamp and not text:
             self._attention.recheck(now, 5)
+        extras = pace == "lively"
         if chat:
             prose = [] if cue else _chat_material(window, rows)
-            if not cue and not prose:
-                if stamp:
-                    self._attention.remember(page + stamp, now, 240)
-                return None
         else:
             prose = [] if cue else reactions.prose(text, ocr=window.text_origin == "ocr")
+        # A coding assistant has a chat-shaped window but also hosts substantive work.
+        # Keep the privacy rule for every chat: no raw quotes, titles or generated prose.
+        scene_text = text if not chat or lively.workbench(app) else "\n".join(prose)
+        if extras and not cue and lively.routine(scene_text):
+            if stamp:
+                self._attention.remember(page + stamp, now, 120)
+            return None
+        scene = lively.activity(app, scene_text, chat=chat) if extras and not cue else ""
+        if chat and not (cue or prose or scene):
+            if stamp:
+                self._attention.remember(page + stamp, now, 240)
+            return None
         heading = ""
         video = _BILI_TITLE.match(window.title) if app in _BROWSERS and not chat else None
         if video:
@@ -467,8 +485,10 @@ class DesktopInteraction:
         reply = None
         if cue:
             reply = reactions.respond(cue, self.host, previous, tone)
-        elif (target and self.reader_path.is_file() and (prose or visual) and still_current()
-              and not self._attention.seen(b"attempt/" + key, now)):
+        elif scene and (chat or lively.workbench(app) or not prose or scene in {"success", "plan", "compare"}):
+            reply = self._lively_reaction(scene, tone, now)
+        if (not cue and not reply and target and self.reader_path.is_file() and (prose or visual)
+                and still_current() and not self._attention.seen(b"attempt/" + key, now)):
             image = None
             if visual:
                 frame = desktop_screensense.matching_frame(target, stamp)
@@ -478,7 +498,8 @@ class DesktopInteraction:
             self.reading.set()
             try:
                 if chat:
-                    reply = self.reader.aside(prose, None, still_current, host=self.host, emote_only=True)
+                    reply = self.reader.aside(prose, None, still_current, host=self.host,
+                                              emote_only=True, lively=extras)
                 else:
                     reply = self.reader.aside(prose, image, still_current, host=self.host, tone=tone)
             except (OSError, RuntimeError, ValueError):
@@ -488,18 +509,23 @@ class DesktopInteraction:
             if not still_current():
                 return None
             if (not (heading and prose == [heading])
-                    and not self._same_body(target, stamp, prose, still_current)):
+                    and not self._same_body(target, stamp, prose, still_current, reply.text if reply else "")):
                 self._attention.recheck(now, 5)
                 return None
             if not reply:
                 self._attention.remember(b"attempt/" + key, now, 90)
 
+        if not cue and not reply and extras and scene:
+            reply = self._lively_reaction(scene, tone, now)
         if not reply and heading:
             reply = reactions.title_reaction(heading, video=bool(video), fish=self.host == "deepseekharness")
         if not reply and not chat and not video and not _calculation(text):
             fallback = _reflection(text, "", app, manual=False, text_origin=window.text_origin)
             if fallback:
                 reply = reactions.Reaction(fallback[1], "curious", "think")
+        if not reply and extras and not cue and not scene and prose:
+            kind = lively.fallback("\n".join(prose), chat=chat, app=app)
+            reply = self._lively_reaction(kind, tone, now)
         if not still_current() or not self.settings()["enabled"]:
             return None
         if not reply:
