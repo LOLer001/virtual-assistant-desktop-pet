@@ -46,6 +46,15 @@ if sys.platform == "win32":
     _PROCESS_IMAGE = _KERNEL32.QueryFullProcessImageNameW
     _PROCESS_IMAGE.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
     _PROCESS_IMAGE.restype = wintypes.BOOL
+    class _GUIThreadInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                    ("active", wintypes.HWND), ("focus", wintypes.HWND),
+                    ("capture", wintypes.HWND), ("menu", wintypes.HWND),
+                    ("move", wintypes.HWND), ("caret", wintypes.HWND), ("rect", wintypes.RECT)]
+
+    _GUI_INFO = _USER32.GetGUIThreadInfo
+    _GUI_INFO.argtypes = (wintypes.DWORD, ctypes.POINTER(_GUIThreadInfo))
+    _GUI_INFO.restype = wintypes.BOOL
     _DWM_ATTRIBUTE = ctypes.WinDLL("dwmapi").DwmGetWindowAttribute
     _DWM_ATTRIBUTE.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
     _DWM_ATTRIBUTE.restype = wintypes.LONG
@@ -83,6 +92,7 @@ class WindowObservation:
     visual_lines: tuple[VisualLine, ...] = field(default=(), repr=False)
     image: bytes | None = field(default=None, repr=False)
     stamp: bytes = field(default=b"", repr=False)
+    caret: tuple[float, float] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -915,6 +925,39 @@ def check_passage(frame: Image.Image, rows: tuple[VisualLine, ...], passage: lis
     return [_consensus(line, other) for line, other in zip(passage, alternatives)]
 
 
+def _edit_position(target: WindowTarget) -> tuple[float, float] | None:
+    """Relative insertion point inside this editor, never input events or text."""
+    if sys.platform != "win32" or target.app not in {
+        "notepad.exe", "notepad++.exe", "wordpad.exe", "winword.exe", "wps.exe", "devenv.exe",
+        "code.exe", "cursor.exe", "idea64.exe", "pycharm64.exe", "studio64.exe", "excel.exe", "et.exe",
+    }:
+        return None
+    try:
+        with _physical_coordinates():
+            info = _GUIThreadInfo()
+            info.cbSize = ctypes.sizeof(info)
+            if (not _GUI_INFO(0, ctypes.byref(info)) or info.active != target.window or not info.caret
+                    or win32gui.GetForegroundWindow() != target.window
+                    or win32gui.GetAncestor(info.caret, win32con.GA_ROOT) != target.window
+                    or win32process.GetWindowThreadProcessId(info.caret)[1] != target.pid):
+                return None
+            x, y = win32gui.ClientToScreen(info.caret, (info.rect.left, (info.rect.top + info.rect.bottom) // 2))
+            left, top, right, bottom = _client_box(target.window)
+            if left < x < right and top < y < bottom:
+                return ((x - left) / (right - left), (y - top) / (bottom - top))
+    except (OSError, ValueError, pywintypes.error):
+        return None
+    return None
+
+
+def observation_preview(frame: Image.Image) -> bytes:
+    """Small in-memory crop of the central canvas. Omit title, side panels and taskbar."""
+    w, h = frame.size
+    canvas = frame.crop((round(w * .12), round(h * .16), round(w * .88), round(h * .91)))
+    canvas.thumbnail((656, 512), Image.Resampling.LANCZOS)
+    return local_preview(canvas)
+
+
 def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> WindowObservation | None:
     """Short-lived foreground read. Never hand out raw pixels or cache a transcript."""
     frame = _capture_visible_client(target, still_current)
@@ -930,10 +973,11 @@ def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> Window
     if stamp and skip_unchanged and skip_unchanged(stamp):
         return None
     chat = target.app in _CHAT_APPS
+    caret = _edit_position(target)
     text = ""
     # Visible text ranges preserve punctuation and checkbox markers in native editors.
     native = target.app in {"notepad.exe", "wordpad.exe", "winword.exe", "windowsterminal.exe"}
-    if native:
+    if native and not (caret and frame is not None):
         text = _read_window_text(target, pinned=False) or ""
         if not still_current():
             return None
@@ -946,13 +990,13 @@ def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> Window
             if not still_current():
                 return None
             return replace(_text_observation(target, _recognized_text(lines), "ocr", _mean_hash(frame), display),
-                           stamp=stamp)
-    if not text and not native and not chat:
+                           stamp=stamp, caret=caret)
+    if not text and (not native or caret) and not chat:
         text = _read_window_text(target, pinned=False) or ""
     if not still_current() or not (text or frame is not None or target.title):
         return None
     return replace(_text_observation(target, text, "uia" if text else "title",
-                                     _mean_hash(frame) if frame is not None else ""), stamp=stamp)
+                                     _mean_hash(frame) if frame is not None else ""), stamp=stamp, caret=caret)
 
 
 def matching_frame(target: WindowTarget, stamp: bytes) -> Image.Image | None:

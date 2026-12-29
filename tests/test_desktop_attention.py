@@ -50,6 +50,19 @@ class AttentionTests(unittest.TestCase):
                    row("侧边条目", .02, .77, .06, .025)]
         self.assertEqual(desk.dialogue.work_lines(visible), ["完成了？", "答复还没下来。"])
 
+    def test_edit_location_beats_a_longer_column_and_neighbours_stay_in_the_same_pane(self):
+        row = sense.VisualLine
+        both = [row("正在修改导出对话框的默认选项。", .31, .46, .27, .025),
+                row("需要让下拉框避开按钮。", .31, .50, .26, .025),
+                row("另一个任务正在运行漫长的回归测试。", .66, .49, .29, .024),
+                row("以前的布局选项已归档。", .31, .13, .29, .023)]
+        result = desk.dialogue.scene_lines(both, caret=(.53, .50))
+        self.assertEqual(result, [both[0].text, both[1].text])
+        self.assertEqual(desk.dialogue.scene_lines(both, caret=(.88, .49)), [both[2].text])
+        self.assertEqual(desk._surface("code.exe"), "editor")
+        self.assertEqual(desk._surface("browser.exe", private=True), "message")
+        self.assertEqual(desk._surface("secret-file-name.exe"), "other")
+
     def test_center_chat_excludes_contacts_and_the_input_field(self):
         lines = (
             sense.VisualLine("这是侧边栏的选项", .04, .3, .14, .03),
@@ -279,7 +292,7 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertEqual(result.page, page_id(self.target))
         call = self.controller.reader.aside.call_args
         self.assertEqual(call.args[:2], ([self.source], None))
-        self.assertEqual(call.kwargs, {"host": "codex", "tone": "gentle", "lively": False})
+        self.assertEqual(call.kwargs, {"host": "codex", "tone": "gentle", "lively": False, "surface": "other"})
         self.assertNotIn("鸭子", repr(result))
         self.assertNotIn("鸭子", repr(vars(self.controller._attention)))
         self.assertFalse(result.app_id)
@@ -288,6 +301,19 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertEqual(self.captures, 1)
         self.controller.reader.aside.assert_called_once()
         self.launch.assert_not_called()
+
+    def test_secondary_fact_cannot_vanish_from_a_comparison(self):
+        self.controller.observe()
+        note = self.advance()
+        self.match.return_value = None
+        first, second = "轻薄款很省电。", "大屏款更重。"
+        nudge = desk.DesktopNudge("大屏原来要拿臂力来换。", page=note.page, impression=note.impression,
+                                 semantic=True, anchor=digest("compare"), reference=desk.dialogue.fingerprint(first),
+                                 support=(desk.dialogue.fingerprint(second),))
+        self.source = first + "\n" + second
+        self.assertTrue(self.controller.confirm(nudge))
+        self.source = first + "\n大屏款反而更轻。"
+        self.assertFalse(self.controller.confirm(nudge))
 
     def test_rare_visual_path_uses_only_matched_current_frame(self):
         self.target = sense.WindowTarget(5, 2, "mspaint.exe", "画图")
@@ -333,6 +359,21 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertEqual(len(self.controller._attention._beats), 1)
         self.controller.presented(finished)
         self.assertEqual(len(self.controller._attention._beats), 2)
+
+    def test_identical_file_list_cannot_confirm_a_different_selection(self):
+        self.target = sense.WindowTarget(5, 2, "explorer.exe", "文件")
+        self.source = "名称\n类型\n已选择 8 个项目"
+        self.controller._wait_for_display = True
+        self.controller.observe()
+        with patch.object(desk, "_reading_area", return_value="名称\n类型"):
+            note = self.advance()
+            self.assertIn("8", note.text)
+            self.match.return_value = None
+            self.assertTrue(self.controller.confirm(note))
+            self.source = "名称\n类型\n已选择 9 个项目"
+            self.assertFalse(self.controller.confirm(note))
+            self.source = "名称\n类型"
+            self.assertFalse(self.controller.confirm(note))
 
     def test_switching_tabs_while_model_thinks_discards_reply(self):
         self.controller.observe()

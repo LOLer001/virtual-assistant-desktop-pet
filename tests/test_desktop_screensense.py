@@ -30,6 +30,21 @@ class ScreenSenseTests(unittest.TestCase):
         self.addCleanup(self.cache.stop)
         self.addCleanup(self.platform.stop)
 
+    def test_canvas_preview_excludes_top_and_side_controls_and_is_bounded(self):
+        import io
+        frame = Image.new("RGB", (1400, 840), "red")
+        ImageDraw.Draw(frame).rectangle((160, 125, 1240, 770), fill="blue")
+        with Image.open(io.BytesIO(screensense.observation_preview(frame))) as cropped:
+            self.assertLessEqual(cropped.width, 656)
+            self.assertLessEqual(cropped.height, 512)
+            self.assertLess(cropped.getextrema()[0][1], 10)
+
+    def test_messages_do_not_request_an_edit_position(self):
+        target = screensense.WindowTarget(12, 18, "weixin.exe", "微信")
+        with patch.object(screensense, "_GUI_INFO", create=True) as read:
+            self.assertIsNone(screensense._edit_position(target))
+            read.assert_not_called()
+
     def test_fine_probe_rechecks_ocr_for_small_text_changes(self):
         marker_a = _frame("payload A")
         marker_b = _frame("payload B")

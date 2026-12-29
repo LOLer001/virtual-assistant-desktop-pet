@@ -209,6 +209,33 @@ class LivelyControllerTests(unittest.TestCase):
         self.assertIsNone(finished.app_id)
         self.launch.assert_not_called()
 
+    def test_active_selection_changes_the_line_without_disclosing_a_filename(self):
+        self.target = sense.WindowTarget(12, 19, "explorer.exe", "文件")
+        self.source = "名称\n类型\n文件夹\n不该引用的照片\n已选择 9 个项目"
+        self.read(0)
+        nudge = self.read(8)
+        self.assertIn("9", nudge.text)
+        self.assertNotIn("照片", nudge.text)
+        self.controller.reader.decide.assert_not_called()
+        self.controller.reader.aside.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_image_editor_reads_the_canvas_even_if_the_toolbar_has_real_words(self):
+        from PIL import Image
+        self.target = sense.WindowTarget(12, 19, "mspaint.exe", "绘图")
+        self.source = "画笔工具使用说明和颜色选项"
+        self.controller.reader.aside.return_value = reactions.Reaction("小船挤在边上，都快把海挤出去了。", "amused")
+        self.read(0)
+        with patch.object(sense, "matching_frame", return_value=Image.new("RGB", (200, 200), "blue")):
+            nudge = self.read(8)
+        self.assertTrue(nudge)
+        call = self.controller.reader.aside.call_args
+        self.assertEqual(call.args[0], [])
+        self.assertTrue(call.args[1].startswith(b"\xff\xd8"))
+        self.assertEqual(call.kwargs["surface"], "canvas")
+        self.assertFalse(nudge.anchor)
+        self.assertNotIn("画笔工具", repr(nudge))
+
     def test_file_list_and_playback_react_without_sending_text_to_the_model(self):
         for i, (app, body) in enumerate([
             ("explorer.exe", "名称\n修改日期\n不应出现在气泡中的备忘录\n文件夹\n文件夹"),
@@ -251,6 +278,7 @@ class LivelyControllerTests(unittest.TestCase):
         args = self.controller.reader.decide.call_args
         self.assertEqual(args.args[0], [self.source])
         self.assertFalse(args.kwargs["private"])
+        self.assertEqual(args.kwargs["surface"], "work")
         self.assertNotIn("同事", result.text)
         self.controller.reader.aside.assert_not_called()
         self.launch.assert_not_called()

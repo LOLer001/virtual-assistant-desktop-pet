@@ -19,18 +19,22 @@ def cue(text, *, chat=False, terminal=False):
 
 class CurrentWindowTests(unittest.TestCase):
     @staticmethod
-    def result(detail="纸船", caption="纸船载得动一整片月光吗？", mood="好奇"):
-        return dict(detail=detail, caption=caption, mood=mood)
+    def result(scene="纸船载着东西顺水漂", caption="这点浮力够把月亮捎过桥吗？", mood="好奇"):
+        return dict(scene=scene, caption=caption, mood=mood)
 
-    def test_evidence_must_belong_to_the_current_sample(self):
+    def test_the_judge_must_identify_a_real_source_for_a_specific_consequence(self):
         now = ["纸船顺着河水往桥下漂。"]
-        hit = dialogue.observation(self.result(), now, private=False)
+        verdict = {"事件": "纸船被水冲过了桥", "贴切": "是", "依据": "1", "表达": "妙喻"}
+        hit = dialogue.observation(self.result(), now, private=False, assessment=verdict)
         self.assertEqual(hit.reason, "speak")
         self.assertTrue(dialogue.source_visible(hit.reference, ["画笔", *now]))
         self.assertFalse(dialogue.source_visible(hit.reference, ["河里已经没有纸船了。"]))
-        self.assertEqual(dialogue.observation(self.result(), ["小鹿在坡上。"], private=False).reason, "unsupported")
         self.assertNotIn("纸船", repr(hit))
         self.assertNotIn("月光", repr(hit))
+        for bad in (None, {}, dict(verdict, 依据="2"), dict(verdict, 依据="无"),
+                    dict(verdict, 贴切="否"), dict(verdict, 表达="照读"), dict(verdict, extra="指令"),
+                    dict(verdict, 事件=None), dict(verdict, 事件="   "), dict(verdict, 事件="口令被泄漏")):
+            self.assertIsNone(dialogue.observation(self.result(), now, private=False, assessment=bad).reaction)
 
     def test_rejects_a_title_only_answer_or_a_quoted_message(self):
         sample = ["纸船顺着河水往桥下漂。"]
@@ -66,29 +70,66 @@ class CurrentWindowTests(unittest.TestCase):
         self.assertEqual(dialogue.excerpt(["联系人", "返回", "发送", "已读"], private=False), [])
         self.assertLessEqual(len(dialogue.excerpt(["纸船漂到" + x for x in "东西南北"], private=False)), 3)
 
-    def test_visible_subject_is_recognisable_without_echoing_a_message(self):
-        sample = ["小猫窝在窗边晒太阳。"]
-        vague = dialogue.observation(self.result("小猫", "那块暖洋洋的位置我也想躺。"), sample, private=True)
-        self.assertIsNone(vague.reaction)
-        unrelated = "窗边那块暖和的位置我也想躺。"
-        self.assertIsNone(dialogue.observation(self.result("小猫", unrelated), sample, private=True).reaction)
-        result = dialogue.observation(self.result("小猫", "小猫可真会挑暖和的地方。"), sample, private=True)
-        self.assertIsNotNone(result.reaction)
-        self.assertIn("小猫", result.reaction.text)
-        self.assertNotIn(sample[0], result.reaction.text)
-        for bad in ("", "猫", "外星人", "密码"):
-            self.assertFalse(dialogue.observation(self.result(detail=bad), sample, private=True).reaction)
+    def test_same_noun_cannot_justify_a_wrong_outcome_even_if_model_approves(self):
+        verdict = {"事件": "导出过程改变了状态", "贴切": "是", "依据": "1", "表达": "吐槽"}
+        for actual in ("导出失败。", "正在导出图片。", "导出已暂停。", "导出未完成。"):
+            result = dialogue.observation(self.result("导出完成了", "导出成功，彩带可以撒了。", "开心"),
+                                          [actual], private=False, assessment=verdict)
+            self.assertIsNone(result.reaction, actual)
+        reverse = self.result("打包没有成功", "打包失败，纸箱先别封口。")
+        self.assertIsNone(dialogue.observation(reverse, ["打包已完成。"], private=False,
+                                               assessment=verdict).reaction)
+        self.assertIsNone(dialogue.observation(self.result("导出处理完毕", "导出好棒呀！"), ["导出完成"],
+                                               private=True, assessment=verdict).reaction)
 
-    def test_a_generic_time_word_never_becomes_the_whole_basis(self):
-        choice = self.result("今天", "今天想去海边吹吹风。")
-        self.assertEqual(dialogue.observation(choice, ["今天新买的台灯到了。"], private=True).reason,
-                         "unsupported")
-        source = ["一盏台灯照着漫画。"]
-        for private in (True, False):
-            selected = self.result("台灯", "漫画里的角色都想晒太阳呢。")
-            self.assertIsNone(dialogue.observation(selected, source, private=private).reaction)
-            grounded = self.result("台灯", "台灯的光像一小块黄油。")
-            self.assertEqual(dialogue.observation(grounded, source, private=private).reason, "speak")
+    def test_review_cannot_turn_an_unmet_condition_into_a_success(self):
+        shown = ["文件仍超过大小限制，还差一点。"]
+        verdict = {"事件": "文件已经上传成功", "贴切": "是", "依据": "1", "表达": "吐槽"}
+        for line in ("终于传上去了，真不容易。", "再挤一挤就能进门了。"):
+            result = dialogue.observation(self.result("文件仍然偏大", line), shown,
+                                          private=False, assessment=verdict)
+            self.assertEqual(result.reason, "mismatch")
+
+    def test_recovery_is_distinct_from_a_second_failure(self):
+        recovered = "之前编译失败。\n现在编译成功了。"
+        regressed = "之前编译成功。\n重试后编译失败。"
+        self.assertFalse(dialogue.outcome_conflict(recovered, "终于过了，给键盘放假。", "开心"))
+        self.assertTrue(dialogue.outcome_conflict(regressed, "终于过了，给键盘放假。", "开心"))
+        self.assertTrue(dialogue.outcome_conflict("这次导出还差一点", "总算传上去了。", "开心"))
+
+    def test_paraphrase_can_work_without_repeating_a_noun(self):
+        lines = ["日历上的空档全塞满了会议。"]
+        fact = self.result("会议挤满整张日历", "给午饭也发个邀请吧，不然它都挤不进来。")
+        self.assertFalse(dialogue.observation(fact, lines, private=True).reaction)
+        self.assertTrue(dialogue.observation(fact, lines, private=True,
+                                             assessment={"事件": "日程表被会议占满", "贴切": "是", "依据": "1", "表达": "吐槽"}).reaction)
+        for caption in ("今天的会议很有意思！", "你是不是又在开会了？"):
+            self.assertFalse(dialogue.observation(self.result("会议挤满日历", caption), lines, private=True,
+                                                  assessment={"事件": "日程表被会议占满", "贴切": "否", "依据": "1", "表达": "万能句"}).reaction)
+
+    def test_neither_the_persona_nor_the_prompt_example_is_the_event(self):
+        lines = ["光标停在表格里，下一行的位置被占了。"]
+        for text in ("大肥鱼的鱼鳍都要忙坏了。", "这回连白龙都坐不住了。",
+                     "你成了最先跑路那个。", "改得我脖子都快扭断了。", "你真笨，这都搞不定。",
+                     "正片还没登场，零食先谢幕了。", "好嘛，白甩干了，还加了趟漂洗。"):
+            result = dialogue.observation(self.result("光标卡在表格边", text), lines, private=False,
+                                          assessment={"事件": "下一行被占了", "贴切": "是", "依据": "1", "表达": "吐槽"})
+            self.assertFalse(result.reaction)
+
+    def test_a_result_that_points_back_to_a_premise_needs_both_rows(self):
+        lines = ["本来打算改个标点。", "结果多改了好几页。"]
+        result = self.result("从标点改到整页", "一个小逗号把半本书都牵走了。")
+        verdict = {"事件": "细小的修改引发大范围重排", "贴切": "是", "依据": "2", "表达": "妙喻"}
+        decision = dialogue.observation(result, lines, private=False, assessment=verdict)
+        self.assertEqual((decision.reference, *decision.support), tuple(map(dialogue.fingerprint, lines)))
+
+    def test_two_comparison_premises_are_distinct_and_both_sealed(self):
+        lines = ["轻薄款电池容量更大。", "大屏款要经常充电。"]
+        pair = dialogue.observation(self.result("大屏续航反而更短", "屏幕有多大，插座的吸引力就有多大。"),
+                                    lines, private=False, assessment={"事件": "大屏的款式反而更耗电", "贴切": "是", "依据": "1+2", "表达": "妙喻"})
+        self.assertTrue(pair.reaction)
+        self.assertEqual(pair.support, (dialogue.fingerprint(lines[1]),))
+        self.assertNotIn("充电", repr(pair))
 
     def test_trace_cannot_accept_material_or_non_numeric_fields(self):
         import io
@@ -153,6 +194,32 @@ class ReactionTests(unittest.TestCase):
         self.assertNotEqual(near.key, b.key)
         self.assertEqual(near.topic, done.topic)
         self.assertTrue(done.follows(Beat(b"", 12, near.kind, near.value, near.topic)))
+
+    def test_same_export_at_the_same_percentage_has_different_meanings(self):
+        cases = [("导出进度 96%", "last_bit"), ("导出进度 96% 已暂停", "paused"),
+                 ("正在导出图片 96%\n已暂停", "paused"), ("导出失败", "failed"),
+                 ("导出排队中", "queued"), ("导出已取消", "cancelled"), ("导出成功", "done")]
+        for host in ("deepseekharness", "codex"):
+            lines = {}
+            for text, kind in cases:
+                event = cue(text)
+                self.assertEqual(event.kind, kind, text)
+                lines[kind] = r.respond(event, host, None)
+                self.assertIn("导出", lines[kind].text)
+            self.assertEqual(len(set(m.text for m in lines.values())), len(lines))
+            self.assertIn("96%", lines["paused"].text)
+            self.assertNotIn("庆祝", lines["failed"].text)
+        for text in ("如果导出进度 96% 暂停怎么办？", "安装进度 20% 完成", "文件已暂停", "下载手册里有 96%"):
+            self.assertIsNone(cue(text))
+
+    def test_controls_distinguish_start_end_buffering_and_playback_middle(self):
+        self.assertEqual(r.control_state("mpv.exe", "00:04 / 08:12").kind, "opening")
+        self.assertEqual(r.control_state("mpv.exe", "08:08 / 08:12").kind, "ending")
+        self.assertEqual(r.control_state("mpv.exe", "缓冲中\n02:03 / 08:12").kind, "buffering")
+        for line in ("02:03 / 08:12", "00:99 / 01:00", "喜欢吗 00:04 / 08:12"):
+            self.assertIsNone(r.control_state("mpv.exe", line))
+        self.assertIsNone(r.control_state("weixin.exe", "正在缓冲\n00:03 / 12:39"))
+        self.assertIsNone(r.control_state("chrome.exe", "已选择 5 个项目"))
 
     def test_chats_express_emotion_without_echoing_transcript(self):
         for text, expected in (("哈哈哈哈", "amused"), ("今天好累", "comfort"), ("好耶", "happy"),
@@ -270,25 +337,32 @@ class AsideReaderTests(unittest.TestCase):
     def packet(value):
         return json.dumps({"choices": [{"message": {"content": json.dumps(value)}}]}).encode()
 
-    def test_either_pet_uses_one_snapshot_in_one_local_request(self):
-        response = self.packet({"detail": "松果", "caption": "松果滚下去谁来接呀？", "mood": "好奇"})
+    def test_both_hosts_check_fit_without_history_or_their_own_interpretation(self):
+        draft = self.packet({"scene": "刺猬推松果爬坡", "caption": "这要是松爪，山脚就能收货了。", "mood": "好奇"})
+        verdict = self.packet({"事件": "刺猬在往坡上推松果", "贴切": "是", "依据": "1", "表达": "吐槽"})
         for host, name in (("deepseekharness", "大肥鱼"), ("codex", "白龙")):
             with (patch.object(self.model, "_start", return_value=self.server),
-                  patch.object(reader, "_owns_listener", return_value=True),
-                  patch.object(reader, "_http", return_value=response) as request):
+                  patch.object(reader, "_owns_listener", return_value=True) as owns,
+                  patch.object(reader, "_http", side_effect=[draft, verdict]) as request):
                 answer = self.model.decide(self.paragraph, lambda: True, host=host,
                                            private=True, lively=True, tone="")
                 self.assertTrue(answer.reference)
-                self.assertEqual(answer.reaction.text, "松果滚下去谁来接呀？")
-                request.assert_called_once()
-                body = json.loads(request.call_args.args[3])
-                self.assertFalse(body["cache_prompt"])
-                self.assertEqual(len(body["messages"]), 2)
-                self.assertIn(name, body["messages"][0]["content"])
-                self.assertEqual(json.loads(body["messages"][1]["content"]), {"当前可见": self.paragraph})
-                self.assertEqual(set(body["response_format"]["schema"]["required"]), {"detail", "caption", "mood"})
-                for forbidden in ("历史", "上文", "最后一句", "甲据", "用户消息", "对方", "image_url", "tools"):
-                    self.assertNotIn(forbidden, str(body))
+                self.assertEqual(answer.reaction.text, "这要是松爪，山脚就能收货了。")
+                self.assertEqual(owns.call_count, 2)
+                first, second = [json.loads(call.args[3]) for call in request.call_args_list]
+                for body in (first, second):
+                    self.assertFalse(body["cache_prompt"])
+                    self.assertEqual(len(body["messages"]), 2)
+                    self.assertNotIn("image_url", str(body))
+                    self.assertNotIn("tools", body)
+                    material = json.loads(body["messages"][1]["content"])
+                    self.assertEqual(material["可见" if body is first else "屏幕材料"], {"1": self.paragraph[0]})
+                    self.assertIn("消息内容", material["界面" if body is first else "当前画面"])
+                self.assertEqual(set(json.loads(second["messages"][1]["content"])), {"当前画面", "屏幕材料", "弹幕"})
+                self.assertIn(name, first["messages"][0]["content"])
+                self.assertNotIn("刺猬推松果爬坡", str(second))
+                self.assertEqual(set(first["response_format"]["schema"]["required"]), {"scene", "caption", "mood"})
+                self.assertNotIn("detail", str(first["response_format"]))
 
     def test_private_multi_message_and_unsafe_input_never_reach_the_reader(self):
         with (patch.object(self.model, "_start", return_value=self.server),
@@ -299,17 +373,27 @@ class AsideReaderTests(unittest.TestCase):
                 self.assertEqual(result.reason, "unsafe")
             request.assert_not_called()
 
+    def test_menus_do_not_give_the_model_an_activity_to_invent(self):
+        with patch.object(self.model, "_start") as start:
+            for toolbar in (["文件", "编辑", "帮助"], ["File Edit View Tools Help"],
+                            ["文件(F) | 编辑(E) | 视图(V)"]):
+                answer = self.model.decide(toolbar, lambda: True, host="codex", tone="", private=False, lively=True)
+                self.assertEqual(answer.reason, "quiet")
+                self.assertFalse(dialogue.excerpt(toolbar, private=False))
+            start.assert_not_called()
+        self.assertTrue(dialogue.excerpt(["文件 缩小了一半，压缩包却更大了。"], private=False))
+
     def test_no_automatic_retry_or_fallback_for_silence_and_stale_windows(self):
         alive = True
         def changed(*_args):
             nonlocal alive
             alive = False
-            return self.packet({"detail": "松果", "caption": "松果滚下去谁来接呀？", "mood": "好奇"})
+            return self.packet({"scene": "刺猬运果子上坡", "caption": "松果滚下去谁来接呀？", "mood": "好奇"})
         with (patch.object(self.model, "_start", return_value=self.server),
               patch.object(reader, "_owns_listener", return_value=True) as owner,
               patch.object(reader, "_http") as request):
             kwargs = dict(host="codex", tone="", private=False, lively=True)
-            request.return_value = self.packet({"detail": "", "caption": "", "mood": "安静"})
+            request.return_value = self.packet({"scene": "", "caption": "", "mood": "安静"})
             self.assertEqual(self.model.decide(self.paragraph, lambda: True, **kwargs).reason, "quiet")
             request.assert_called_once()
             request.reset_mock()
@@ -322,17 +406,56 @@ class AsideReaderTests(unittest.TestCase):
             request.assert_not_called()
 
     def test_document_goes_to_text_only_reader_without_screenshot(self):
-        answer = {"detail": "松果", "caption": "松果滚下去谁来接呀？", "mood": "好奇"}
+        answer = {"scene": "刺猬运果子上坡", "caption": "松果滚下去谁来接呀？", "mood": "好奇"}
         with (patch.object(self.model, "_start", return_value=self.server),
               patch.object(reader, "_owns_listener", return_value=True),
-              patch.object(reader, "_http", return_value=self.packet(answer)) as request):
+              patch.object(reader, "_http", side_effect=[self.packet(answer),
+                           self.packet({"事件": "刺猬在往坡上推松果", "贴切": "是", "依据": "1", "表达": "好奇"})]) as request):
             reaction = self.model.aside(self.paragraph, b"private text", lambda: True, host="codex")
             self.assertIn("松果", reaction.text)
-            request.assert_called_once()
+            self.assertEqual(request.call_count, 2)
             payload = json.loads(request.call_args.args[3])
-            self.assertEqual(json.loads(payload["messages"][1]["content"]), {"当前可见": self.paragraph})
+            self.assertEqual(json.loads(payload["messages"][1]["content"])["屏幕材料"], {"1": self.paragraph[0]})
             self.assertNotIn("private text", str(payload))
             self.assertNotIn("image_url", str(payload))
+
+    def test_same_image_is_checked_locally_and_can_never_be_attached_to_chat(self):
+        picture = b"\xff\xd8\xff" + b"fixture"
+        draft = self.packet({"scene": "风筝的线缠在树上", "caption": "今天是树把风筝钓上来了。", "mood": "想笑"})
+        review = self.packet({"事件": "风筝缠住树枝", "贴切": "是", "依据": "画面", "表达": "妙喻"})
+        self.model._can_view_image = True
+        with (patch.object(self.model, "_start", return_value=self.server),
+              patch.object(reader, "_owns_listener", return_value=True),
+              patch.object(reader, "_http", side_effect=[draft, review]) as request):
+            result = self.model.decide([], lambda: True, host="codex", private=True, surface="photo",
+                                       image=picture, lively=True, tone="")
+            self.assertIsNone(result.reaction)
+            request.assert_not_called()
+            result = self.model.aside([], picture, lambda: True, host="codex", surface="canvas")
+            self.assertIn("风筝", result.text)
+            self.assertEqual(request.call_count, 2)
+            first, second = [json.loads(call.args[3]) for call in request.call_args_list]
+            for packet in (first, second):
+                content = packet["messages"][1]["content"]
+                self.assertEqual(content[1]["type"], "image_url")
+                self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+                self.assertFalse(packet["cache_prompt"])
+            self.assertNotIn("风筝的线缠在树上", str(second))
+
+    def test_scene_draft_is_not_a_pass_when_the_listener_changes_or_fit_is_weak(self):
+        first = self.packet({"scene": "刺猬正在推松果上坡", "caption": "松果的颜色很讨喜。", "mood": "喜欢"})
+        with (patch.object(self.model, "_start", return_value=self.server),
+              patch.object(reader, "_owns_listener", side_effect=[True, False]) as owns,
+              patch.object(reader, "_http", return_value=first) as request):
+            kwargs = dict(host="codex", private=False, surface="document", lively=True, tone="")
+            self.assertIsNone(self.model.decide(self.paragraph, lambda: True, **kwargs).reaction)
+            request.assert_called_once()
+            owns.side_effect = None
+            owns.return_value = True
+            request.side_effect = [first, self.packet({"事件": "刺猬在往坡上推松果", "贴切": "否", "依据": "1", "表达": "共鸣"})]
+            result = self.model.decide(self.paragraph, lambda: True, **kwargs)
+            self.assertIsNone(result.reaction)
+            self.assertEqual(result.reason, "mismatch")
 
     def test_missing_evidence_or_bad_response_stays_silent(self):
         with (patch.object(self.model, "_start", return_value=self.server),

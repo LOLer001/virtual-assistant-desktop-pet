@@ -163,15 +163,46 @@ def _chat_material(window, rows: list[dict[str, str]]) -> list[str]:
     return reactions.chat_excerpt([{"位置": "正文", "文字": value} for value in lines[-2:]])
 
 
+def _surface(app: str, *, private: bool = False) -> str:
+    """Only a coarse local surface type is sent. Never pass the process name or title."""
+    if private:
+        return "message"
+    if app in {"excel.exe", "et.exe"}:
+        return "sheet"
+    if app in {"powerpnt.exe"}:
+        return "slide"
+    if app in {"photos.exe", "microsoft.photos.exe", "imageglass.exe", "irfanview.exe", "i_view64.exe"}:
+        return "photo"
+    if reactions.visual_app(app):
+        return "canvas"
+    if app in _EDITORS or app in {"code.exe", "devenv.exe", "cursor.exe", "idea64.exe", "studio64.exe", "pycharm64.exe"}:
+        return "editor"
+    if app in _TERMINALS:
+        return "terminal"
+    if app in _BROWSERS:
+        return "web"
+    if app in _DOCUMENT_TOOLS:
+        return "document"
+    return "work" if lively.workbench(app) else "other"
+
+
 def _snapshot_lines(window, rows, *, reference: bytes = b"") -> list[str]:
     app = window.app.casefold()
     if reactions.is_chat(app, window.title) and not lively.workbench(app):
         return dialogue.visible_item(window, rows, reference=reference)
-    if lively.workbench(app) and window.text_origin == "ocr" and getattr(window, "visual_lines", ()):
-        lines = [line for line in dialogue.work_lines(window.visual_lines) if not _PRIVATE.search(line)]
-    else:
-        lines = _reading_area(window, rows, False).splitlines()
-    return dialogue.excerpt(lines, private=False, reference=reference)
+    if window.text_origin == "ocr" and getattr(window, "visual_lines", ()):
+        visual = [row for row in window.visual_lines if not _PRIVATE.search(row.text)]
+        return dialogue.scene_lines(visual, getattr(window, "caret", None), reference=reference)
+    return dialogue.excerpt(_reading_area(window, rows, False).splitlines(), private=False, reference=reference)
+
+
+def _evidence_present(window, rows, reference: bytes, support: tuple[bytes, ...] = ()) -> bool:
+    # A comparison needs both premises. References are hashes of whole visible
+    # facts, not a word the caption happened to repeat.
+    if not reference:
+        return False
+    return all(dialogue.source_visible(ref, _snapshot_lines(window, rows, reference=ref))
+               for ref in (reference, *support))
 
 
 def _can_remember(window, caption: str, *, private: bool) -> bool:
@@ -192,16 +223,6 @@ def _can_remember(window, caption: str, *, private: bool) -> bool:
         if any(words[i:i+limit] in text for i in range(len(words) - limit + 1)):
             return False
     return True
-
-
-def _support(text: str, reply: str) -> tuple[bytes, ...]:
-    """Keep only digests of visible clauses that support a public passage."""
-    clauses = []
-    for part in re.split(r"[。？！!?\n]", text):
-        if (len(part) >= 7 and any(term in reply for term in re.findall(r"(?=([一-鿿]{2}))", part)
-                                   if not re.search(r"[我你他这在的有个着是也了和]", term))):
-            clauses.append(digest(re.sub(r"[\s，,]", "", part)))
-    return tuple(clauses[-3:])
 
 
 def _passage_id(lines: list[str]) -> bytes:
@@ -474,7 +495,7 @@ class DesktopInteraction:
         return DesktopNudge("窗口找到了，这次没有读到可用的内容。")
 
     def _same_body(self, target, stamp: bytes, lines: list[str], still_current, reply: str = "",
-                   *, reference: bytes = b"") -> bool:
+                   *, reference: bytes = b"", support: tuple[bytes, ...] = ()) -> bool:
         # A caret, media player or moving pet can change pixels without changing the paragraph.
         if not still_current():
             return False
@@ -488,7 +509,7 @@ class DesktopInteraction:
             return False
         rows = _visible_reading(again)
         if reference:
-            return dialogue.source_visible(reference, _snapshot_lines(again, rows, reference=reference))
+            return _evidence_present(again, rows, reference, support)
         if reactions.is_chat(again.app.casefold(), again.title):
             return False
         fresh = _reading_area(again, rows, False)
@@ -497,8 +518,14 @@ class DesktopInteraction:
     def _observe_detail(self, window, rows, target, still_current, pace: str, now: float, page: bytes,
                         stamp: bytes, *, private: bool) -> DesktopNudge | None:
         lines = _snapshot_lines(window, rows)
-        if not lines or not still_current():
-            dialogue.event("no_material")
+        if not still_current():
+            dialogue.event("changed")
+            return None
+        if not lines:
+            # Diagnostic flags only. Distinguish an empty capture from excluded rows.
+            visual = getattr(window, "visual_lines", ())
+            dialogue.event("no_material", int(private), int(bool(rows)), int(bool(visual)),
+                           int(any(dialogue.sensitive(v.text) for v in visual)))
             if stamp:
                 self._attention.remember(page + stamp, now, 18)
             return None
@@ -512,7 +539,8 @@ class DesktopInteraction:
         dialogue.event("sample", int(private), len(lines))
         try:
             decision = self.reader.decide(lines, still_current, host=self.host, tone=self._tone(),
-                                          private=private, lively=pace == "lively")
+                                          private=private, lively=pace == "lively",
+                                          surface=_surface(window.app.casefold(), private=private))
         except (OSError, RuntimeError, ValueError):
             decision = dialogue.Decision("unavailable")
         finally:
@@ -523,7 +551,7 @@ class DesktopInteraction:
             return None
         reply = decision.reaction
         if (not reply or decision.reason != "speak" or reply.emote_only or not reply.text.strip()
-                or not dialogue.source_visible(decision.reference, lines)):
+                or not all(dialogue.source_visible(ref, lines) for ref in (decision.reference, *decision.support))):
             dialogue.event(decision.reason if not reply else "unsupported")
             if decision.reason == "stale":
                 self._attention.recheck(end, .5)
@@ -537,7 +565,7 @@ class DesktopInteraction:
             dialogue.event("repeat")
             return None
         if (not self._wait_for_display and not self._same_body(
-                target, stamp, lines, still_current, reply.text, reference=decision.reference)):
+                target, stamp, lines, still_current, reply.text, reference=decision.reference, support=decision.support)):
             self._attention.recheck(time.monotonic(), 1.0)
             dialogue.event("newer_text")
             return None
@@ -546,7 +574,7 @@ class DesktopInteraction:
         note = Impression(key, stamp, frozenset(), None)
         nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=time.monotonic(),
                              reaction=reply, page=page, rate=pace, impression=note, anchor=key, semantic=True,
-                             reference=decision.reference,
+                             reference=decision.reference, support=decision.support,
                              remember_caption=_can_remember(window, reply.text, private=private))
         dialogue.event("ready", int(private), len(reply.text), round((end - now) * 1000))
         if not self._wait_for_display:
@@ -590,6 +618,8 @@ class DesktopInteraction:
         work = lively.workbench(app)
         # The only previous state used here is timing and duplicate suppression.
         cue = None if chat else reactions.detect(text, chat=False, terminal=app in _TERMINALS)
+        if not chat and not cue:
+            cue = reactions.control_state(app, _usable_text(window.text, 2300))
         stamp = getattr(window, "stamp", b"")
         percent = re.search(r"(?:进度|完成度)\s*[:：]?\s*(\d{1,2})\s*%", text)
         partial = percent and re.search(r"正在|请稍候|剩余", text)
@@ -625,7 +655,8 @@ class DesktopInteraction:
             short_body = (not chat and not reactions.prose(text, ocr=window.text_origin == "ocr")
                           and not reactions.visual_app(app) and not _calculation(text)
                           and re.search(r"[一-鿿]{4}", text))
-            if chat or short_body or (work and re.search(r"[一-鿿]{4}", text)):
+            if (chat or short_body or (work and text and not _calculation(text))
+                    or (getattr(window, "caret", None) and not _calculation(text))):
                 return self._observe_detail(window, rows, target, still_current, pace, now, page, stamp, private=private)
         if private:
             body = "\n".join(dialogue.visible_item(window, rows))
@@ -660,10 +691,13 @@ class DesktopInteraction:
         if heading and (reactions.blocked(heading) or _PRIVATE.search(heading) or len(heading) > 80):
             heading = ""
         # A heading must never replace a visible paragraph or video description.
-        if heading and not prose and not cue and not candidates and not body and not video:
+        if not local and heading and not prose and not cue and not candidates and not body and not video:
             prose = [heading]
-        visual = bool(not cue and not chat and not prose and target and stamp
-                      and (reactions.visual_app(app) or (pane_scene == "cinema" and not candidates)))
+        # For a drawing or slide, tool labels alone rarely describe what the
+        # user is making. Keep the actual canvas local and outside private apps.
+        visual = bool(not cue and not chat and target and stamp
+                      and (reactions.visual_app(app) or (pane_scene == "cinema" and not candidates))
+                      and not dialogue.sensitive(window.text))
         summary = re.sub(r"[\W\d_]+", "", " ".join(prose).casefold())
         if visual:
             key = digest(page.hex() + "/" + window.fingerprint)
@@ -695,9 +729,9 @@ class DesktopInteraction:
                 frame = desktop_screensense.matching_frame(target, stamp)
                 if frame is None:
                     return None
-                image = desktop_screensense.local_preview(frame)
-            material = prose
-            if (not chat and prose and window.text_origin == "ocr" and stamp
+                image = desktop_screensense.observation_preview(frame)
+            material = [] if visual else prose
+            if (not visual and not chat and prose and window.text_origin == "ocr" and stamp
                     and getattr(window, "visual_lines", ()) and not (heading and prose == [heading])):
                 current_frame = desktop_screensense.matching_frame(target, stamp)
                 if current_frame is not None:
@@ -706,7 +740,9 @@ class DesktopInteraction:
                         return None
             self.reading.set()
             try:
-                reply = self.reader.aside(material, image, still_current, host=self.host, tone=tone, lively=extras)
+                surface = "video" if visual and pane_scene == "cinema" else _surface(app)
+                reply = self.reader.aside(material, image, still_current, host=self.host, tone=tone, lively=extras,
+                                          surface=surface)
             except (OSError, RuntimeError, ValueError):
                 reply = None
             finally:
@@ -716,21 +752,21 @@ class DesktopInteraction:
             if visual and not context.supported(reply, material, projected=False):
                 reply = None
             title_only = bool(heading and prose == [heading])
-            if reply and prose and not title_only and not chat:
+            if reply and prose and not visual and not title_only and not chat:
                 passage = _passage_id(prose)
             # The GUI verifies the selected passage in confirm() immediately
             # before mapping. Do not OCR the whole window twice in succession.
             if (not title_only and not (self._wait_for_display and passage)
-                    and not self._same_body(target, stamp, prose, still_current, reply.text if reply else "")):
+                    and not self._same_body(target, stamp, [] if visual else prose, still_current, reply.text if reply else "")):
                 self._attention.recheck(now, 5)
                 return None
             if not reply:
                 self._attention.remember(b"attempt/" + key, now, 90)
 
         reply = reply or specific
-        if not reply and heading and not (local and prose):
+        if not reply and heading and not local:
             reply = reactions.title_reaction(heading, video=bool(video), fish=self.host == "deepseekharness")
-        if not reply and app in _TERMINALS and not chat and not _calculation(text):
+        if not reply and not local and app in _TERMINALS and not chat and not _calculation(text):
             fallback = _reflection(text, "", app, manual=False, text_origin=window.text_origin)
             if fallback and fallback[0] in text:
                 reply = reactions.Reaction(fallback[1], "curious", "think")
@@ -751,7 +787,6 @@ class DesktopInteraction:
         nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=end,
                              reaction=reply, page=page, rate=pace, impression=memory,
                              anchor=b"" if visual else _anchor(window, rows, chat),
-                             support=_support(text, reply.text) if prose and not chat and not cue else (),
                              passage=passage, remember_caption=_can_remember(window, reply.text, private=private))
         if passage:
             dialogue.event("ready", 0, len(reply.text), round((end - now) * 1000))
@@ -771,7 +806,7 @@ class DesktopInteraction:
             return True
         # A caret or other small animation can change the pixel signature. Only
         # reuse a remark if the foreground still contains the same active body.
-        if nudge.anchor:
+        if nudge.anchor or nudge.impression.event:
             fresh = desktop_screensense.observe_window(
                 ready=lambda current: current == target and desktop_screensense.user_present())
             if (fresh and desktop_screensense.foreground_target() == target
@@ -787,22 +822,19 @@ class DesktopInteraction:
                         return True
                     dialogue.event("newer_text")
                 elif nudge.semantic:
-                    visible = _snapshot_lines(fresh, rows, reference=nudge.reference)
-                    if dialogue.source_visible(nudge.reference, visible):
+                    if _evidence_present(fresh, rows, nudge.reference, nudge.support):
                         return True
                     dialogue.event("newer_text")
-                elif _anchor(fresh, rows, chat) == nudge.anchor:
-                    return True
-                if not chat and not nudge.semantic and not nudge.passage:
+                elif nudge.impression.event and not chat:
+                    # The status strip may be outside the main reading column.
+                    # A matching paragraph cannot confirm a changed selection or clock.
                     body = _reading_area(fresh, rows, False)
-                    if nudge.impression.event:
-                        latest = reactions.detect(body, chat=False, terminal=fresh.app.casefold() in _TERMINALS)
-                        if latest and (latest.topic, latest.kind, latest.value) == nudge.impression.event:
-                            return True
-                    elif nudge.support:
-                        present = _support(body, nudge.text)
-                        if all(part in present for part in nudge.support):
-                            return True
+                    latest = (reactions.detect(body, chat=False, terminal=fresh.app.casefold() in _TERMINALS)
+                              or reactions.control_state(fresh.app.casefold(), _usable_text(fresh.text, 2300)))
+                    if latest and (latest.topic, latest.kind, latest.value) == nudge.impression.event:
+                        return True
+                elif nudge.anchor and _anchor(fresh, rows, chat) == nudge.anchor:
+                    return True
         self._attention.recheck(time.monotonic(), 1.0)
         return False
 

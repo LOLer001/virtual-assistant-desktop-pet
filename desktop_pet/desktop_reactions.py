@@ -84,7 +84,7 @@ _FAILURE = re.compile(r"FAILED\s*\((?:(?:failures|errors|skipped)=\d+[, ]*)+\)",
 _PYTEST = re.compile(r"(?:\d+ (?:failed|passed|skipped|errors?|xfailed|warnings?)[, ]*)+in \d+\.?\d*s.*", re.I)
 _CHECK = re.compile(r"^\s*(?:[-*•]\s*)?(\[\s*[xX×✓√]?\s*\]|[☐□☑✅✔✓√])\s*\S")
 _PROGRESS = re.compile(r"(?<![\d.])(\d{1,3})\s*%(?![\d.])")
-_TASKS = (("下载", "下载"), ("导出", "导出"), ("渲染", "渲染"), ("解压", "解压"),
+_TASKS = (("下载", "下载"), ("上传", "上传"), ("导出", "导出"), ("渲染", "渲染"), ("解压", "解压"),
           ("编译", "编译"), ("打包", "打包"), ("传输", "传输"), ("复制文件", "复制"), ("安装", "安装"))
 
 
@@ -205,6 +205,46 @@ def _exchange(text: str) -> Cue | None:
     return None
 
 
+_RESULT_STATES = {"暂停": "paused", "已暂停": "paused", "等待中": "queued", "排队中": "queued",
+                  "已取消": "cancelled", "取消成功": "cancelled", "失败": "failed", "未通过": "failed",
+                  "已失败": "failed", "出错": "failed", "完成": "done", "成功": "done",
+                  "已成功": "done", "已完成": "done", "完毕": "done", "已完毕": "done"}
+_RESULT_LINE = re.compile(
+    r"^(?:文件|视频|图片|项目|资源|正在|正在进行)?(" + "|".join(k for k, _ in _TASKS) +
+    r")(?:中|进度)?\s*[，,：:·-]?\s*(?:(\d{1,3})%\s*[，,·-]?\s*)?(" +
+    "|".join(_RESULT_STATES) + r")(?:\s*[（(]?\s*(\d{1,3})%\s*[)）]?)?[!！。]?$")
+_PLAYER_CLOCK = re.compile(r"^\s*((?:\d{1,2}:)?\d{1,2}:\d{2})\s*/\s*((?:\d{1,2}:)?\d{1,2}:\d{2})\s*$")
+
+
+def control_state(app: str, body: str) -> Cue | None:
+    """Use counts and playback controls only. Never interpolate a file, song or tab name."""
+    if not body or is_chat(app) or blocked(body):
+        return None
+    if app in {"explorer.exe", "files.exe", "totalcmd64.exe", "dopus.exe"}:
+        for line in body.splitlines():
+            found = re.fullmatch(r"\s*(?:已选择|已选中|选中了?)\s*(\d{1,4})\s*个项目(?:\s+[\d.]+\s*[KMGT]?B)?\s*",
+                                 line, re.I)
+            if found and int(found[1]) >= 2:
+                return Cue("selected", "files", value=int(found[1]))
+    if app in {"vlc.exe", "mpv.exe", "potplayermini64.exe", "potplayermini.exe", "mpc-hc64.exe",
+               "wmplayer.exe", "bilibili.exe", "filmsandtv.exe"}:
+        for line in body.splitlines():
+            clock = _PLAYER_CLOCK.fullmatch(line)
+            if not clock:
+                continue
+            times = [list(map(int, t.split(":"))) for t in clock.groups()]
+            if any(max(parts[-2:]) >= 60 for parts in times):
+                continue
+            elapsed, total = [sum(n * 60**i for i, n in enumerate(reversed(parts))) for parts in times]
+            if not 0 <= elapsed < total or total < 60:
+                continue
+            if re.search(r"(?m)^\s*(?:正在缓冲|缓冲中|buffering)(?:\s*\d{1,3}%)?\s*$", body, re.I):
+                return Cue("buffering", "playback")
+            if elapsed < 10 or total - elapsed < 15:
+                return Cue("opening" if elapsed < 10 else "ending", "playback", total=total)
+    return None
+
+
 def detect(text: str, *, chat: bool, terminal: bool) -> Cue | None:
     if not text or blocked(text):
         return None
@@ -223,11 +263,24 @@ def detect(text: str, *, chat: bool, terminal: bool) -> Cue | None:
         line = lines[i]
         if len(line) > 60:
             continue
-        for keyword, name in _TASKS:
-            if re.fullmatch(rf"(?:文件|项目|视频|图片|资源)?{keyword}(?:已)?(?:完成|成功|完毕)[!！。]?", line):
-                return Cue("done", name, name)
+        status = _RESULT_LINE.fullmatch(line.strip())
+        if status:
+            operation, before, state, after = status.groups()
+            amount = int(before or after or 0)
+            if before and after or amount > 100 or (_RESULT_STATES[state] == "done" and 0 < amount < 100):
+                return None
+            name = dict(_TASKS)[operation]
+            return Cue(_RESULT_STATES[state], name, name, amount if _RESULT_STATES[state] == "paused" else 0)
         if (percent := _PROGRESS.search(line)) and 0 < int(percent[1]) < 100:
             nearby = " ".join(lines[max(0, i-1):i+2])
+            if i + 1 < len(lines):
+                following = _RESULT_STATES.get(lines[i + 1].strip())
+                if following in {"paused", "cancelled", "failed", "queued"}:
+                    for keyword, name in _TASKS:
+                        if keyword in line and re.search(r"正在|进度|剩余|进行中", line):
+                            return Cue(following, name, name, int(percent[1]) if following == "paused" else 0)
+            if re.search(r"暂停|失败|取消|出错|未完成|等待中|排队中|(?:如果|为什么|能否|假设)|[?？]", nearby):
+                return None
             for keyword, name in _TASKS:
                 if keyword in nearby and re.search(r"正在|进度|剩余|进行中|请稍候|速度", nearby):
                     return Cue("last_bit" if int(percent[1]) >= 95 else "progress",
@@ -267,6 +320,32 @@ def respond(cue: Cue, host: str, previous: Beat | None, tone: str = "") -> React
     quiet = tone in {"cool", "quiet"}
     changed = cue.follows(previous)
     name = cue.subject
+    if cue.kind == "selected":
+        text = (f"一口气选了 {cue.value} 项，鼠标这趟得开大巴。"
+                if fish else f"选中 {cue.value} 项。鼠标现在是领队了。")
+        return Reaction(text, "amused", "peek")
+    if cue.kind == "buffering":
+        return Reaction("剧情还没动，加载圈先跳了支舞。" if fish else
+                        "整幅画面里，只有缓冲圈在努力表演。", "amused", "waiting")
+    if cue.kind == "opening":
+        return Reaction("才开场，零食袋先把第一句台词抢了。" if fish else
+                        "才刚开场，最适合偷偷押一个结局。", "curious", "peek")
+    if cue.kind == "ending":
+        return Reaction("就剩个片尾巴了，我可舍不得跳过。" if fish else
+                        "快到末尾了，要不要蹲一只彩蛋？", "curious", "peek")
+    if cue.kind == "paused":
+        close = cue.value >= 90
+        text = (f"{name}都到 {cue.value}% 了，居然在终点线前坐下了。" if close and fish
+                else f"{name}暂停在 {cue.value}%。终点线就在旁边等它。" if close
+                else f"{name}按了暂停，进度条也有午休啊。" if fish
+                else f"{name}暂停了。进度条得到了片刻宁静。")
+        return Reaction(text, "amused" if not quiet else "curious", "waiting")
+    if cue.kind == "queued":
+        return Reaction(f"{name}还在排队，我先去给它占个位。" if fish else
+                        f"{name}在排队，看来进度条也要等叫号。", "curious", "waiting")
+    if cue.kind == "cancelled":
+        return Reaction(f"{name}取消了，进度条提前下班。" if fish else
+                        f"{name}取消了。这次的终点是个折返点。", "curious", "tail-sway")
     if cue.kind == "error":
         return Reaction(choice((
             f"{name} 又来报到了。" if previous and previous.kind == "error"
@@ -319,7 +398,10 @@ def respond(cue: Cue, host: str, previous: Beat | None, tone: str = "") -> React
         return Reaction(text, "amused" if cue.kind == "last_bit" else "curious", "waiting",
                         "推一把", "嘿咻！我只负责加油，速度还得靠它自己。", "amused")
     if cue.kind == "done":
-        text = f"刚才那条进度条终于到头了，{name}完成！" if changed and name != "编译" else f"{name}好了，漂亮！"
+        text = (f"刚才那条进度条终于到头了，{name}完成！" if changed and name != "编译"
+                else f"{name}完成，进度条可以躺平了！" if fish and not quiet
+                else f"{name}完成。这回可以把等候区的椅子收起来了。" if not quiet
+                else f"{name}完成，漂亮。")
         if changed and previous and previous.kind in {"last_bit", "progress"} and not fish:
             text = f"刚才还停在 {previous.value}%，现在{name}完成了。可以松口气了。"
         if changed and previous and previous.kind == "failed":

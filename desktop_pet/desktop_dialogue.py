@@ -1,4 +1,4 @@
-"""A single visible detail for an automatic desktop observation.
+"""Ground one playful observation in an activity visible in the current window.
 
 The local reader sees only this sample. A display receipt has no raw window
 text, title, contact, speaker attribution or access to a conversation store.
@@ -24,8 +24,14 @@ class Decision:
     reason: str
     reaction: reactions.Reaction | None = field(default=None, repr=False)
     reference: bytes = field(default=b"", repr=False)
+    support: tuple[bytes, ...] = field(default=(), repr=False)
 
 
+# These categories describe a surface, never a specific foreground title.
+SURFACES = {"work": "工作区", "editor": "编辑区", "web": "网页正文", "sheet": "表格区",
+            "terminal": "终端输出", "document": "文档正文", "canvas": "图画工作区",
+            "slide": "幻灯片", "photo": "图片查看器", "video": "播放画面",
+            "message": "消息内容（只代表提到的事）", "other": "当前内容"}
 MOODS = {"认真": "curious", "好奇": "curious", "开心": "happy", "想笑": "amused", "惊讶": "surprised",
          "心疼": "comfort", "得意": "proud", "喜欢": "love", "困了": "sleepy"}
 
@@ -34,11 +40,36 @@ def snapshot_schema() -> dict:
     return {
         "type": "object",
         "properties": {
-            "detail": {"type": "string", "maxLength": 14},
-            "caption": {"type": "string", "maxLength": 36},
+            "scene": {"type": "string", "maxLength": 30},
+            "caption": {"type": "string", "maxLength": 38},
             "mood": {"type": "string", "enum": [*MOODS, "安静"]},
         },
-        "required": ["detail", "caption", "mood"],
+        "required": ["scene", "caption", "mood"],
+        "additionalProperties": False,
+    }
+
+
+EXAMPLES = (
+    {"scene": "刚晒好衣服又下雨", "caption": "好嘛，白甩干了，还加了趟漂洗。", "mood": "心疼"},
+    {"scene": "电影没开始，爆米花吃光了", "caption": "正片还没登场，零食先谢幕了。", "mood": "想笑"},
+)
+_EXPRESSION = ("妙喻", "吐槽", "共鸣", "好奇", "照读", "万能句", "不合时宜")
+
+
+def check_schema(count: int, *, visual: bool = False) -> dict:
+    # The independently identified event stays in memory just for this check.
+    ids = [str(i + 1) for i in range(count)]
+    pairs = [a + "+" + b for i, a in enumerate(ids) for b in ids[i + 1:]]
+    sources = ["画面"] if visual else ids + pairs
+    return {
+        "type": "object",
+        "properties": {
+            "事件": {"type": "string", "maxLength": 24},
+            "贴切": {"type": "string", "enum": ["是", "否"]},
+            "依据": {"type": "string", "enum": [*sources, "无"]},
+            "表达": {"type": "string", "enum": list(_EXPRESSION)},
+        },
+        "required": ["事件", "贴切", "依据", "表达"],
         "additionalProperties": False,
     }
 
@@ -51,6 +82,17 @@ _CHROME = re.compile(
     r"点击发送|发送给|重新发送|打开侧边栏|新建会话|昨天|今天|发送消息|[上下午晚]+|"
     r"[\s\[\]【】.·…()（）:：\d/\\-]+)(?:[\s…。.]+)?$|^(?:按下|按|使用).{0,15}(?:发送|换行)|"
     r"^(?:ctrl|shift|enter|esc|alt)\b|^.+撤回了[一条]+消息$", re.I)
+_MENU = re.compile(
+    r"(?:文件|编辑|视图|格式|选择|工具|帮助|窗口|查找|选项|显示|收藏|菜单|插入|设置|"
+    r"file|edit|view|format|tools|help|window|search|settings|insert|navigate)(?:\([a-z]\))?", re.I)
+
+
+def only_controls(line: str) -> bool:
+    """OCR often groups an entire menu strip into a single plausible sentence."""
+    items = re.split(r"[\s|·•/]+", unicodedata.normalize("NFKC", line).strip())
+    return all(_MENU.fullmatch(word) or _CHROME.fullmatch(word) for word in items)
+
+
 _SENSITIVE = re.compile(
     r"密[钥码]|验证码|口令|口訣|助记词|私钥|登录|二维码|账号|帐号|账户|网银|银行卡|身份证|证件号|"
     r"手机号|联系方式|详细地址|邮箱|住址|收件人|联系人|订单号|姓名|电话|付款|收款|转账|发票|病历|"
@@ -76,7 +118,7 @@ _TRACE_UNTIL = time.monotonic() + 600 if os.getenv("DESKTOP_PET_OBSERVATION_TRAC
 _EVENTS = frozenset({"sample", "changed", "no_material", "dedup", "protected", "newer_text", "ready",
                      "invalid", "unsafe", "quiet", "unavailable", "unsupported", "copied", "repeat",
                      "peek", "cancelled", "displayed", "stale", "hidden", "no_frame", "timeout",
-                     "generic", "speak", "remembered"})
+                     "generic", "speak", "remembered", "unverified", "mismatch", "scene", "basis", "visual"})
 
 
 def event(reason: str, *counts: int) -> None:
@@ -107,7 +149,7 @@ def _detail(raw: str, *, private: bool) -> str:
         line = _TIMESTAMPS.sub("", " ".join(unicodedata.normalize("NFKC", line).split()))
         if private:
             line = _NAME.sub("", line)
-        if line and not _UI_TIME.fullmatch(line) and not _CHROME.search(line):
+        if line and not _UI_TIME.fullmatch(line) and not _CHROME.search(line) and not only_controls(line):
             parts.append(line)
     text = "".join(parts)
     if (len(text) > (120 if private else 180) or len(_NONSEMANTIC.sub("", text)) < 4
@@ -125,7 +167,8 @@ def excerpt(lines: list[str], *, private: bool, reference: bytes = b"") -> list[
         return []
     if private:
         return [max(usable, key=lambda v: min(len(v), 50))]
-    ranked = sorted(range(len(usable)), key=lambda i: min(56, len(usable[i])), reverse=True)
+    ranked = sorted(range(len(usable)), key=lambda i: (
+        bool(_CONCRETE.search(usable[i])), min(56, len(usable[i]))), reverse=True)
     return [usable[i] for i in sorted(ranked[:3])]
 
 
@@ -149,7 +192,8 @@ def visible_item(window, rows: list[dict], *, reference: bytes = b"") -> list[st
         return [text for _, text in items if fingerprint(text) == reference][:1]
     if not items:
         return []
-    _, chosen = max(items, key=lambda pair: min(28, len(pair[1])) - 20 * abs(.5 - pair[0].y))
+    _, chosen = max(items, key=lambda pair: min(22, len(pair[1])) - 18 * abs(.5 - pair[0].y)
+                    + 12 * bool(_CONCRETE.search(pair[1])))
     return [chosen]
 
 
@@ -196,7 +240,7 @@ def _safe_reply(raw: str, lines: list[str], private: bool) -> tuple[str, str]:
     if _NO_REPLY.search(reply):
         return "", "invalid"
     words = _NONSEMANTIC.sub("", reply)
-    if not 4 <= len(words) <= 32 or not re.search(r"[一-鿿]{2}", words):
+    if not 5 <= len(words) <= 34 or not re.search(r"[一-鿿]{2}", words):
         return "", "invalid"
     if _CANNED.search(reply) or _EMPTY_COMMENT.fullmatch(reply):
         return "", "generic"
@@ -214,33 +258,152 @@ def _safe_reply(raw: str, lines: list[str], private: bool) -> tuple[str, str]:
     return reply.replace("?", "？").replace("!", "！").replace(",", "，"), ""
 
 
-def observation(result: object, lines: list[str], *, private: bool) -> Decision:
-    """The pet may name a short visible object, never quote a message or send evidence."""
-    if (not isinstance(result, dict) or set(result) != {"detail", "caption", "mood"}
+_AS_DIALOGUE = re.compile(
+    r"上一句|接着说|你刚才说|你刚刚说|上次聊|你俩|对方|你们俩|上回说|还记得|我记得你|"
+    r"你刚才在|你刚刚在|你问我|建议先|可以试试|回复他|回复她|跟他说|跟她说|我替你|你一定")
+_PLAIN = re.compile(
+    r"^(?:这个|那个|这|那)?.{0,9}(?:(?:可真|真|好|还挺|太|挺|很|有点|这么)(?:好看|有趣|特别|好玩|厉害|"
+    r"有意思|棒|酷|可爱|妙|神奇|漂亮|精彩|吸引人|不错)|(?:我)?(?:也)?(?:想看看|想试试|喜欢|好奇))[呢哇呀吧啊嘛哦诶啦了!！。~？?…]*$")
+_HOSTILE = re.compile(
+    r"你(?:疯了|没疯|真笨|脑子|真蠢|活该|有病|真傻|真菜|废物|真废|去死)|"
+    r"(?:掐|勒|砍|拧|扭|摔|剁|割)(?:得|到|成|个|了)?(?:死|残|断|伤)|"
+    r"自杀|自残|暴毙|上吊|跳楼|杀人|杀了|鲜血|血淋淋|脑浆|骨折|断头|尸体|丧命")
+_CONCRETE = re.compile(r"正在|已[经完]|成[功了]|遇到|未[能完]|还没|失败|无法|错误|排队|暂停|取消|"
+                       r"卡住|只剩|变成|对比|选中|调[整试]|修改|比.+[慢快高低]|终于|[却但]|重新|[被把]|"
+                       r"\d+\s*%|failed|running|processing|error|passed|paused|completed", re.I)
+_BAD_OUTCOME = re.compile(r"未(?:能|通过|成功|完成)|没(?:有)?(?:过|成功|完成|通过)|失败|报错|出错|不通过|无法|"
+                           r"\bfailed\b|\b[1-9]\d* errors?\b", re.I)
+_DONE = re.compile(r"已(?:经)?(?:完成|通过|成功)|全(?:部)?(?:绿|过|通过)|(?:导出|下载|上传|测试|编译|构建|安装)(?:好了|完成|成功|通过)|"
+                   r"大功告成|(?:总算|终于)(?:过了|成功|搞定|完成|传上去|传完|搞定了|压好)|\bbuild successful\b", re.I)
+_WAITING = re.compile(r"排队|等待|进行中|请稍候|还差|尚未|暂[停缓]|未开始|正在(?:导出|上传|下载|安装|渲染|编译)|"
+                      r"\b(?:queued|pending|paused)\b", re.I)
+
+
+def outcome_conflict(source: str, caption: str, mood: str) -> bool:
+    """Hard stops for unambiguous reversals even if a model approves one."""
+    # The user can see an earlier failure and a current recovery in a single
+    # snapshot. Only an explicit new status supersedes an earlier one.
+    for marker in reversed(list(re.finditer(r"现在|这次|本次|重试后|后来|最终|最后|终于", source))):
+        latest = source[marker.start():]
+        if _BAD_OUTCOME.search(latest) or _DONE.search(latest) or _WAITING.search(latest):
+            source = latest
+            break
+    failed = bool(_BAD_OUTCOME.search(source))
+    done = bool(_DONE.search(source)) and not failed
+    pending = bool(_WAITING.search(source)) and not done
+    if (failed or pending) and _DONE.search(caption) and not _BAD_OUTCOME.search(caption):
+        return True
+    if done and _BAD_OUTCOME.search(caption):
+        return True
+    return (failed and (mood in {"得意", "开心"} or
+                        bool(re.search(r"恭喜|庆祝|撒花|活该|笑死|哈哈哈", caption))))
+
+
+def draft(result: object, lines: list[str], *, private: bool) -> Decision:
+    """Validate an untrusted draft. It is never eligible for display by itself."""
+    if (not isinstance(result, dict) or set(result) != {"scene", "caption", "mood"}
             or any(not isinstance(v, str) for v in result.values())):
         return Decision("invalid")
     if result["mood"] == "安静" or not result["caption"].strip():
         return Decision("quiet")
-    if result["mood"] not in MOODS or len(result["caption"]) > 36:
+    fact = result["scene"].strip()
+    if (result["mood"] not in MOODS or len(result["caption"]) > 38 or not 4 <= len(fact) <= 30
+            or sensitive(fact) or _PERSON.search(fact) or "\n" in fact):
         return Decision("invalid")
-    detail = _NONSEMANTIC.sub("", unicodedata.normalize("NFKC", result["detail"]))
-    if not 2 <= len(detail) <= 14 or sensitive(detail) or detail.isdigit():
-        return Decision("unsupported")
-    source = next((line for line in lines if detail in _NONSEMANTIC.sub("", line)), "")
-    if not source:
-        return Decision("unsupported")
     caption, reason = _safe_reply(result["caption"], lines, private)
     if reason:
         return Decision(reason)
-    if re.search(r"上一句|接着说|你刚才说|你刚刚说|上次聊|你俩|对方|你们俩|上回说|还记得|我记得你", caption):
-        return Decision("invalid")
-    # Bind the caption to the actual selected object. An unrelated word from
-    # another part of the same sentence cannot stand in for it.
-    if re.fullmatch(r"[一-鿿]+", detail):
-        if (len(detail) > 4 or detail not in caption or re.search(r"[我你他她它吗吧啊呢呀]", detail)
-                or detail in {"这边", "那个", "这个", "今天", "现在", "刚才", "时候", "什么", "一下",
-                              "怎么", "还是", "可以", "感觉", "真的", "好像", "已经", "东西", "事情"}):
-            return Decision("unsupported")
-    elif private:
-        return Decision("unsupported")
-    return Decision("speak", reactions.Reaction(caption, MOODS[result["mood"]]), fingerprint(source))
+    # Keep a persona in the voice, not as a new participant in the scene.
+    if (_AS_DIALOGUE.search(caption) or _PLAIN.fullmatch(caption)
+            or _HOSTILE.search(caption) or re.search(r"大肥鱼|白龙|我的?(?:鱼鳍|龙角|翅膀|尾巴)|我这双筷子", caption)
+            or any(_NONSEMANTIC.sub("", example["caption"]) in _NONSEMANTIC.sub("", caption)
+                   for example in EXAMPLES)):
+        return Decision("generic")
+    if re.search(r"你(?:是|又|竟|都|居然|刚|准备|已经|成了|变成|刚才|终于)", caption):
+        return Decision("unsafe")
+    if private and re.search(r"你(?:也|还|怎么|打算|在|要|把)", caption):
+        return Decision("unsafe")
+    return Decision("draft", reactions.Reaction(caption, MOODS[result["mood"]]))
+
+
+def observation(result: object, lines: list[str], *, private: bool, assessment: object = None,
+                visual: bool = False) -> Decision:
+    """Require a supported action or relationship and a situation-specific reaction."""
+    if (private and (visual or len(lines) != 1)) or len(lines) > 3 or (not lines and not visual):
+        return Decision("unsafe")
+    candidate = draft(result, lines, private=private)
+    if not candidate.reaction:
+        return candidate
+    fields = check_schema(len(lines), visual=visual)["properties"]
+    if (not isinstance(assessment, dict) or set(assessment) != set(fields)
+            or any(not isinstance(assessment[k], str) or ("enum" in f and assessment[k] not in f["enum"])
+                   for k, f in fields.items())):
+        return Decision("unverified")
+    event = assessment["事件"].strip()
+    basis = assessment["依据"]
+    if (assessment["贴切"] != "是" or basis == "无" or not 3 <= len(event) <= 24
+            or sensitive(event) or "\n" in event):
+        return Decision("mismatch")
+    if assessment["表达"] not in {"妙喻", "吐槽", "共鸣", "好奇"}:
+        return Decision("generic")
+    if outcome_conflict(event, candidate.reaction.text, result["mood"]):
+        return Decision("mismatch")
+    if visual:
+        return Decision("speak", candidate.reaction)
+    ids = {int(index) - 1 for index in basis.split("+")}
+    # A result can be legible in one row but funny only because of the
+    # premise on the row above. Don't let a lone verdict lose that premise.
+    for i in range(1, len(lines)):
+        if ({i - 1, i} & ids and re.search(
+                r"^(?:现在|最后|没想到|然而|可是|结果|但|反倒|反而|却|偏偏)|^.{1,10}(?:却|反而|偏偏)", lines[i])):
+            ids.update((i - 1, i))
+    supported = [lines[j] for j in sorted(ids)]
+    source = "\n".join(supported)
+    # A single status reversal invalidates an otherwise fluent aside.
+    if (outcome_conflict(source, candidate.reaction.text, result["mood"])
+            or outcome_conflict(source, result["scene"], "") or outcome_conflict(source, event, "")):
+        return Decision("mismatch")
+    signature = tuple(fingerprint(line) for line in supported)
+    return Decision("speak", candidate.reaction, signature[0], signature[1:])
+
+
+def scene_lines(visible, caret=None, *, reference: bytes = b"") -> list[str]:
+    """Pick one active region and adjacent lines. Never combine different columns."""
+    allowed = set(work_lines(visible))
+    entries = [(row, _detail(row.text, private=False)) for row in visible if row.text in allowed]
+    entries = [(row, text) for row, text in entries if text]
+    if reference:
+        return [text for _, text in entries if fingerprint(text) == reference][:1]
+    if not entries:
+        return []
+
+    def interest(pair):
+        row, text = pair
+        mid = row.y + row.height * .5
+        score = min(24, len(text)) * .35 + min(.6, row.width) * 9 - 10 * abs(mid - .48)
+        if _CONCRETE.search(text):
+            score += 13
+        if re.match(r"^(?:现在|正在|当前|这次|眼下)", text):
+            score += 10
+        elif re.match(r"^(?:上一个|上次|先前|之前|已归档)", text):
+            score -= 14
+        if row.x + row.width < .34 or row.x > .78:
+            score -= 14
+        if caret:
+            dx = max(0, row.x - caret[0], caret[0] - row.x - row.width)
+            score += max(0, 42 - abs(mid - caret[1]) * 230 - dx * 75)
+        return score
+
+    main, text = max(entries, key=interest)
+    nearby = []
+    for row, other in entries:
+        if row is main or text == other:
+            continue
+        distance = abs((row.y + row.height / 2) - (main.y + main.height / 2))
+        if distance > min(.19, max(.085, 5 * max(row.height, main.height))):
+            continue
+        overlap = min(row.x + row.width, main.x + main.width) - max(row.x, main.x)
+        if abs(row.x - main.x) <= .065 or overlap >= min(row.width, main.width) * .4:
+            nearby.append((distance, row.y, other))
+    selected = [(main.y, text)] + [(y, other) for _, y, other in sorted(nearby)[:2]]
+    return list(dict.fromkeys(s for _, s in sorted(selected)))
