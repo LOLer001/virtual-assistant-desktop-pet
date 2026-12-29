@@ -1,9 +1,51 @@
 import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
-from desktop_pet.provider import Model
+from desktop_pet import settings
+from desktop_pet.provider import Model, ProviderError
+
+
+class WindowProviderTests(unittest.TestCase):
+    def test_window_models_use_their_own_saved_key_and_background_route(self):
+        for host, model, effort in (("codex", "gpt-5.2", "medium"),
+                                    ("deepseekharness", "deepseek-flash", "off")):
+            with (TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True),
+                  patch("desktop_pet.settings.load_secrets", return_value={
+                      "OPENAI_API_KEY": "synthetic-open", "DEEPSEEK_API_KEY": "synthetic-deep"}),
+                  patch("desktop_pet.model_routes.saved_status", return_value={
+                      "mode": "auto", "verified": True, "background": {"model": model, "effort": effort}})):
+                home = Path(folder) / host
+                home.mkdir()
+                settings.write_json(home / "settings.json", settings.initial_settings(host))
+                client = Model.for_window(home, host)
+                self.assertEqual(client._key, "synthetic-open" if host == "codex" else "synthetic-deep")
+                self.assertEqual((client.name, client.effort), (model, effort))
+                self.assertNotIn(settings.PROVIDER_KEYS[host], os.environ)
+                self.assertLessEqual(client._timeout, 10)
+                data = client._payload("只返回JSON", [{"role": "user", "content": "材料"}])
+                self.assertNotIn("tools", data)
+                if host == "codex":
+                    self.assertFalse(data["store"])
+                    self.assertEqual(len(data["input"]), 1)
+                else:
+                    self.assertEqual(data["thinking"]["type"], "disabled")
+                with self.assertRaises(ProviderError):
+                    Model.for_window(home, "codex" if host != "codex" else "deepseekharness")
+
+    def test_no_key_crossover_or_provider_request_when_one_host_is_missing(self):
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True),
+              patch("desktop_pet.settings.load_secrets", return_value={"DEEPSEEK_API_KEY": "fictional"}),
+              patch("desktop_pet.provider.build_opener") as opener):
+            home = Path(folder) / "codex"
+            home.mkdir()
+            settings.write_json(home / "settings.json", settings.initial_settings("codex"))
+            with self.assertRaises(ProviderError):
+                Model.for_window(home, "codex")
+            opener.assert_not_called()
 
 
 class DeepSeekJSONTests(unittest.IsolatedAsyncioTestCase):

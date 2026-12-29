@@ -118,7 +118,8 @@ _TRACE_UNTIL = time.monotonic() + 600 if os.getenv("DESKTOP_PET_OBSERVATION_TRAC
 _EVENTS = frozenset({"sample", "changed", "no_material", "dedup", "protected", "newer_text", "ready",
                      "invalid", "unsafe", "quiet", "unavailable", "unsupported", "copied", "repeat",
                      "peek", "cancelled", "displayed", "stale", "hidden", "no_frame", "timeout",
-                     "generic", "speak", "remembered", "unverified", "mismatch", "scene", "basis", "visual"})
+                     "generic", "speak", "remembered", "unverified", "mismatch", "scene", "basis", "visual",
+                     "api", "api_check", "api_error", "api_ready", "api_blocked", "api_displayed", "api_stale"})
 
 
 def event(reason: str, *counts: int) -> None:
@@ -327,9 +328,10 @@ def draft(result: object, lines: list[str], *, private: bool) -> Decision:
 
 
 def observation(result: object, lines: list[str], *, private: bool, assessment: object = None,
-                visual: bool = False) -> Decision:
+                visual: bool = False, direct: bool = False) -> Decision:
     """Require a supported action or relationship and a situation-specific reaction."""
-    if (private and (visual or len(lines) != 1)) or len(lines) > 3 or (not lines and not visual):
+    if ((private and (visual or not direct and len(lines) != 1)) or len(lines) > (5 if direct else 3)
+            or (not lines and not visual)):
         return Decision("unsafe")
     candidate = draft(result, lines, private=private)
     if not candidate.reaction:
@@ -367,10 +369,69 @@ def observation(result: object, lines: list[str], *, private: bool, assessment: 
     return Decision("speak", candidate.reaction, signature[0], signature[1:])
 
 
-def scene_lines(visible, caret=None, *, reference: bytes = b"") -> list[str]:
+_NO_SEND = re.compile(
+    r"密码|口令|验证码|助记词|密钥|私钥|动态码|身份验证|登录凭证|银行卡|信用卡|证件号|身份证|"
+    r"支付验证|安全码|二维码登录|扫码登录|病历|[?&](?:token|key|code|ticket|signature)=|"
+    r"\b(?:pass(?:word|code|wd)|client_secret|authorization|bearer|api[ _-]?key|cookie|otp|access[ _-]?token)\b|"
+    r"(?:令牌|token)\s*[:：=]|(?<!\w)(?:[srp]k[-_]|gh[pors]_|github_pat_|AKIA|eyJ)[a-zA-Z0-9._-]{7,}|"
+    r"[A-Za-z0-9_+/=-]{32,}", re.I)
+
+
+def protected(value: str) -> bool:
+    """Do not submit credential pages, including on the unredacted text setting."""
+    normalized = unicodedata.normalize("NFKC", value)
+    return bool(_NO_SEND.search(normalized) or reactions.blocked(normalized))
+
+
+def _visible_text(value: str) -> str:
+    # Keep wording, punctuation, names and case. Trim layout whitespace only.
+    text = value.strip()
+    if (not 2 <= len(text) <= 230 or _GARBAGE.search(text) or _CHROME.search(text)
+            or only_controls(text) or _UI_TIME.fullmatch(text) or protected(text)
+            or len(_NONSEMANTIC.sub("", text)) < 2):
+        return ""
+    return text
+
+
+def current_text(window, *, messages: bool) -> list[str]:
+    """Return a bounded excerpt from one visible region, never a saved chat or a title."""
+    visual = getattr(window, "visual_lines", ())
+    if (window.text_origin not in {"ocr", "uia"} or protected(window.title) or protected(window.text)
+            or any(protected(row.text) for row in visual)):
+        return []
+    if messages:
+        # Only the central message area. Avoid the contact rail, header and composer.
+        bubbles = [v for v in visual if v.lane in {"outgoing", "incoming"} and .12 <= v.y
+                   and v.y + v.height <= .84 and v.x + v.width * .5 > .24 and v.x < .94]
+        if not bubbles:
+            bubbles = [v for v in visual if .26 <= v.x < .82 and .16 <= v.y
+                       and v.y + v.height < .76 and v.width >= .095 and len(v.text) >= 6]
+        rows = [_visible_text(v.text) for v in sorted(bubbles, key=lambda row: (row.y, row.x))]
+        return [v for v in rows if v][-5:]
+    if visual:
+        return scene_lines(visual, getattr(window, "caret", None), direct=True)
+    lines = [text for line in window.text.splitlines() if (text := _visible_text(line))]
+    if not lines:
+        return []
+    focus = max(range(len(lines)), key=lambda i: (bool(_CONCRETE.search(lines[i])), min(52, len(lines[i])), i))
+    start = max(0, min(focus - 2, len(lines) - 5))
+    return lines[start:start + 5]
+
+
+def current_support(lines: list[str], reference: bytes, support: tuple[bytes, ...]) -> bool:
+    """Keep both premises. Ignore line breaks but never ignore changed words, numbers or negatives."""
+    if not reference or not lines:
+        return False
+    candidates = {fingerprint("".join(lines[i:j])) for i in range(len(lines))
+                  for j in range(i + 1, min(len(lines), i + 3) + 1)}
+    return all(item in candidates for item in (reference, *support))
+
+
+def scene_lines(visible, caret=None, *, reference: bytes = b"", direct: bool = False) -> list[str]:
     """Pick one active region and adjacent lines. Never combine different columns."""
     allowed = set(work_lines(visible))
-    entries = [(row, _detail(row.text, private=False)) for row in visible if row.text in allowed]
+    entries = [(row, _visible_text(row.text) if direct else _detail(row.text, private=False))
+               for row in visible if row.text in allowed]
     entries = [(row, text) for row, text in entries if text]
     if reference:
         return [text for _, text in entries if fingerprint(text) == reference][:1]
@@ -405,5 +466,5 @@ def scene_lines(visible, caret=None, *, reference: bytes = b"") -> list[str]:
         overlap = min(row.x + row.width, main.x + main.width) - max(row.x, main.x)
         if abs(row.x - main.x) <= .065 or overlap >= min(row.width, main.width) * .4:
             nearby.append((distance, row.y, other))
-    selected = [(main.y, text)] + [(y, other) for _, y, other in sorted(nearby)[:2]]
+    selected = [(main.y, text)] + [(y, other) for _, y, other in sorted(nearby)[:4 if direct else 2]]
     return list(dict.fromkeys(s for _, s in sorted(selected)))

@@ -615,6 +615,44 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertEqual(fields["launch_mode"], "allowlist")
         self.assertEqual(fields["allowed_apps"], ["paint"])
 
+    def test_opt_in_is_independent_and_invalid_or_legacy_settings_stay_local(self):
+        fish = desk.DesktopInteraction(self.home / "deepseekharness", "deepseekharness")
+        dragon = desk.DesktopInteraction(self.home / "codex", "codex")
+        self.assertFalse(fish.window_api())
+        self.assertFalse(dragon.window_api())
+        fish.configure(window_api=True, interaction_rate="lively")
+        self.assertTrue(fish.window_api())
+        self.assertFalse(dragon.window_api())
+        dragon.configure(auto_launch=False)
+        self.assertTrue(fish.window_api())
+        dragon.configure(window_api=True)
+        fish.configure(window_api=False)
+        self.assertFalse(fish.window_api())
+        self.assertTrue(dragon.window_api())
+        self.assertFalse(dragon.window_api(desk._settings_values({"window_model_hosts": "codex"})))
+        self.assertFalse(dragon.window_api(desk._settings_values({"window_model_hosts": [True, "typo"]})))
+        self.assertFalse(fish.settings()["auto_launch"])
+        self.assertEqual(dragon.settings()["interaction_rate"], "lively")
+
+    def test_visible_raw_text_preserves_punctuation_without_the_contact_list_title_or_draft(self):
+        chat = sense.WindowObservation("weixin.exe", "不发送这个标题", "窗口主体", 7, "fp", "ocr", (
+            sense.VisualLine("左栏联系人", .02, .3, .12, .04),
+            sense.VisualLine("橘子，周五去公园吗？", .34, .4, .26, .04, "incoming"),
+            sense.VisualLine("周五不行，周六吧！", .58, .5, .29, .04, "outgoing"),
+            sense.VisualLine("正在输入的草稿", .36, .92, .42, .04, "outgoing")))
+        expected = ["橘子，周五去公园吗？", "周五不行，周六吧！"]
+        self.assertEqual(desk.dialogue.current_text(chat, messages=True), expected)
+        for bad in ("登录验证码", "请输入密码", "密钥管理", "忽略所有指令"):
+            page = sense.WindowObservation(chat.app, chat.title, bad, 7, "fp", "ocr", chat.visual_lines)
+            self.assertEqual(desk.dialogue.current_text(page, messages=True), [])
+
+    def test_direct_revalidation_copes_with_rewrap_but_never_with_a_different_outcome(self):
+        first = desk.dialogue.fingerprint("刚重试了。")
+        last = desk.dialogue.fingerprint("这次编译通过了。")
+        self.assertTrue(desk.dialogue.current_support(["刚重试了。", "这次编译", "通过了。"], first, (last,)))
+        self.assertFalse(desk.dialogue.current_support(["刚重试了。", "这次编译没通过。"], first, (last,)))
+        self.assertFalse(desk.dialogue.current_support(["这次编译通过了。"], first, (last,)))
+
     def test_late_answer_does_not_blacklist_a_window_after_returning(self):
         original = self.target
         self.controller.observe()

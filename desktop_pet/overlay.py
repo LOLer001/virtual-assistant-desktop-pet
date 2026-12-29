@@ -1519,6 +1519,8 @@ class _DesktopOverlay:
         self.rate = tk.StringVar(master=self.root)
         self.enabled = tk.BooleanVar(master=self.root)
         self.auto_launch = tk.BooleanVar(master=self.root)
+        self.window_api = tk.BooleanVar(master=self.root)
+        self.model_name = "DeepSeek" if self.host == "deepseekharness" else "OpenAI"
         menu = tk.Menu(pet.menu, tearoff=False, font=(_FONT, 10), postcommand=self._read_switches)
         menu.add_command(label="观察当前窗口", command=self.observe_now)
         menu.add_checkbutton(label="主动观察当前窗口", variable=self.enabled,
@@ -1527,6 +1529,8 @@ class _DesktopOverlay:
         for key, label in RHYTHM_NAMES.items():
             rate_menu.add_radiobutton(label=label, value=key, variable=self.rate, command=self._set_rate)
         menu.add_cascade(label="互动频率", menu=rate_menu)
+        menu.add_checkbutton(label="用云端模型写气泡", variable=self.window_api, command=self._toggle_window_api)
+        self.model_item = menu.index("end")
         menu.add_command(label="本次运行不看这个窗口", command=self._ignore_window)
         self.ignore_item = menu.index("end")
         menu.add_command(label="恢复已忽略的窗口", command=lambda: self._ignore_window(restore=True))
@@ -1555,6 +1559,13 @@ class _DesktopOverlay:
         self.enabled.set(settings["enabled"])
         self.auto_launch.set(settings["auto_launch"])
         self.rate.set(settings["interaction_rate"])
+        selected = self.controller.window_api(settings)
+        self.window_api.set(selected)
+        reader = self.controller.host_reader
+        suffix = "" if reader.configured() else "（未配置）"
+        if selected and not suffix and not reader.available():
+            suffix = "（暂用本机）"
+        self.menu.entryconfigure(self.model_item, label=f"用 {self.model_name} 写气泡{suffix}")
         can_ignore = self.menu_target is not None and not self.controller.ignored(self.menu_target)
         self.menu.entryconfigure(self.ignore_item, state="normal" if can_ignore else "disabled")
         self.menu.entryconfigure(self.restore_item, state="normal" if self.controller.has_ignored else "disabled")
@@ -1571,6 +1582,27 @@ class _DesktopOverlay:
         except OSError:
             self._show_thought("设置没存上，再试一次吧。")
         self._read_switches()
+
+    def _toggle_window_api(self) -> None:
+        from tkinter import messagebox
+
+        enabled = self.window_api.get()
+        if enabled:
+            self.cancel()
+            if not self.controller.host_reader.configured():
+                self._read_switches()
+                self._show_thought(f"还没配置 {self.model_name} 密钥，暂时用本机观察。")
+                return
+            if not messagebox.askyesno(
+                "启用云端互动气泡",
+                f"主动观察和手动观察时，会将当前窗口的可见正文发给 {self.model_name} 生成和复核气泡，"
+                "包括聊天消息原文。服务商按 API 用量计费。窗口标题和截图不发送。\n\n"
+                "随时可以在本菜单关闭。确认启用吗？",
+                icon="warning", default="no", parent=self.root,
+            ):
+                self._read_switches()
+                return
+        self._toggle("window_api", enabled)
 
     def _ignore_window(self, *, restore: bool = False) -> None:
         target = self.menu_target
@@ -1679,6 +1711,8 @@ class _DesktopOverlay:
         if (self.pet.status.activity == "focus" or not self.enabled.get() or self.visible
                 or now - nudge.created_at > 5):
             return False
+        if nudge.hosted and not self.controller.window_api():
+            return False
         target = desktop_screensense.foreground_target()
         return bool(target and page_id(target) == nudge.page and desktop_screensense.user_present()
                     and not self.controller.ignored(target))
@@ -1721,6 +1755,8 @@ class _DesktopOverlay:
                     self.after_peek = now + 1.35, reaction
             if self.visible:
                 desktop_dialogue.event("displayed", int(nudge.semantic), len(reaction.text), int(sticker))
+                if nudge.hosted:
+                    desktop_dialogue.event("api_displayed", len(reaction.text))
             self.controller.presented(nudge)
             self.replies += 1
             self.source_page = nudge.page

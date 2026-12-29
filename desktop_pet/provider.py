@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from base64 import b64encode
 from http.client import HTTPException
+from pathlib import Path
 import json
 import math
 import os
@@ -74,7 +75,8 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 class Model:
-    def __init__(self, host: str, model: str | None = None, *, effort: str | None = None) -> None:
+    def __init__(self, host: str, model: str | None = None, *, effort: str | None = None,
+                 credential: str | None = None) -> None:
         limits = _RESPONSES_LIMITS if host == "codex" else _REQUEST_LIMITS
         if (effort is not None and not isinstance(effort, str)) or effort not in limits:
             raise ProviderError("模型思考强度设置不正确")
@@ -82,10 +84,40 @@ class Model:
         self.effort = effort
         self._output_limit, self._timeout = limits[effort]
         self.endpoint, variable, default_model = PROVIDERS[host]
-        self._key = os.environ.get(variable, "").strip()
+        self._key = (os.environ.get(variable, "") if credential is None else credential).strip()
         self.name = model.strip() if isinstance(model, str) and model.strip() else default_model
         if not self._key:
             raise ProviderError(f"缺少模型密钥 {variable}")
+
+    @classmethod
+    def for_window(cls, home: Path, host: str) -> Model:
+        """Use this host's background model without exporting a credential to the GUI process."""
+        from . import model_routes, settings
+
+        if host not in PROVIDERS or home.name != host:
+            raise ProviderError("桌宠模型与宿主不匹配")
+        config = settings.read_json(home / "settings.json")
+        if config.get("host") != host or not isinstance(config.get("provider"), dict):
+            raise ProviderError("桌宠模型配置不匹配")
+        key_name = settings.PROVIDER_KEYS[host]
+        key = settings.load_secrets(home).get(key_name) or os.environ.get(key_name, "")
+        options = config["provider"]
+        status = model_routes.saved_status(home, host, options)
+        effort = None
+        if status.get("mode") == "fixed":
+            model = status.get("model")
+        elif status.get("verified"):
+            model = status["background"]["model"]
+            effort = status["background"]["effort"]
+        else:
+            baseline = model_routes.choose_routes(host, [{"id": n} for n in model_routes._BASELINE[host]])
+            model, effort = baseline.background.model, baseline.background.effort
+        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", model):
+            raise ProviderError("未找到可用的桌宠模型")
+        client = cls(host, model, effort=effort, credential=key)
+        client._timeout = 6 if host == "deepseekharness" else 10
+        client._output_limit = 280 if effort in {"off", None} and host == "deepseekharness" else 2304
+        return client
 
     def list_models(self) -> list[dict]:
         """Read the provider's authenticated catalog, including model capabilities."""

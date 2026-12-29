@@ -16,7 +16,7 @@ from . import desktop_context as context, desktop_dialogue as dialogue, desktop_
 from . import desktop_reactions as reactions, desktop_screensense, desktop_ufo
 from .desktop_attention import Attention, Impression, RHYTHMS, digest, page_id
 from .continuity import safe_window_caption
-from .local_window_reader import LocalWindowReader
+from .local_window_reader import HostWindowReader, LocalWindowReader
 from .settings import read_json, write_json
 
 
@@ -94,6 +94,7 @@ class DesktopNudge:
     passage: bytes = field(default=b"", repr=False)
     reference: bytes = field(default=b"", repr=False)
     remember_caption: bool = False
+    hosted: bool = False
 
 
 def _settings_values(value: dict) -> dict:
@@ -107,6 +108,9 @@ def _settings_values(value: dict) -> dict:
     rate = value.get("interaction_rate")
     if isinstance(rate, str) and rate in RHYTHMS:
         fields["interaction_rate"] = rate
+    opt_in = value.get("window_model_hosts")
+    fields["window_model_hosts"] = [host for host in ("codex", "deepseekharness")
+                                    if isinstance(opt_in, list) and host in opt_in]
     ids = value.get("allowed_apps")
     if isinstance(ids, list):
         fields["allowed_apps"] = list(dict.fromkeys(app_id for app_id in ids[:1024]
@@ -391,6 +395,7 @@ class DesktopInteraction:
         shared_reader = self.directory / "screen-reader.json"
         self.reader_path = desktop_reader if desktop_reader.is_file() else shared_reader
         self.reader = LocalWindowReader(self.reader_path, fallback=shared_reader if desktop_reader.is_file() else None)
+        self.host_reader = HostWindowReader(home, host)
         self._candidate: tuple[bytes, bytes] | None = None
         self._candidate_since = 0.0
         self._attention = Attention()
@@ -411,12 +416,26 @@ class DesktopInteraction:
         except (OSError, ValueError):
             return {**_DEFAULT, "enabled": False, "auto_launch": False, "allowed_apps": []}
 
+    def window_api(self, settings: dict | None = None) -> bool:
+        options = self.settings() if settings is None else settings
+        return self.host in options.get("window_model_hosts", ())
+
     def configure(self, **updates) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         with _launch_guard(self.guard_path) as acquired:
             if not acquired and os.name == "nt":
                 raise OSError("桌宠正在更新应用权限，请稍后重试")
-            write_json(self.settings_path, _settings_values({**self.settings(), **updates}))
+            options = self.settings()
+            if "window_api" in updates:
+                enabled = updates.pop("window_api")
+                hosts = set(options.get("window_model_hosts", ()))
+                if enabled is True:
+                    hosts.add(self.host)
+                else:
+                    hosts.discard(self.host)
+                options["window_model_hosts"] = sorted(hosts)
+            updates.pop("window_model_hosts", None)
+            write_json(self.settings_path, _settings_values({**options, **updates}))
             self.interrupt()
 
     def app_catalog(self) -> dict[str, str]:
@@ -474,7 +493,27 @@ class DesktopInteraction:
         except (OSError, ValueError):
             return ""
 
+    def _api_decision(self, window, lines, still_current, *, private: bool, automatic: bool,
+                      pace: str) -> dialogue.Decision:
+        def allowed():
+            options = self.settings()
+            return (self.window_api(options) and (not automatic or options["enabled"])
+                    and desktop_screensense.user_present() and still_current())
+        return self.host_reader.decide(lines, allowed, tone=self._tone(), private=private,
+                                       surface=_surface(window.app.casefold(), private=private), lively=pace == "lively")
+
     def _manual(self, window, rows, still_current, local: bool) -> DesktopNudge:
+        if self.window_api() and self.host_reader.available():
+            app = window.app.casefold()
+            private = reactions.is_chat(app, window.title) and not lively.workbench(app)
+            lines = dialogue.current_text(window, messages=private)
+            if lines:
+                result = self._api_decision(window, lines, still_current, private=private, automatic=False,
+                                            pace=self.settings()["interaction_rate"])
+                if result.reaction and still_current():
+                    return DesktopNudge(result.reaction.text)
+                if result.reason != "unavailable":
+                    return DesktopNudge("这会儿没看出特别的地方。")
         if local:
             image = getattr(window, "image", None)
             note = self.reader.react(_usable_text(window.title, 80), rows, image, still_current)
@@ -495,7 +534,7 @@ class DesktopInteraction:
         return DesktopNudge("窗口找到了，这次没有读到可用的内容。")
 
     def _same_body(self, target, stamp: bytes, lines: list[str], still_current, reply: str = "",
-                   *, reference: bytes = b"", support: tuple[bytes, ...] = ()) -> bool:
+                   *, reference: bytes = b"", support: tuple[bytes, ...] = (), hosted: bool = False) -> bool:
         # A caret, media player or moving pet can change pixels without changing the paragraph.
         if not still_current():
             return False
@@ -508,6 +547,8 @@ class DesktopInteraction:
                 or any(reactions.blocked(line.text) for line in getattr(again, "visual_lines", ()))):
             return False
         rows = _visible_reading(again)
+        if hosted:
+            return self._current_api_support(again, reference, support)
         if reference:
             return _evidence_present(again, rows, reference, support)
         if reactions.is_chat(again.app.casefold(), again.title):
@@ -516,8 +557,9 @@ class DesktopInteraction:
         return all(line in fresh for line in lines) or lively.still_readable(lines, fresh, reply)
 
     def _observe_detail(self, window, rows, target, still_current, pace: str, now: float, page: bytes,
-                        stamp: bytes, *, private: bool) -> DesktopNudge | None:
-        lines = _snapshot_lines(window, rows)
+                        stamp: bytes, *, private: bool, direct: list[str] | None = None) -> DesktopNudge | None:
+        hosted = direct is not None
+        lines = direct if hosted else _snapshot_lines(window, rows)
         if not still_current():
             dialogue.event("changed")
             return None
@@ -538,22 +580,25 @@ class DesktopInteraction:
         self.reading.set()
         dialogue.event("sample", int(private), len(lines))
         try:
-            decision = self.reader.decide(lines, still_current, host=self.host, tone=self._tone(),
-                                          private=private, lively=pace == "lively",
-                                          surface=_surface(window.app.casefold(), private=private))
+            if hosted:
+                decision = self._api_decision(window, lines, still_current, private=private, automatic=True, pace=pace)
+            else:
+                decision = self.reader.decide(lines, still_current, host=self.host, tone=self._tone(),
+                                              private=private, lively=pace == "lively",
+                                              surface=_surface(window.app.casefold(), private=private))
         except (OSError, RuntimeError, ValueError):
             decision = dialogue.Decision("unavailable")
         finally:
             self.reading.clear()
         end = time.monotonic()
-        if not still_current() or not self.settings()["enabled"]:
+        if not still_current() or not self.settings()["enabled"] or (hosted and not self.window_api()):
             dialogue.event("changed")
             return None
         reply = decision.reaction
         if (not reply or decision.reason != "speak" or reply.emote_only or not reply.text.strip()
                 or not all(dialogue.source_visible(ref, lines) for ref in (decision.reference, *decision.support))):
             dialogue.event(decision.reason if not reply else "unsupported")
-            if decision.reason == "stale":
+            if decision.reason == "stale" or (hosted and decision.reason == "unavailable"):
                 self._attention.recheck(end, .5)
                 return None
             pause = 95 if decision.reason in {"quiet", "unsafe"} else 30
@@ -565,7 +610,8 @@ class DesktopInteraction:
             dialogue.event("repeat")
             return None
         if (not self._wait_for_display and not self._same_body(
-                target, stamp, lines, still_current, reply.text, reference=decision.reference, support=decision.support)):
+                target, stamp, lines, still_current, reply.text, reference=decision.reference, support=decision.support,
+                hosted=hosted)):
             self._attention.recheck(time.monotonic(), 1.0)
             dialogue.event("newer_text")
             return None
@@ -574,7 +620,7 @@ class DesktopInteraction:
         note = Impression(key, stamp, frozenset(), None)
         nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=time.monotonic(),
                              reaction=reply, page=page, rate=pace, impression=note, anchor=key, semantic=True,
-                             reference=decision.reference, support=decision.support,
+                             reference=decision.reference, support=decision.support, hosted=hosted,
                              remember_caption=_can_remember(window, reply.text, private=private))
         dialogue.event("ready", int(private), len(reply.text), round((end - now) * 1000))
         if not self._wait_for_display:
@@ -649,6 +695,12 @@ class DesktopInteraction:
         pane_scene = (lively.pane_activity(app, pane_body, has_frame=bool(stamp))
                       if pane and extras and not cue else "")
         private = chat and not work
+        if self.window_api(settings) and target is not None and self.host_reader.available():
+            direct = dialogue.current_text(window, messages=private)
+            if direct:
+                return self._observe_detail(window, rows, target, still_current, pace, now, page, stamp,
+                                            private=private, direct=direct)
+            dialogue.event("api_blocked")
         if local and not cue and not pane:
             # Short UI fragments and an unfamiliar app deserve the same chance
             # as a complete paragraph. Avoid interpreting a lone expression.
@@ -795,11 +847,19 @@ class DesktopInteraction:
             self.presented(nudge)
         return nudge
 
+    def _current_api_support(self, window, reference: bytes, support: tuple[bytes, ...]) -> bool:
+        app = window.app.casefold()
+        private = reactions.is_chat(app, window.title) and not lively.workbench(app)
+        lines = dialogue.current_text(window, messages=private)
+        return self.window_api() and dialogue.current_support(lines, reference, support)
+
     def confirm(self, nudge: DesktopNudge) -> bool:
         """Revalidate during the peek, on the worker. No old frames or text are held."""
         target = desktop_screensense.foreground_target()
         if (not target or page_id(target) != nudge.page or self.ignored(target)
                 or not desktop_screensense.user_present() or not nudge.impression):
+            return False
+        if nudge.hosted and not self.window_api():
             return False
         stamp = nudge.impression.stamp
         if stamp and desktop_screensense.matching_frame(target, stamp) is not None:
@@ -814,7 +874,11 @@ class DesktopInteraction:
                     and not any(reactions.blocked(line.text) for line in getattr(fresh, "visual_lines", ()))):
                 chat = reactions.is_chat(fresh.app.casefold(), fresh.title)
                 rows = _visible_reading(fresh)
-                if nudge.passage:
+                if nudge.hosted:
+                    if self._current_api_support(fresh, nudge.reference, nudge.support):
+                        return True
+                    dialogue.event("api_stale")
+                elif nudge.passage:
                     # Clock text, sidebars or a blinking caret may have changed.
                     # A paraphrase should not have to repeat a keyword to survive.
                     body = _reading_area(fresh, rows, False)

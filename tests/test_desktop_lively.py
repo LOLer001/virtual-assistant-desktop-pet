@@ -137,6 +137,45 @@ class LivelyControllerTests(unittest.TestCase):
         self.now += step
         return self.controller.observe()
 
+    def test_cloud_chat_goes_directly_to_the_host_and_revocation_drops_the_pending_bubble(self):
+        self.target = sense.WindowTarget(45, 17, "weixin.exe", "微信")
+        self.source = "买了两张电影票。\n刚好撞上临时加班。"
+        self.options["window_model_hosts"] = ["deepseekharness"]
+        self.controller.host_reader = Mock()
+        lines = self.source.splitlines()
+        self.controller.host_reader.decide.return_value = desk.dialogue.Decision(
+            "speak", reactions.Reaction("电影没开场，工作先加映了。", "amused"),
+            desk.dialogue.fingerprint(lines[0]), (desk.dialogue.fingerprint(lines[1]),))
+        self.read(0)
+        note = self.read(8)
+        self.assertTrue(note.hosted)
+        self.assertTrue(self.controller.confirm(note))
+        call = self.controller.host_reader.decide.call_args
+        self.assertEqual(call.args[0], lines)
+        self.assertTrue(call.kwargs["private"])
+        self.assertTrue(call.args[1]())
+        self.options["window_model_hosts"] = []
+        self.assertFalse(call.args[1]())
+        self.assertFalse(self.controller.confirm(note))
+        self.controller.reader.decide.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_cloud_priority_covers_both_control_states_and_free_text(self):
+        self.options["window_model_hosts"] = ["deepseekharness"]
+        self.target = sense.WindowTarget(42, 55, "editor.exe", "导出窗口")
+        self.source = "导出进度96% 已暂停"
+        self.controller.host_reader = Mock()
+        self.controller.host_reader.decide.return_value = desk.dialogue.Decision(
+            "speak", reactions.Reaction("终点线就在旁边等它喘气。", "amused"),
+            desk.dialogue.fingerprint(self.source))
+        self.read(0)
+        seen = self.read(8)
+        self.assertTrue(seen.hosted)
+        self.controller.host_reader.decide.assert_called_once()
+        self.controller.reader.aside.assert_not_called()
+        self.controller.reader.decide.assert_not_called()
+        self.launch.assert_not_called()
+
     def test_offline_active_workbench_can_respond_without_inference_or_command_execution(self):
         self.controller.reader_path = self.controller.reader_path.with_name("absent")
         self.source = "正在调整工具图标的布局和边距。"

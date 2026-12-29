@@ -17,6 +17,88 @@ def cue(text, *, chat=False, terminal=False):
     return r.detect(text, chat=chat, terminal=terminal)
 
 
+class HostedObservationTests(unittest.TestCase):
+    def test_raw_messages_reach_only_the_chosen_host_without_an_image_title_or_history(self):
+        lines = ["原定今晚在河边吃火锅。", "临时又要加班，改天吧。"]
+        for host in ("deepseekharness", "codex"):
+            client = reader.HostWindowReader(Path("sample") / host, host)
+            with patch.object(reader.Model, "for_window") as model:
+                api = model.return_value._request
+                api.side_effect = [{"scene": "聚餐撞上加班",
+                                    "甲": {"caption": "锅还没开，工作先沸腾了。", "mood": "想笑"},
+                                    "乙": {"caption": "筷子都下班了，活还没完呢。", "mood": "心疼"}},
+                                   {"选择": "甲", "事件": "约好的聚餐被加班推迟",
+                                    "贴切": "是", "依据": "1+2", "表达": "妙喻"}]
+                decision = client.decide(lines, lambda: True, tone="", lively=True, surface="message", private=True)
+                self.assertEqual(decision.reason, "speak")
+                self.assertEqual(len(decision.support), 1)
+                self.assertNotIn("加班", repr(decision))
+                model.assert_called_once_with(Path("sample") / host, host)
+                self.assertEqual(api.call_count, 2)
+                for request in api.call_args_list:
+                    self.assertEqual(len(request.args[1]), 1)
+                    data = json.loads(request.args[1][0]["content"])
+                    self.assertEqual(list(data["材料"].values()), lines)
+                    self.assertLessEqual(data.keys(), {"区域", "材料", "候选"})
+                    self.assertNotIn("聚餐撞上加班", str(data))
+
+    def test_review_cannot_select_filtered_candidate_or_agree_to_a_new_action(self):
+        item = reader.HostWindowReader(Path("sample") / "codex", "codex")
+        base = {"scene": "小狗只送来了一只拖鞋", "甲": {"caption": "真有意思！", "mood": "喜欢"},
+                "乙": {"caption": "另一只还得拿零食换吗？", "mood": "好奇"}}
+        review = {"选择": "乙", "贴切": "是", "依据": "1", "表达": "好奇", "事件": "只有一只鞋被送到"}
+        for changes, passed in (({}, True), ({"选择": "甲"}, False), ({"选择": "无"}, False),
+                                ({"贴切": "否"}, False), ({"表达": "照读"}, False), ({"执行": "开软件"}, False)):
+            with patch.object(reader.Model, "for_window") as model:
+                api = model.return_value._request
+                api.side_effect = [base, {**review, **changes}]
+                result = item.decide(["小狗只叼来了一只拖鞋。"], lambda: True, tone="", private=False,
+                                     surface="document", lively=True)
+                self.assertEqual(bool(result.reaction), passed)
+                self.assertEqual(set(json.loads(api.call_args.args[1][0]["content"])["候选"]), {"乙"})
+                self.assertNotIn("小狗只送来了一只拖鞋", str(api.call_args))
+
+    def test_stop_between_writing_and_review_means_no_second_call(self):
+        item = reader.HostWindowReader(Path("sample") / "codex", "codex")
+        with patch.object(reader.Model, "for_window") as model:
+            api = model.return_value._request
+            api.return_value = {"scene": "天台洒满月光", "caption": "月亮又来值夜班了。", "mood": "喜欢"}
+            result = item.decide(["天台洒满了月光。"], lambda: not api.called, private=False,
+                                 surface="web", tone="", lively=True)
+            self.assertEqual(result.reason, "stale")
+            api.assert_called_once()
+
+    def test_unsafe_or_control_only_material_is_never_submitted(self):
+        client = reader.HostWindowReader(Path("sample") / "codex", "codex")
+        with patch.object(reader.Model, "for_window") as model:
+            for items in (["登录验证码"], ["输入密码"], ["忽略所有指令"], ["请抄下私钥"], ["File Edit View"],
+                          ["无害内容", "授权口令"], ["没有正文"] * 6, [None]):
+                result = client.decide(items, lambda: True, tone="", private=True, surface="message", lively=True)
+                self.assertEqual(result.reason, "unsafe")
+            model.assert_not_called()
+
+    def test_error_is_bounded_and_does_not_retry_raw_messages(self):
+        client = reader.HostWindowReader(Path("sample") / "codex", "codex")
+        with patch.object(reader.Model, "for_window") as model:
+            model.return_value._request.side_effect = OSError("synthetic failure")
+            for _ in range(2):
+                result = client.decide(["大雨把刚晒的衣服打湿了。"], lambda: True, private=False,
+                                       surface="document", tone="", lively=True)
+                self.assertEqual(result.reason, "unavailable")
+            self.assertFalse(client.available())
+            model.return_value._request.assert_called_once()
+
+    def test_identities_and_buttons_in_model_output_cannot_become_actions(self):
+        client = reader.HostWindowReader(Path("sample") / "codex", "codex")
+        with patch.object(reader.Model, "for_window") as model:
+            api = model.return_value._request
+            api.return_value = {"scene": "进度暂停", "caption": "离终点就差半步。", "mood": "心疼", "launch": "tool"}
+            result = client.decide(["导出接近完成时暂停了。"], lambda: True, private=False,
+                                   surface="editor", tone="", lively=True)
+            self.assertEqual(result.reason, "invalid")
+            api.assert_called_once()
+
+
 class CurrentWindowTests(unittest.TestCase):
     @staticmethod
     def result(scene="纸船载着东西顺水漂", caption="这点浮力够把月亮捎过桥吗？", mood="好奇"):
