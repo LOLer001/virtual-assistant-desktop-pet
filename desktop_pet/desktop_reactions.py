@@ -82,7 +82,7 @@ _ERROR = re.compile(
 _TOTAL = re.compile(r"ra\s*n\s+(\d{1,5})\s+tests? in \d+(?:\s*\.\s*\d+)?\s*s", re.I)
 _FAILURE = re.compile(r"FAILED\s*\((?:(?:failures|errors|skipped)=\d+[, ]*)+\)", re.I)
 _PYTEST = re.compile(r"(?:\d+ (?:failed|passed|skipped|errors?|xfailed|warnings?)[, ]*)+in \d+\.?\d*s.*", re.I)
-_CHECK = re.compile(r"^\s*(?:[-*•]\s*)?(\[[ xX✓√]?\]|[☐□☑✅✔✓√])\s*\S")
+_CHECK = re.compile(r"^\s*(?:[-*•]\s*)?(\[\s*[xX×✓√]?\s*\]|[☐□☑✅✔✓√])\s*\S")
 _PROGRESS = re.compile(r"(?<![\d.])(\d{1,3})\s*%(?![\d.])")
 _TASKS = (("下载", "下载"), ("导出", "导出"), ("渲染", "渲染"), ("解压", "解压"),
           ("编译", "编译"), ("打包", "打包"), ("传输", "传输"), ("复制文件", "复制"), ("安装", "安装"))
@@ -114,7 +114,7 @@ def prose(text: str, *, ocr: bool) -> list[str]:
         if han < 5 and len(re.findall(r"\b[a-zA-Z]{3,}\b", line)) < 5:
             continue
         if (ocr and (re.search(r"[\u3400-\u9fff]\s*\d{2,}\s*$", line)
-                     or line.count(" ") >= max(4, len(line) // 4) or re.search(r"[\u3400-\u4dbf]", line))):
+                     or line.count(" ") >= max(4, len(line) // 4) or re.search(r"[\u3400-\u4dbf亻忄讠冫氵扌纟礻衤犭饣钅辶]", line))):
             continue
         if line not in lines:
             lines.append(line[:180])
@@ -215,7 +215,7 @@ def detect(text: str, *, chat: bool, terminal: bool) -> Cue | None:
         return result
     marks = [m for line in lines if (m := _CHECK.match(line))]
     if len(marks) >= 2:
-        completed = sum(any(t in m[1] for t in "xX☑✅✔✓√") for m in marks)
+        completed = sum(any(t in m[1] for t in "xX×☑✅✔✓√") for m in marks)
         # Two different lists of the same length can occupy the same pane.
         labels = (m.string[m.end(1):].strip().casefold() for m in marks)
         return Cue("list", "list", value=completed, total=len(marks), list_id=digest("\n".join(labels)))
@@ -301,21 +301,27 @@ def respond(cue: Cue, host: str, previous: Beat | None, tone: str = "") -> React
             delta = cue.value - previous.value
             text = f"又勾掉 {delta} 项，就差最后一项啦！" if left == 1 else f"又勾掉 {delta} 项，清单在变短诶。"
         elif cue.value:
-            text = f"已经勾掉 {cue.value} 项，剩下 {left} 个小方框。" if left > 1 else "就剩一个空格。我替它紧张。"
+            if fish:
+                text = f"已经勾掉 {cue.value} 项，剩下 {left} 个小方框。" if left > 1 else "就剩一个空格。我替它紧张。"
+            else:
+                text = f"完成了 {cue.value} 项，还差 {left} 项就能把清单收起来了。"
         else:
             text = f"{cue.total} 个小方框排排坐。谁先领第一个钩？"
         return Reaction(text, "proud" if cue.value else "curious", "understood" if changed else "peek",
                         "给我加油", "拿下一格算一格，我给你摇旗！" if not quiet else "稳稳来。我在。", "wave")
     if cue.kind in {"last_bit", "progress"}:
         if cue.kind == "last_bit":
-            text = choice((f"{name}到 {cue.value}% 了。最后这点路是爬过去的吧？",
-                           f"{name}到 {cue.value}% 啦，剩下的能拿尾巴推吗？"))
+            text = (choice((f"{name}到 {cue.value}% 了。最后这点路是爬过去的吧？",
+                            f"{name}到 {cue.value}% 啦，剩下的能拿尾巴推吗？")) if fish
+                    else f"{name}已经 {cue.value}% 了。我盯着最后这 {100 - cue.value}%，看它还要磨蹭多久。")
         else:
             text = f"{name}才走到 {cue.value}%。我先替进度条跑两步。" if fish else f"{name}到 {cue.value}% 了，跟我比比谁先到头？"
         return Reaction(text, "amused" if cue.kind == "last_bit" else "curious", "waiting",
                         "推一把", "嘿咻！我只负责加油，速度还得靠它自己。", "amused")
     if cue.kind == "done":
         text = f"刚才那条进度条终于到头了，{name}完成！" if changed and name != "编译" else f"{name}好了，漂亮！"
+        if changed and previous and previous.kind in {"last_bit", "progress"} and not fish:
+            text = f"刚才还停在 {previous.value}%，现在{name}完成了。可以松口气了。"
         if changed and previous and previous.kind == "failed":
             text = f"刚才卡住的{name}，这回过了！"
         return Reaction(text, "happy", "jump", "庆祝一下", "好耶！这支舞送给你。", "proud")
@@ -423,6 +429,9 @@ def grounded_reply(evidence: str, reply: str, lines: list[str], *, visual: bool 
     if visual:
         if key not in line or re.search(r"文字|写着|上写|标识|名字|头像|眼神|长相|年纪|性别|性格|长得|看上去是|[“”「」]", line):
             return None
+        # A local visual model sometimes squeezes a color and a geometric
+        # shape into an unnatural two-character shorthand.
+        line = re.sub(r"([红橙黄绿蓝紫黑白灰])圆(?=[在正像躲挂到和从落飘，。])", r"\1色圆圈", line)
     elif not any(key in item and (key in line or _has_anchor(line, item)) for item in lines):
         return None
     if (not visual and re.search(r"白饭|米饭|小鱼干|饭碗|炒饭|吃饭", line)
@@ -445,7 +454,7 @@ def grounded_reply(evidence: str, reply: str, lines: list[str], *, visual: bool 
 
 def title_reaction(subject: str, *, video: bool, fish: bool) -> Reaction | None:
     """Only use an explicitly recognized media/document heading. Never quote a chat title."""
-    if not (5 <= len(subject) <= 58) or _NOISY.search(subject) or blocked(subject):
+    if not ((3 if video else 5) <= len(subject) <= 58) or _NOISY.search(subject) or blocked(subject):
         return None
     if re.search(r"手绘|动画|分镜|走路|运镜|逐帧|角色动作", subject):
         thought = "我想偷学两步，先盯脚尖！" if fish else "我好奇它怎么处理尾巴的惯性。"

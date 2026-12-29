@@ -207,6 +207,21 @@ class _Gait:
         return (self.anchors[frame + 1] - progress) * 0.65
 
 
+class _IdleBlink:
+    """The fish's six idle cells have one closed-eye frame at index four."""
+
+    def __init__(self, now: float) -> None:
+        self.next_at = now + uniform(5.0, 9.0)
+        self.open_at = now
+
+    def frame(self, now: float) -> int:
+        if now >= self.next_at:
+            # A slow tick or a long walk must not replay a backlog of blinks.
+            self.open_at = now + 0.125
+            self.next_at = now + uniform(5.0, 9.0)
+        return 4 if now < self.open_at else 0
+
+
 @dataclass(frozen=True)
 class _Animation:
     frames: tuple
@@ -573,6 +588,15 @@ def _place(window: tk.Tk | tk.Toplevel, x: int, y: int) -> None:
         window.geometry(f"+{max(0, x)}+{max(0, y)}")
 
 
+def _avoid_activation(window: tk.Toplevel) -> None:
+    from win32con import GWL_EXSTYLE, WS_EX_NOACTIVATE
+    from win32gui import GetParent, GetWindowLong, SetWindowLong
+
+    window.update_idletasks()
+    wrapper = GetParent(window.winfo_id()) or window.winfo_id()
+    SetWindowLong(wrapper, GWL_EXSTYLE, GetWindowLong(wrapper, GWL_EXSTYLE) | WS_EX_NOACTIVATE)
+
+
 def _show_bubble_at(window: tk.Toplevel, width: int, height: int, x: int, y: int) -> None:
     # The Tk window contains live controls. Its separate surface supplies only the rim and corners.
     window.geometry(f"{width}x{height}")
@@ -605,8 +629,8 @@ def _show_bubble_at(window: tk.Toplevel, width: int, height: int, x: int, y: int
         window.configure(highlightthickness=1, highlightbackground=_BUBBLE_BORDER, highlightcolor=_BUBBLE_BORDER)
 
 
-def _preserve_observation_focus(root: tk.Tk, canvas: tk.Canvas, retry_pending):
-    """Keep the observed app active when the user requests or retries a read."""
+def _preserve_observation_focus(root: tk.Tk, canvas: tk.Canvas):
+    """A tap, drag or context menu must not leave the pet as the foreground app."""
     import ctypes
     from ctypes import wintypes
 
@@ -630,7 +654,7 @@ def _preserve_observation_focus(root: tk.Tk, canvas: tk.Canvas, retry_pending):
     def preserve(window, message, wparam, lparam, subclass_id, _reference):
         if message == WM_MOUSEACTIVATE:
             button = (lparam >> 16) & 0xffff
-            if button == WM_RBUTTONDOWN or (button == WM_LBUTTONDOWN and retry_pending()):
+            if button in (WM_LBUTTONDOWN, WM_RBUTTONDOWN):
                 return MA_NOACTIVATE
         if message == WM_NCDESTROY:
             remove(window, preserve, subclass_id)
@@ -711,6 +735,7 @@ class PetOverlay:
         self.last_sprite: tuple[str, int] | None = None
         self.animation_started = monotonic()
         self.last_tick = self.animation_started
+        self._idle_blink = _IdleBlink(self.last_tick)
         self.next_roam = self.last_tick + 4
         self.next_pace = "walk"
         self.travel_target: int | None = None
@@ -788,7 +813,7 @@ class PetOverlay:
         self._draw_status()
         root.update_idletasks()
         if self.desktop is not None:
-            self._context_menu_focus = _preserve_observation_focus(root, self.canvas, lambda: self.desktop.retry_observation)
+            self._context_menu_focus = _preserve_observation_focus(root, self.canvas)
         point = _read_json(home / "pet-position.json")
         x, y = point.get("x"), point.get("y")
         if type(x) is not int or type(y) is not int:
@@ -1216,7 +1241,9 @@ class PetOverlay:
             return
         if self.last_sprite is None or self.last_sprite[0] != pose:
             self.animation_started = now
-        if animation.gait is None:
+        if pose == "idle" and self.status.pet == "dafeiyu" and len(animation.frames) == 6:
+            frame = self._idle_blink.frame(now)
+        elif animation.gait is None:
             frame = animation.index(now - self.animation_started, rate)
         else:
             frame = animation.index(self.travel_phase, 1.0)
@@ -1330,7 +1357,7 @@ class PetOverlay:
     def _dismiss_unattended_status(self, now: float) -> None:
         if self.bubble is None or now < self.dismiss_status_at:
             return
-        if _pointer_over(self.bubble) or self.hovered or self.root.grab_current() is not None:
+        if _pointer_over(self.bubble) or self.root.grab_current() is not None:
             self.dismiss_status_at = now + 4
         else:
             self._hide_bubble()
@@ -1346,6 +1373,11 @@ class PetOverlay:
             bubble.attributes("-topmost", True)
             if sys.platform == "win32":
                 bubble.attributes("-toolwindow", True)
+                try:
+                    _avoid_activation(bubble)
+                except Exception:
+                    # Keep controls usable if native styling is unavailable.
+                    pass
             bubble.bind("<Escape>", lambda _event: self._hide_bubble())
             self.bubble = bubble
 
@@ -1438,6 +1470,7 @@ class _DesktopOverlay:
     """Bridge a single background observation job to Tk's UI thread."""
 
     glancing = False
+    glance_ends = 0.0
     pending_reaction: tuple[DesktopNudge, float] | None = None
     in_focus = False
     source_page = b""
@@ -1452,7 +1485,6 @@ class _DesktopOverlay:
         self.journal = CompanionJournal(pet.home)
         self.controller = DesktopInteraction(pet.home, host, identity=self.journal.identity, wait_for_display=True)
         self.replies = 0
-        self.last_response_time = ""
         self.check_page_at = 0.0
         self.max_expiry = 0.0
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-desktop")
@@ -1528,8 +1560,7 @@ class _DesktopOverlay:
     def status_line(self) -> str:
         if not self.enabled.get() or self.pet.status.activity == "focus":
             return "主动观察已暂停"
-        recent = f"　上次 {self.last_response_time}" if self.last_response_time else ""
-        return f"互动 · {RHYTHM_NAMES[self.rate.get()]}　已回应 {self.replies} 次{recent}"
+        return f"互动 · {RHYTHM_NAMES[self.rate.get()]}"
 
     def _set_rate(self) -> None:
         self.cancel()
@@ -1626,7 +1657,8 @@ class _DesktopOverlay:
             if self._show_thought(event["text"], url=_thought_link(event.get("url")), mood=event.get("mood", "")):
                 self.journal_writes.append((self.journal.mark_bubble, (event["id"],), {}))
                 self.next_idle_thought = max(self.next_idle_thought, now + 45)
-        elif identity is not None and self._idle_thought_ready(now):
+        elif (identity is not None and self._idle_thought_ready(now)
+              and desktop_screensense.foreground_target() is None):
             text, mood = _idle_thought(self.pet.status.pet, identity, self.last_idle_thought)
             self.next_idle_thought = now + uniform(290, 475)
             if self._show_thought(text, mood=mood):
@@ -1652,9 +1684,13 @@ class _DesktopOverlay:
     def _queue_reaction(self, nudge: DesktopNudge, now: float) -> None:
         # Reading in the worker may finish without a remark. Announce a peek
         # only when there is a checked bubble ready to accompany the gesture.
-        if not self._can_present(nudge, now):
+        if (not nudge.reaction or not nudge.reaction.text.strip() or nudge.reaction.emote_only
+                or not self._can_present(nudge, now)):
             return
-        self.pending_reaction = nudge, now + 0.55
+        # Let the 1.33 s peek play through. Keep the badge readable while
+        # the first part of the bubble is visible, not only for half a second.
+        self.pending_reaction = nudge, now + 1.35
+        self.glance_ends = now + 4.5
         self.glancing = True
         self.pet._draw_status()
         if not self.pet.hovered:
@@ -1670,11 +1706,10 @@ class _DesktopOverlay:
         if not self._can_present(nudge, now):
             return
         reaction = nudge.reaction
-        sticker = reaction.emote_only or not self.replies or random() < RHYTHMS[nudge.rate].expressions
+        sticker = not self.replies or random() < RHYTHMS[nudge.rate].expressions
         if self._show_thought(reaction.text, mood=reaction.mood if sticker else "", reaction=reaction):
             self.controller.presented(nudge)
             self.replies += 1
-            self.last_response_time = datetime.now().strftime("%H:%M")
             self.source_page = nudge.page
             self.check_page_at = now + 0.45
             self.next_idle_thought = now + uniform(260, 425)
@@ -1691,6 +1726,8 @@ class _DesktopOverlay:
             self._perform(response)
 
     def _guard_thought(self, now: float) -> None:
+        if self.glancing and now >= self.glance_ends:
+            self._clear_glance()
         if self.source_page and now >= self.check_page_at:
             self.check_page_at = now + 0.45
             current = desktop_screensense.foreground_target()
@@ -1700,6 +1737,12 @@ class _DesktopOverlay:
         if now >= self.expires_at:
             if self.source_page and now < self.max_expiry and _pointer_over(self.thought):
                 self.expires_at = now + 1
+            elif self.source_page:
+                # A natural expiry is not a user cancellation. In particular a
+                # finished export should not pay a second foreground dwell.
+                self._clear_glance()
+                self._hide_thought()
+                self.next_check = now
             else:
                 self.cancel()
 
@@ -1738,9 +1781,25 @@ class _DesktopOverlay:
             nudge, due = self.pending_reaction
             if not self._ready() or not self._can_present(nudge, now):
                 self._clear_glance()
+            elif nudge.impression and self.job is None and now >= due - 0.42:
+                self._submit("confirm", self.controller.confirm, nudge)
             elif now >= due:
-                self._clear_glance()
-                self._show_reaction(nudge, now)
+                if nudge.impression:
+                    if self.job is None or not self.job[2].done():
+                        return
+                    kind, epoch, future = self.job
+                    self.job = None
+                    if (kind != "confirm" or epoch != self.epoch or future.cancelled()
+                            or future.exception() is not None or not future.result()):
+                        self._clear_glance()
+                        self.next_check = now
+                        return
+                self.pending_reaction = None
+                try:
+                    self._show_reaction(nudge, now)
+                finally:
+                    if not self.visible:
+                        self._clear_glance()
             return
         if self.job is not None and self.job[2].done():
             kind, epoch, future = self.job
@@ -1815,7 +1874,7 @@ class _DesktopOverlay:
             if result is not None:
                 event, identity = result
                 self._present_notice(event, identity, now)
-        elif kind in {"journal-write", "idle-reader"}:
+        elif kind in {"journal-write", "idle-reader", "confirm"}:
             return
         elif kind == "finish":
             if result:
@@ -1837,9 +1896,6 @@ class _DesktopOverlay:
 
     def _show_thought(self, text: str, *, cancellable: bool = False, url: str = "", mood: str = "",
                       reaction: Reaction | None = None) -> bool:
-        from win32con import GWL_EXSTYLE, WS_EX_NOACTIVATE
-        from win32gui import GetParent, GetWindowLong, SetWindowLong
-
         self._hide_thought()
         text = _text(text, 115)
         url = _thought_link(url)
@@ -1855,14 +1911,13 @@ class _DesktopOverlay:
         popup.bind("<Button-1>", lambda _event: self.cancel())
         if mood:
             self._add_thought_sticker(popup, mood)
-        if not (reaction and reaction.emote_only and popup.winfo_children()):
-            from tkinter.font import Font
+        from tkinter.font import Font
 
-            font = Font(root=popup, family=_FONT, size=10)
-            label = tk.Label(popup, text=_bubble_text(text, font.measure), bg=_PANEL, fg=_TEXT, font=font,
-                             padx=10, pady=6, justify="center" if len(text) < 40 else "left")
-            label.font = font
-            label.pack()
+        font = Font(root=popup, family=_FONT, size=10)
+        label = tk.Label(popup, text=_bubble_text(text, font.measure), bg=_PANEL, fg=_TEXT, font=font,
+                         padx=10, pady=6, justify="center" if len(text) < 40 else "left")
+        label.font = font
+        label.pack()
         if url:
             button = tk.Button(popup, text="打开 B 站作品 ↗", command=lambda: self._open_thought_link(url),
                                bg=_PANEL_EDGE, fg=_TEXT, activebackground=_PANEL_EDGE, activeforeground=_TEXT,
@@ -1878,10 +1933,8 @@ class _DesktopOverlay:
             button.bindtags(tuple(tag for tag in button.bindtags() if tag != str(popup)))
         if cancellable:
             tk.Label(popup, text="点气泡可取消", bg=_PANEL, fg=_MUTED, font=(_FONT, 8), pady=3).pack()
-        popup.update_idletasks()
-        wrapper = GetParent(popup.winfo_id()) or popup.winfo_id()
         try:
-            SetWindowLong(wrapper, GWL_EXSTYLE, GetWindowLong(wrapper, GWL_EXSTYLE) | WS_EX_NOACTIVATE)
+            _avoid_activation(popup)
         except Exception:
             popup.destroy()
             return False
@@ -1899,9 +1952,9 @@ class _DesktopOverlay:
         duration = 10 if url else 8 if cancellable else 6
         if reaction:
             if self.rate.get() == "lively":
-                duration = 9 if reaction.emote_only else max(14 if reaction.button else 11, min(17, len(text) / 4 + 5))
+                duration = max(14 if reaction.button else 11, min(17, len(text) / 4 + 5))
             else:
-                duration = 5 if reaction.emote_only else max(10 if reaction.button else 7, min(14, len(text) / 4 + 3))
+                duration = max(10 if reaction.button else 7, min(14, len(text) / 4 + 3))
         self.expires_at = monotonic() + duration
         self.max_expiry = self.expires_at + 14
         return True

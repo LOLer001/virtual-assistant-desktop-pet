@@ -110,6 +110,117 @@ class AttentionTests(unittest.TestCase):
         self.assertFalse(timer.overlaps(b"same", sentence, 710))
         self.assertNotIn("鲸鱼", repr(vars(timer)))
 
+    def test_new_window_milestone_rechecks_on_cooldown_boundary(self):
+        timer = Attention()
+        new = page_id(self.b)
+        with patch("desktop_pet.desktop_attention.uniform", side_effect=lambda lo, hi: hi):
+            timer.ready(self.a, 100, "lively")
+            timer.spoke(page_id(self.a), 100, "lively")
+            self.assertFalse(timer.ready(self.b, 101, "lively"))
+            self.assertTrue(timer.ready(self.b, 107, "lively"))
+            self.assertFalse(timer.ready_to_react(new, 107, transition=False, milestone=True))
+            self.assertFalse(timer.ready(self.b, 109, "lively"))
+            self.assertTrue(timer.ready(self.b, 110, "lively"))
+            self.assertTrue(timer.ready_to_react(new, 110, transition=False, milestone=True))
+            self.assertFalse(timer.ready_to_react(new, 110, transition=False, milestone=False))
+            self.assertFalse(timer.ready_to_react(page_id(self.a), 110, transition=False, milestone=True))
+            self.assertTrue(timer.ready_to_react(new, 121, transition=False, milestone=False))
+
+    def test_non_lively_milestones_cannot_bypass_the_normal_pause(self):
+        timer = Attention()
+        for rate in ("quiet", "natural"):
+            timer.ready(self.a, 1, rate)
+            timer.spoke(page_id(self.a), 100, rate)
+            self.assertFalse(timer.ready_to_react(page_id(self.b), 115, transition=False, milestone=True))
+
+    def test_visible_short_heading_stays_with_document_body(self):
+        visual = (sense.VisualLine("项目工作计划", .06, .1, .14, .05),
+                  sense.VisualLine("今天确认需要带的道具，明天再布景。", .09, .3, .5, .05))
+        sample = sense.WindowObservation("winword.exe", "页", "", 7, "f", visual_lines=visual)
+        self.assertTrue(desk._reading_area(sample, [], False).startswith("项目工作计划"))
+        self.assertNotIn("工作计划", desk._reading_area(sample, [], True))
+
+    def test_busy_page_can_recheck_after_the_first_bubble_expires(self):
+        a = Attention()
+        with patch("desktop_pet.desktop_attention.uniform", side_effect=lambda lo, hi: hi):
+            page = page_id(self.a)
+            a.ready(self.a, 0, "lively")
+            self.assertTrue(a.ready(self.a, 7, "lively"))
+            a.delivered(page, Impression(b"loading", b"frame", frozenset(),
+                                         (digest("render"), "last_bit", 99)), "快好了。", "lively", 9)
+            self.assertTrue(a.awaiting_result(page, 24))
+            self.assertTrue(a.ready(self.a, 24, "lively"))
+            self.assertFalse(a.ready(self.a, 30, "lively"))
+            self.assertTrue(a.ready(self.a, 31, "lively"))
+            self.assertFalse(a.awaiting_result(page_id(self.b), 31))
+            self.assertFalse(a.awaiting_result(page, 98))
+            a.delivered(page, Impression(b"success", b"new", frozenset(),
+                                         (digest("render"), "done", 0)), "好了。", "lively", 35)
+            self.assertFalse(a.awaiting_result(page, 39))
+
+    def test_long_reads_only_allow_one_extra_thought_on_the_same_lively_subject(self):
+        timer = Attention()
+        note = Impression(b"article", b"first", frozenset(), None, followable=True)
+        with patch("desktop_pet.desktop_attention.uniform", side_effect=lambda low, high: low):
+            timer.delivered(b"book", note, "给第一段起个名字。", "lively", 50)
+            self.assertFalse(timer.followup_due(b"book", 114, b"article"))
+            self.assertFalse(timer.followup_due(b"other", 120, b"article"))
+            self.assertFalse(timer.followup_due(b"book", 120, b"other"))
+            self.assertTrue(timer.followup_due(b"book", 120, b"article"))
+            timer.delivered(b"book", Impression(b"article", b"first", frozenset(), None),
+                            "这次想画张插图。", "lively", 120)
+            self.assertFalse(timer.followup_due(b"book", 200))
+            for rate in ("quiet", "natural"):
+                timer.delivered(b"book", note, "给第一段起个名字。", rate, 220)
+                self.assertFalse(timer.followup_due(b"book", 320))
+
+    def test_secondary_ocr_repairs_a_checkbox_without_rewriting_the_source(self):
+        raw = (
+            sense.VisualLine("冈收拾野餐垫", .09, .32, .19, .04),
+            sense.VisualLine("[ ] 带小桌子", .09, .45, .19, .04),
+            sense.VisualLine("[ ] 带水壶", .09, .58, .19, .04),
+        )
+        retry = (sense.VisualLine("[ × ] 收拾野餐垫", .09, .32, .19, .04),)
+        with patch.object(sense, "_recognize_visual", return_value=retry):
+            revised = sense._response_lines(Image.new("RGB", (840, 520), "white"), raw)
+        self.assertEqual(raw[0].text, "冈收拾野餐垫")
+        sample = sense.WindowObservation("edit.exe", "草稿", sense._recognized_text(raw), 37, "x",
+                                         visual_lines=revised)
+        text = desk._reading_area(sample, desk._visible_reading(sample), False)
+        cue = desk.reactions.detect(text, chat=False, terminal=False)
+        self.assertEqual((cue.total, cue.value), (3, 1))
+        self.assertNotIn("×", sample.text)
+
+    def test_second_pass_cannot_change_a_different_row_or_issue_a_command(self):
+        raw = (sense.VisualLine("一行未标记文字", .1, .3, .22, .04),
+               sense.VisualLine("[ ] 项目记录", .1, .46, .22, .04))
+        retry = (sense.VisualLine("[x] 一行未标记文字", .7, .3, .22, .04),
+                 sense.VisualLine("[x] 完全不同的事项", .1, .3, .22, .04),
+                 sense.VisualLine("验算 7 + 6", .1, .3, .22, .04))
+        with patch.object(sense, "_recognize_visual", return_value=retry):
+            self.assertEqual(sense._response_lines(Image.new("RGB", (780, 550)), raw), raw)
+
+    def test_alternate_ocr_may_repair_a_broken_glyph_but_not_an_outcome_or_amount(self):
+        self.assertTrue(sense._cleaner_read("亻尔喜欢哪种相机镜头", "你喜欢哪种相机镜头"))
+        self.assertFalse(sense._cleaner_read("亻尔的进度到了百分之三十", "你的进度未到百分之三十"))
+        self.assertFalse(sense._cleaner_read("亻尔的清单里有35项", "你的清单里有36项"))
+        self.assertFalse(sense._cleaner_read("亻尔喜欢哪种相机镜头", "正准备看一张新画作"))
+
+    def test_scale_consensus_requires_multiple_reads_and_preserves_sensitive_markers(self):
+        bad = "松鼠把松果放在木梳上顺流而下。"
+        better = "松鼠把松果放在木筏上顺流而下。"
+        self.assertEqual(sense._consensus(bad, [better]), bad)
+        self.assertEqual(sense._consensus(bad, [better, better, "松鼠"]), better)
+        self.assertEqual(sense._consensus(bad, ["松鼠没有把松果放在木筏上顺流而下。"] * 3), bad)
+        self.assertEqual(sense._consensus(bad, ["松鼠把松果放在木筏上顺流而下，验证码。"] * 3), bad)
+
+    def test_verdict_rescan_cannot_turn_a_negative_into_a_success(self):
+        raw = (sense.VisualLine("项目报告", .1, .1, .3, .04),
+               sense.VisualLine("本次单元测试未通过", .1, .32, .26, .04))
+        with patch.object(sense, "_recognize_visual", return_value=(
+                sense.VisualLine("本次单元测试已通过", .1, .32, .26, .04),)):
+            self.assertEqual(sense._response_lines(Image.new("RGB", (900, 500)), raw), raw)
+
 
 class AmbientCycleTests(unittest.TestCase):
     def setUp(self):
@@ -239,6 +350,20 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertIsNone(self.advance())
         self.assertEqual(self.captures, 2)
 
+    def test_same_title_after_peek_requires_same_body_no_source_text_in_memory(self):
+        self.controller.observe()
+        note = self.advance()
+        self.assertTrue(self.controller.confirm(note))
+        self.match.return_value = None
+        self.assertTrue(self.controller.confirm(note))
+        self.source = "一条毛毛虫从叶子背后钻了出来。"
+        self.assertFalse(self.controller.confirm(note))
+        self.assertNotIn("鸭子", repr(note.anchor))
+        self.source = "请等待输入验证码"
+        self.assertFalse(self.controller.confirm(note))
+        self.controller.reader.aside.assert_called_once()
+        self.launch.assert_not_called()
+
     def test_minor_pixel_change_is_not_an_automatic_rejection(self):
         self.match.return_value = None
         self.controller.observe()
@@ -310,7 +435,7 @@ class AmbientCycleTests(unittest.TestCase):
             self.assertIsNone(self.advance(20))
         self.controller.reader.aside.assert_called_once()
 
-    def test_ambiguous_dialog_can_get_an_emote_but_never_a_free_reply(self):
+    def test_chat_can_get_safe_topic_text_without_echoing_the_exchange(self):
         self.target = sense.WindowTarget(15, 91, "weixin.exe", "微信")
         self.source = "列表里的联系人\n落日之前能赶上吗\n到沙滩刚好看晚霞"
         lanes = (
@@ -329,12 +454,12 @@ class AmbientCycleTests(unittest.TestCase):
         with patch.object(sense, "observe_window", side_effect=capture_rows):
             self.controller.observe()
             result = self.advance()
-        self.assertTrue(result.reaction.emote_only)
+        self.assertFalse(result.reaction.emote_only)
+        self.assertIn("晚霞", result.text)
         self.assertNotIn("沙滩", result.text)
-        call = self.controller.reader.aside.call_args
-        self.assertEqual(call.args[0], [line.text for line in lanes])
-        self.assertIsNone(call.args[1])
-        self.assertTrue(call.kwargs["emote_only"])
+        self.assertNotIn("联系人", result.text)
+        self.assertNotIn("我也期待", result.text)
+        self.controller.reader.aside.assert_not_called()
 
     def test_no_inference_for_a_chat_sidebar_or_incidental_calculation(self):
         self.target = sense.WindowTarget(15, 91, "qq.exe", "QQ")
@@ -447,6 +572,64 @@ class AmbientUI(unittest.TestCase):
             ui.controller.presented.assert_called_once_with(item)
             ui._perform.assert_called_once_with(r)
             self.assertEqual(ui._show_thought.call_args.kwargs["mood"], "curious")
+
+    def test_blinks_are_brief_irregular_and_do_not_replay_after_a_long_walk(self):
+        with patch.object(overlay, "uniform", side_effect=[5.0, 8.25, 9.0, 6.0]) as delay:
+            eyes = overlay._IdleBlink(0)
+            self.assertEqual(eyes.frame(4.99), 0)
+            self.assertEqual(eyes.frame(5.01), 4)
+            self.assertEqual(eyes.frame(5.11), 4)
+            self.assertEqual(eyes.frame(5.14), 0)
+            self.assertEqual(eyes.frame(12.8), 0)
+            self.assertEqual(eyes.frame(13.27), 4)
+            self.assertEqual(eyes.frame(13.41), 0)
+            self.assertEqual(eyes.frame(120.0), 4)
+            self.assertEqual(eyes.frame(120.2), 0)
+            self.assertEqual(eyes.frame(122.0), 0)
+            self.assertTrue(all(call.args == (5.0, 9.0) for call in delay.call_args_list))
+
+    def test_fish_renderer_uses_blink_clock_only_on_its_idle_row(self):
+        ui = overlay.PetOverlay.__new__(overlay.PetOverlay)
+        ui.status = Mock(pet="dafeiyu")
+        ui._idle_blink = Mock()
+        ui._idle_blink.frame.return_value = 4
+        anim = overlay._Animation(tuple(range(6)), (100, 200, 300, 400, 500, 600))
+        ui.animations = {"idle": anim, "waving": anim}
+        ui.canvas, ui.sprite, ui.last_sprite = Mock(), 7, None
+        ui.photo_cache = {(pose, i): i for pose in ui.animations for i in range(6)}
+        ui._display_animation("idle", 100, 1)
+        self.assertEqual(ui.last_sprite, ("idle", 4))
+        ui._display_animation("waving", 101, 1)
+        ui._display_animation("waving", 101.25, 1)
+        self.assertEqual(ui.last_sprite, ("waving", 2))
+        ui.status.pet = "bailong"
+        ui._display_animation("idle", 102, 1)
+        self.assertEqual(ui.last_sprite, ("idle", 0))
+        ui._idle_blink.frame.assert_called_once_with(100)
+
+    def test_pointer_resting_on_pet_does_not_pin_the_status_panel(self):
+        pet = overlay.PetOverlay.__new__(overlay.PetOverlay)
+        pet.dismiss_status_at = 12
+        pet.bubble = Mock()
+        pet.root = Mock()
+        pet.root.grab_current.return_value = None
+        pet.hovered = True
+        pet._hide_bubble = Mock()
+        with patch.object(overlay, "_pointer_over", return_value=False):
+            pet._dismiss_unattended_status(19)
+        pet._hide_bubble.assert_called_once()
+
+    def test_expiring_a_real_reply_allows_an_immediate_foreground_recheck(self):
+        ui = overlay._DesktopOverlay.__new__(overlay._DesktopOverlay)
+        ui.source_page = b"sample"
+        ui.thought = Mock()
+        ui.check_page_at = 500
+        ui.expires_at = ui.max_expiry = 20
+        ui.cancel = Mock()
+        ui._guard_thought(21)
+        ui.cancel.assert_not_called()
+        self.assertEqual(ui.next_check, 21)
+        self.assertIsNone(ui.thought)
 
     def test_status_closes_only_after_user_leaves(self):
         pet = overlay.PetOverlay.__new__(overlay.PetOverlay)

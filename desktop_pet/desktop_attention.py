@@ -25,7 +25,7 @@ class Rhythm:
 RHYTHMS = {
     "quiet": Rhythm((12, 21), (32, 52), (220, 350), (130, 210), 65, 0.35),
     "natural": Rhythm((5, 10), (15, 26), (80, 145), (43, 76), 20, 0.68),
-    "lively": Rhythm((3, 6), (8, 13), (28, 45), (18, 32), 10, 0.90),
+    "lively": Rhythm((3, 6), (8, 13), (28, 45), (13, 21), 10, 0.90),
 }
 RHYTHM_NAMES = {"quiet": "安静", "natural": "自然", "lively": "活泼"}
 
@@ -56,6 +56,7 @@ class Impression:
     stamp: bytes
     words: frozenset[bytes]
     event: tuple[bytes, str, int] | None
+    followable: bool = False
 
 
 class Attention:
@@ -75,6 +76,7 @@ class Attention:
         self._beats: deque[Beat] = deque(maxlen=24)
         self._paragraphs: deque[tuple[bytes, frozenset[bytes], float]] = deque(maxlen=6)
         self._rate = "natural"
+        self._second: tuple[bytes, bytes, float, float] | None = None
 
     def reset_window(self) -> None:
         self._page, self._due = b"", 0.0
@@ -85,6 +87,7 @@ class Attention:
         if rate != self._rate:
             self._same_after = self._new_after = self._change_after = 0.0
             self._rate = rate
+            self._second = None
             self.reset_window()
         # Gaps include sleep, menus, focus mode, and long captures. Dwell again.
         if page != self._page or now - self._last_poll > 35:
@@ -93,16 +96,32 @@ class Attention:
         self._last_poll = now
         if now < self._due:
             return False
-        self._due = now + uniform(*pace.revisit)
+        self._due = now + (uniform(4, 7) if self.awaiting_result(page, now) else uniform(*pace.revisit))
         return True
 
     def recheck(self, now: float, delay: float) -> None:
         self._due = min(self._due, now + delay)
 
-    def can_speak(self, page: bytes, now: float, *, transition: bool = False) -> bool:
+    def _speak_at(self, page: bytes, transition: bool) -> float:
         if transition:
-            return now >= self._change_after
-        return now >= (self._same_after if page == self._last_spoken else self._new_after)
+            return self._change_after
+        return self._same_after if page == self._last_spoken else self._new_after
+
+    def can_speak(self, page: bytes, now: float, *, transition: bool = False) -> bool:
+        return now >= self._speak_at(page, transition)
+
+    def ready_to_react(self, page: bytes, now: float, *, transition: bool, milestone: bool) -> bool:
+        # A short-lived completion or near-finished job in a new client can
+        # otherwise disappear during the longer pause for ordinary comments.
+        lively = self._rate == "lively"
+        priority = transition or (lively and milestone and page != self._last_spoken)
+        available = self._speak_at(page, priority)
+        if now >= available:
+            return True
+        if lively:
+            # Re-read when the pause ends. Do not queue stale words or images.
+            self._due = min(self._due, available)
+        return False
 
     def seen(self, key: bytes, now: float) -> bool:
         return any(key == item and now < until for item, until in self._recent)
@@ -132,7 +151,25 @@ class Attention:
                    and len(current & old) >= 0.77 * max(len(current), len(old))
                    for seen_page, old, at in self._paragraphs)
 
+    def awaiting_result(self, page: bytes, now: float) -> bool:
+        """Briefly revisit an unfinished task, only on its original page."""
+        if self._rate != "lively" or page != self._last_spoken:
+            return False
+        latest = next((b for b in reversed(self._beats) if b.page == page), None)
+        return bool(latest and latest.kind in {"progress", "last_bit"} and now - latest.moment < 75)
+
+    def followup_due(self, page: bytes, now: float, scene: bytes | None = None) -> bool:
+        """Allow one new thought after the same subject has stayed in view."""
+        if self._second is None:
+            return False
+        origin, subject, earliest, latest = self._second
+        return (page == origin and earliest <= now < latest and
+                (scene is None or subject == scene) and self.can_speak(page, now))
+
     def delivered(self, page: bytes, note: Impression, line: str, rate: str, now: float) -> None:
+        self._second = None
+        if rate == "lively" and note.followable:
+            self._second = (page, note.scene, now + uniform(65, 88), now + 160)
         self.remember(b"line/" + digest(line), now, 360 if rate == "lively" else 1200)
         self.remember(b"topic/" + note.scene, now, 900 if note.event else 1500)
         if note.stamp:

@@ -58,6 +58,7 @@ desktop_pet/conversation_voice.py
 desktop_pet/core.py
 desktop_pet/desk.py
 desktop_pet/desktop_attention.py
+desktop_pet/desktop_context.py
 desktop_pet/desktop_interaction.py
 desktop_pet/desktop_lively.py
 desktop_pet/desktop_reactions.py

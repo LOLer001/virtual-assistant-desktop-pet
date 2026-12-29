@@ -12,6 +12,7 @@ import sys
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from hashlib import blake2s
 from pathlib import Path
 from statistics import median
@@ -744,6 +745,168 @@ def user_present(seconds: int = 180) -> bool:
         return False
 
 
+_BOX_PREFIX = re.compile(r"^\s*(?:[-*•]\s*)?(?:\[\s*[xX×✓√]?\s*\]|[☐□☑✅✔✓√])")
+_CHECK_RESULT = re.compile(r"(?:测试|检查|构建|验证|编译)(?:全都|全部|均|终于)?(?:已经|已)?(?:通过|成功|失败)")
+
+
+# Detached radicals and isolated Latin letters inside a Chinese word are
+# frequent signs that Windows split a glyph at the current display scale.
+_BROKEN_TEXT = re.compile(r"[亻忄讠冫氵扌纟礻衤犭饣钅讠辶\uFFFD]|[\u3400-\u9fff]\s+[a-zA-Z]\s+[\u3400-\u9fff]")
+_SENSITIVE_ROW = re.compile(
+    r"[\d@#\\]|https?[:：]|密[码钥]|登录|付款|验证|支付|账号|口令|指令|执行|命令|(?:未|没|无|不|失败|通过|完成|成功)")
+
+
+def _cleaner_read(old: str, new: str) -> bool:
+    """Prefer a more legible transcription only at the same physical row."""
+    before = re.sub(r"[\s，。！？,.!?]", "", old)
+    after = re.sub(r"[\s，。！？,.!?]", "", new)
+    if (min(len(before), len(after)) < 8 or max(len(before), len(after)) > 180
+            or abs(len(before) - len(after)) > 2 or _BROKEN_TEXT.search(new)
+            or _SENSITIVE_ROW.findall(before) != _SENSITIVE_ROW.findall(after)):
+        return False
+    return bool(_BROKEN_TEXT.search(old) and SequenceMatcher(None, before, after, autojunk=False).ratio() >= .72)
+
+
+def _response_lines(frame: Image.Image, lines: tuple[VisualLine, ...]) -> tuple[VisualLine, ...]:
+    """Cross-check ambiguous list icons and short result lines using the same pixels.
+
+    Keep the original text for permission checks and app launch. No second
+    capture, no inference from a lone ambiguous glyph, no invented rows.
+    """
+    if len(lines) < 2 or any(item.lane for item in lines):
+        return lines
+    boxes = [i for i, item in enumerate(lines) if _BOX_PREFIX.match(item.text)]
+    unclear = [i for i, item in enumerate(lines)
+               if re.search(r"(测试|检查|编译|构建|验证|单元|测讠)", item.text)
+               and not _CHECK_RESULT.search(item.text) and re.search(r"[过败功]|已.", item.text)]
+    broken = {i for i, item in enumerate(lines) if _BROKEN_TEXT.search(item.text)
+              and 8 <= len(item.text) <= 180 and i not in boxes and i not in unclear}
+    targets = set(unclear) | broken
+    for i in boxes:
+        # A checked box can be read as a single ideograph. Only consider a
+        # neighboring row on the same left edge, never an arbitrary paragraph.
+        for j in (i - 1, i + 1):
+            if (0 <= j < len(lines) and j not in boxes and abs(lines[i].x - lines[j].x) < .028
+                    and abs(lines[i].y - lines[j].y) < 5 * max(lines[i].height, lines[j].height)):
+                targets.add(j)
+    if not targets:
+        return lines
+    gray = ImageOps.grayscale(frame)
+    if gray.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) < 122:
+        gray = ImageOps.invert(gray)
+    scale = 0.8 if median(lines[i].height for i in targets) * frame.height >= 17 else 1.35
+    if broken and not boxes and not unclear:
+        scale = min(1.45, 3400 / max(frame.size))
+    new_size = tuple(max(1, round(size * scale)) for size in frame.size)
+    other = _recognize_visual(ImageOps.autocontrast(gray).resize(new_size, Image.Resampling.LANCZOS).convert("RGB"))
+    revised = list(lines)
+    for i in targets:
+        item = lines[i]
+        for row in other:
+            if (abs(row.x - item.x) > .035 or abs((row.y + row.height / 2) -
+                    (item.y + item.height / 2)) > max(row.height, item.height) * .55):
+                continue
+            if i in broken:
+                if not _cleaner_read(item.text, row.text):
+                    continue
+            elif i in unclear:
+                old = re.sub(r"[\W_]", "", item.text)
+                new = re.sub(r"[\W_]", "", row.text)
+                if (not _CHECK_RESULT.search(row.text) or len(old) < 5 or len(new) < 5
+                        or SequenceMatcher(None, old, new, autojunk=False).ratio() < .64
+                        or re.search(r"未|失败|不通过|没有|尚未|[?？]", item.text)):
+                    continue
+            else:
+                marker = _BOX_PREFIX.match(row.text)
+                if not marker:
+                    continue
+                rest = row.text[marker.end():].strip()
+                if len(rest) < 3 or not item.text.strip().endswith(rest):
+                    continue
+            revised[i] = replace(item, text=row.text)
+            break
+    return tuple(revised)
+
+
+def _consensus(source: str, alternatives: list[str]) -> str:
+    """Use a whole OCR reading supported by other scales. Never splice characters."""
+    def key(line):
+        return re.sub(r"[\s，。！？,.!?]", "", line)
+
+    def similarity(a, b):
+        return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+    initial = key(source)
+    if not 6 <= len(initial) <= 160:
+        return source
+    candidates = [source]
+    for line in alternatives:
+        other = key(line)
+        if (not line or abs(len(other) - len(initial)) > 3 or _BROKEN_TEXT.search(line)
+                or _SENSITIVE_ROW.findall(initial) != _SENSITIVE_ROW.findall(other)
+                or similarity(initial, other) < .75):
+            continue
+        candidates.append(line)
+    if len(candidates) < 3:
+        return source
+    # The medoid favors the original on a tie. A lone plausible transcription
+    # cannot overrule a word that was recognized consistently at other scales.
+    copies = [key(line) for line in candidates]
+
+    def quality(i):
+        return sum(similarity(copies[i], candidate) for candidate in copies)
+
+    best = max(range(len(candidates)), key=quality)
+    return candidates[best] if copies[best] != initial else source
+
+
+def check_passage(frame: Image.Image, rows: tuple[VisualLine, ...], passage: list[str]) -> list[str]:
+    """Read just the selected lines at several sizes in one local OCR call."""
+    if not rows or any(row.lane for row in rows):
+        return passage
+    import unicodedata
+
+    w, h = frame.size
+    tiles = []
+    offset, width = 12, 0
+    for i, source in enumerate(passage[:3]):
+        matching = [row for row in rows if unicodedata.normalize("NFKC", row.text).strip() == source]
+        if len(matching) != 1 or len(source) > 160 or len(re.findall(r"[\u3400-\u9fff]", source)) < 6:
+            continue
+        row = matching[0]
+        if not (.005 < row.height <= .14 and .07 < row.width <= 1):
+            continue
+        pad = max(2, round(row.height * h / 3))
+        box = (max(0, round(row.x * w) - pad), max(0, round(row.y * h) - pad),
+               min(w, round((row.x + row.width) * w) + pad), min(h, round((row.y + row.height) * h) + pad))
+        if box[0] >= box[2] or box[1] >= box[3]:
+            continue
+        band = frame.crop(box).convert("L")
+        if band.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) < 122:
+            band = ImageOps.invert(band)
+        band = ImageOps.autocontrast(band)
+        for height in (16, 19, 27, 36):
+            scale = height / (row.height * h)
+            size = round(band.width * scale), round(band.height * scale)
+            if not (1 <= size[0] <= 2300 and 1 <= size[1] <= 100):
+                continue
+            tiles.append((i, offset, band.resize(size, Image.Resampling.LANCZOS)))
+            offset += size[1] + 28
+            width = max(width, size[0])
+    if not tiles:
+        return passage
+    sheet = Image.new("L", (width + 36, offset + 12), 255)
+    for _, y, tile in tiles:
+        sheet.paste(tile, (18, y))
+    readings = _recognize_visual(sheet)
+    alternatives = [[] for _ in passage]
+    for i, top, tile in tiles:
+        fragments = [row.text for row in readings if top <= (row.y + row.height / 2) * sheet.height < top + tile.height]
+        if len(fragments) == 1:
+            alternatives[i].append(unicodedata.normalize("NFKC", fragments[0]))
+    return [_consensus(line, other) for line, other in zip(passage, alternatives)]
+
+
 def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> WindowObservation | None:
     """Short-lived foreground read. Never hand out raw pixels or cache a transcript."""
     frame = _capture_visible_client(target, still_current)
@@ -771,7 +934,10 @@ def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> Window
         if not still_current():
             return None
         if lines:
-            return replace(_text_observation(target, _recognized_text(lines), "ocr", _mean_hash(frame), lines),
+            display = lines if chat else _response_lines(frame, lines)
+            if not still_current():
+                return None
+            return replace(_text_observation(target, _recognized_text(lines), "ocr", _mean_hash(frame), display),
                            stamp=stamp)
     if not text and not native and not chat:
         text = _read_window_text(target, pinned=False) or ""
@@ -796,6 +962,23 @@ def matching_frame(target: WindowTarget, stamp: bytes) -> Image.Image | None:
         return None
     finally:
         _LOCK.release()
+
+
+def recheck_progress(target: WindowTarget, stamp: bytes) -> str:
+    """Reread a still-current progress client at a different OCR scale."""
+    frame = matching_frame(target, stamp)
+    if frame is None:
+        return ""
+    gray = ImageOps.grayscale(frame)
+    if gray.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) < 122:
+        gray = ImageOps.invert(gray)
+    ratio = min(.83, 920 / max(frame.size)) if max(frame.size) > 1024 else 1.32
+    size = tuple(max(1, round(side * ratio)) for side in frame.size)
+    scaled = ImageOps.autocontrast(gray).resize(size, Image.Resampling.LANCZOS).convert("RGB")
+    if foreground_target() != target:
+        return ""
+    text = _recognized_text(_recognize_visual(scaled))
+    return text if foreground_target() == target else ""
 
 
 def observe_window(target: WindowTarget | None = None, *, fresh: bool = False,
