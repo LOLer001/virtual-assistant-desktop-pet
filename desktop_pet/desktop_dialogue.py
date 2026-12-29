@@ -29,7 +29,7 @@ class Decision:
 # not topic keywords or stock replies.
 INTENTS = ("分享", "倾诉", "求助", "讨论", "纠正", "玩笑", "进展", "阅读", "略过")
 FEELINGS = ("平静", "高兴", "好奇", "无奈", "难过", "焦虑", "生气", "释然", "不明")
-MOODS = {"好奇": "curious", "开心": "happy", "想笑": "amused", "惊讶": "surprised",
+MOODS = {"认真": "curious", "好奇": "curious", "开心": "happy", "想笑": "amused", "惊讶": "surprised",
          "心疼": "comfort", "得意": "proud", "喜欢": "love", "困了": "sleepy"}
 DISTRESS = {"难过", "焦虑", "生气"}
 SCHEMA = {
@@ -93,7 +93,7 @@ _TRACE_UNTIL = time.monotonic() + 600 if os.getenv("DESKTOP_PET_OBSERVATION_TRAC
 _EVENTS = frozenset({"decide", "changed", "no_material", "dedup", "protected", "newer_text", "ready",
                      "invalid", "unsafe", "quiet", "unavailable", "unsupported", "copied", "repeat",
                      "peek", "cancelled", "displayed", "rewrite", "stale", "hidden", "no_frame", "timeout",
-                     "draft", "generic", "mismatch", "review", "accepted", "continued", "verdict", "compact"})
+                     "draft", "generic", "mismatch", "review", "accepted", "continued", "verdict", "compact", "abstain"})
 
 
 def event(reason: str, *counts: int) -> None:
@@ -220,13 +220,33 @@ def active_chat(window, rows: list[dict]) -> list[str]:
     return [turn.text for turn in chat_turns(window, rows)]
 
 
+def work_lines(visible) -> list[str]:
+    """Read the document column in visual order without a row of footer controls."""
+    body = sorted((v for v in visible if .073 < v.y + v.height and v.y < .93
+                   and v.x < .88 and (v.x + v.width > .245 or v.width > .18)),
+                  key=lambda v: (v.y, v.x))
+    result = []
+    for row in body:
+        # A row of short, widely separated labels is usually a control strip.
+        # Do not discard short corrections, questions or single-line replies.
+        small = row.width < .145 and len(row.text.strip()) <= 14
+        if small and not re.search(r"[。，、,？！?!…]", row.text):
+            peers = sum(1 for other in body if abs(other.y - row.y) < .011 and other.width < .145)
+            if peers >= 3 or (row.y >= .855 and peers >= 2):
+                continue
+        result.append(row.text)
+    return result
+
+
 def anchor(lines: list[str], speakers: tuple[str, ...] = ()) -> str:
     """Speaker attribution and a change from a statement to a question matter."""
     if speakers and len(speakers) != len(lines):
         raise ValueError("speaker count")
     pairs = zip(speakers or ("unknown",) * len(lines), lines)
+    # A workbench can end with fixed controls even when its passage changes.
+    limit = _MAX_TURNS if speakers and all(side == "body" for side in speakers) else 3
     return "\n".join(speaker + "|" + re.sub(r"[\s，,。]+", "", unicodedata.normalize("NFKC", line))
-                     for speaker, line in list(pairs)[-3:])
+                     for speaker, line in list(pairs)[-limit:])
 
 
 def continuing(original: list[str], roles: tuple[str, ...], current: list[str], now_roles: tuple[str, ...]) -> bool:
@@ -237,10 +257,15 @@ def continuing(original: list[str], roles: tuple[str, ...], current: list[str], 
         return True
     # Streaming editors can append words to the same visible sentence. The
     # second pass must see that extension, including a possible correction.
-    if roles[-1] == now_roles[-1] == "body":
-        old = re.sub(r"\s+", "", original[-1])
-        new = re.sub(r"\s+", "", current[-1])
-        if len(old) >= 12 and len(new) > len(old) and new.startswith(old):
+    if all(side == "body" for side in (*roles, *now_roles)):
+        # A ticker, code output or line wrap can move the previous last
+        # sentence into the middle. Permit re-evaluation on the NEW passage
+        # if a substantial stretch of content remains, never direct reuse.
+        old = re.sub(r"\s+", "", "".join(original))
+        new = re.sub(r"\s+", "", "".join(current))
+        match = SequenceMatcher(None, old, new, autojunk=False).find_longest_match()
+        shared = old[match.a:match.a + match.size]
+        if len(_NONSEMANTIC.sub("", shared)) >= 12 and re.search(r"[一-鿿]{3}|[a-zA-Z]{5}", shared):
             return True
     # Permit an overlapping exchange even if a new message arrived while drafting.
     # Never join two conversations on a lone short acknowledgement.
@@ -259,7 +284,8 @@ def continuing(original: list[str], roles: tuple[str, ...], current: list[str], 
 
 def support(lines: list[str], caption: str, speakers: tuple[str, ...] = ()) -> tuple[bytes, ...]:
     """Store only signatures for revalidation. Never carry the transcript to the UI."""
-    if not lines or len(_NONSEMANTIC.sub("", lines[-1])) < 5:
+    if (not lines or (speakers and all(role == "body" for role in speakers))
+            or len(_NONSEMANTIC.sub("", lines[-1])) < 5):
         return ()
     # Keep neighbouring turns, too. Two unrelated exchanges can end in
     # the same sentence, especially when it only refers to "that one".
@@ -293,9 +319,12 @@ _CANNED = re.compile(
 
 def _safe_reply(raw: str, lines: list[str], private: bool) -> tuple[str, str]:
     reply = unicodedata.normalize("NFKC", raw).strip()
-    if (sensitive(reply) or _PERSON.search(reply) or _NO_REPLY.search(reply)
-            or re.search(r"[\r\n]", reply)):
+    if sensitive(reply) or _PERSON.search(reply) or re.search(r"[\r\n]", reply):
         return "", "unsafe"
+    if _NO_REPLY.search(reply):
+        # Drop an unwanted quote on its own. A sensitive field above
+        # invalidates the entire draft.
+        return "", "invalid"
     words = _NONSEMANTIC.sub("", reply)
     if not 4 <= len(words) <= 32 or not re.search(r"[一-鿿]{2}", words):
         return "", "invalid"
@@ -324,6 +353,7 @@ def candidates(value: object, lines: list[str], *, private: bool) -> tuple[list[
     if not isinstance(value, dict) or not lines:
         return [], "invalid"
     if value.get("intent") == "略过" or value.get("mood") == "安静":
+        event("abstain", int(value.get("intent") == "略过"), int(value.get("mood") == "安静"))
         return [], "quiet"
     if not all(isinstance(value.get(k), str) for k in SCHEMA["required"]):
         return [], "invalid"

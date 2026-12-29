@@ -165,7 +165,12 @@ def _dialogue_turns(window, rows) -> tuple[list[str], tuple[str, ...]]:
     if reactions.is_chat(app, window.title) and not lively.workbench(app):
         turns = dialogue.chat_turns(window, rows)
         return [t.text for t in turns], tuple(t.speaker for t in turns)
-    lines = _reading_area(window, rows, True).splitlines()
+    if (lively.workbench(app) and window.text_origin == "ocr"
+            and getattr(window, "visual_lines", ())):
+        lines = [_usable_text(line, 240) if not _PRIVATE.search(line) else "已隐藏"
+                 for line in dialogue.work_lines(window.visual_lines)]
+    else:
+        lines = _reading_area(window, rows, True).splitlines()
     material = dialogue.excerpt(lines, private=False)
     return material, ("body",) * len(material)
 

@@ -40,6 +40,16 @@ class AttentionTests(unittest.TestCase):
             self.assertTrue(timer.can_speak(b"same", 40 + interval.change, transition=True))
             self.assertFalse(timer.can_speak(b"same", 40 + interval.change))
 
+    def test_workbench_orders_real_lines_and_omits_a_strip_of_small_controls(self):
+        row = sense.VisualLine
+        visible = [row("答复还没下来。", .39, .69, .24, .021),
+                   row("完成了？", .39, .58, .11, .021),
+                   row("更改语言", .31, .87, .07, .025),
+                   row("切换模式", .48, .87, .07, .025),
+                   row("选择设备", .63, .87, .07, .025),
+                   row("侧边条目", .02, .77, .06, .025)]
+        self.assertEqual(desk.dialogue.work_lines(visible), ["完成了？", "答复还没下来。"])
+
     def test_center_chat_excludes_contacts_and_the_input_field(self):
         lines = (
             sense.VisualLine("这是侧边栏的选项", .04, .3, .14, .03),
