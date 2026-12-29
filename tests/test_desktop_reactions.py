@@ -113,6 +113,23 @@ class DialoguePolicyTests(unittest.TestCase):
         missing, _ = dialogue.assess(options, {"甲": "猜测", "乙": "合适"}, lines, roles)
         self.assertIsNone(missing.reaction)
 
+    def test_multi_turn_needs_current_meaning_and_right_tone_even_when_grounded(self):
+        options = [r.Reaction("总算不用走回去了。", "happy"), r.Reaction("还好这趟没白赶。", "comfort")]
+        lines = ["要走回去吗？", "幸好赶上末班车了。"]
+        roles = ("outgoing", "incoming")
+        marks = {"甲据": "1", "甲承接": "接得上", "甲语气": "自然",
+                 "乙据": "2", "乙承接": "接得上", "乙语气": "自然"}
+        selected, _ = dialogue.assess(options, marks, lines, roles, exchange=True)
+        self.assertIs(selected.reaction, options[1])
+        self.assertTrue(dialogue.source_visible(selected.reference, lines[1:], roles[1:]))
+        marks.update({"甲承接": "只接旧话", "乙语气": "语气不合"})
+        result, reasons = dialogue.assess(options, marks, lines, roles, exchange=True)
+        self.assertIsNone(result.reaction)
+        self.assertEqual(reasons, ("离题", "语气不合"))
+        for field in ("甲承接", "乙语气", "乙据"):
+            partial = {k: v for k, v in marks.items() if k != field}
+            self.assertEqual(dialogue.assess(options, partial, lines, roles, exchange=True)[0].reason, "invalid")
+
     def test_a_rapid_exchange_requires_an_attributed_overlap_before_review(self):
         lines = ["小松鼠把松果运到哪儿了？", "坡顶上。"]
         roles = ("incoming", "outgoing")
@@ -384,13 +401,14 @@ class AsideReaderTests(unittest.TestCase):
         with (patch.object(self.model, "_start", return_value=self.server),
               patch.object(reader, "_owns_listener", return_value=True),
               patch.object(reader, "_http") as request):
-            request.side_effect = [self.packet(draft), self.packet({"甲": "离题"})]
+            request.side_effect = [self.packet(draft), self.packet({"甲据": "1", "甲承接": "只接旧话", "甲语气": "自然"})]
             fresh = [*self.paragraph, "后来它把松果丢下了。"]
             result = self.model.decide(self.paragraph, lambda: True, **kwargs,
                                        refresh=lambda: (fresh, ("incoming", "outgoing")))
             self.assertIsNone(result.reaction)
             body = json.loads(request.call_args.args[3])
             self.assertEqual(json.loads(body["messages"][1]["content"])["原文"][-1], [2, "用户", fresh[-1]])
+            self.assertEqual(set(body["response_format"]["schema"]["required"]), {"甲据", "甲承接", "甲语气"})
             request.reset_mock()
             request.side_effect = [self.packet(draft)]
             stale = self.model.decide(self.paragraph, lambda: True, **kwargs, refresh=lambda: None)

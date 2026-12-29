@@ -54,35 +54,53 @@ SINGLE_SCHEMA = {
 VERDICTS = ("合适", "离题", "语气不合", "生硬", "复述", "认错人", "多余追问", "猜测", "信息不足")
 
 
-def review_schema(count: int, size: int) -> dict:
+def review_schema(count: int, size: int, *, exchange: bool = False) -> dict:
     if count not in (1, 2) or not 1 <= size <= 6:
         raise ValueError("review size")
     properties = {}
     for key in ("甲", "乙")[:count]:
         properties[key + "据"] = {"type": "string", "enum": [str(i + 1) for i in range(size)] + ["无"]}
-        properties[key] = {"type": "string", "enum": list(VERDICTS)}
+        if exchange:
+            properties[key + "承接"] = {"type": "string", "enum":
+                                        ["接得上", "只接旧话", "认错人", "猜测", "复述", "信息不足"]}
+            properties[key + "语气"] = {"type": "string", "enum":
+                                        ["自然", "生硬", "语气不合", "多余追问", "信息不足"]}
+        else:
+            properties[key] = {"type": "string", "enum": list(VERDICTS)}
     return {"type": "object", "properties": properties, "required": list(properties),
             "additionalProperties": False}
 
 
 def assess(options: list[reactions.Reaction], result: object, lines: list[str],
-           speakers: tuple[str, ...]) -> tuple[Decision, tuple[str, ...]]:
+           speakers: tuple[str, ...], *, exchange: bool = False) -> tuple[Decision, tuple[str, ...]]:
     """Tie each verdict to a visible, attributed source. Only its digest leaves the worker."""
     if (not isinstance(result, dict) or len(lines) != len(speakers)
             or not 1 <= len(lines) <= 6 or len(options) not in (1, 2)):
         return Decision("invalid"), ()
-    specs = review_schema(len(options), len(lines))["properties"]
+    specs = review_schema(len(options), len(lines), exchange=exchange)["properties"]
     if set(result) != set(specs) or any(result[k] not in v["enum"] for k, v in specs.items()):
         return Decision("invalid"), ()
     verdict = {}
     for key in ("甲", "乙")[:len(options)]:
-        verdict[key] = result[key] if result[key + "据"] != "无" else "信息不足"
+        if result[key + "据"] == "无":
+            verdict[key] = "信息不足"
+        elif exchange:
+            fit, tone = result[key + "承接"], result[key + "语气"]
+            if fit == "接得上":
+                verdict[key] = "合适" if tone == "自然" else tone
+            else:
+                verdict[key] = "离题" if fit == "只接旧话" else fit
+        else:
+            verdict[key] = result[key]
     decision = reviewed(options, verdict)
     if decision.reaction:
-        key = next(k for k in verdict if verdict[k] == "合适")
+        # Prefer the more recent source only when both replies have already
+        # passed the checks. A short correction can refer to an earlier turn.
+        eligible = [k for k in verdict if verdict[k] == "合适"]
+        key = max(eligible, key=lambda k: int(result[k + "据"])) if exchange else eligible[0]
         index = int(result[key + "据"]) - 1
         reference = digest(anchor([lines[index]], (speakers[index],)))
-        decision = Decision("speak", decision.reaction, reference)
+        decision = Decision("speak", options[("甲", "乙").index(key)], reference)
     return decision, tuple(verdict.values())
 
 
