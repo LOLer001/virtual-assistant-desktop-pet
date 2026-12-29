@@ -889,7 +889,7 @@ class PetOverlay:
     def _draw_status(self) -> None:
         scanning = self.desktop is not None and self.desktop.scanning
         glance = self.desktop is not None and self.desktop.glancing
-        caption = _text("观察窗口" if scanning else "探头看看" if glance else self.status.caption, 14)
+        caption = _text("探头看看" if glance else "正在看" if scanning else self.status.caption, 14)
         self.canvas.itemconfigure(self.caption, text=caption)
         left, _, right, _ = self.canvas.bbox(self.caption)
         left -= 25
@@ -1471,11 +1471,17 @@ class _DesktopOverlay:
     """Bridge a single background observation job to Tk's UI thread."""
 
     glancing = False
+    _reading_badge = False
+    _lively = False
+    job: tuple[str, int, Future] | None = None
+    expires_at = 0.0
     glance_ends = 0.0
     pending_reaction: tuple[DesktopNudge, float] | None = None
     after_peek: tuple[float, Reaction] | None = None
     in_focus = False
     source_page = b""
+    keep_on_switch = False
+    _switch_seen = False
     _tick_failed = False
 
     def __init__(self, pet: PetOverlay, host: str) -> None:
@@ -1490,7 +1496,7 @@ class _DesktopOverlay:
         self.check_page_at = 0.0
         self.max_expiry = 0.0
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-desktop")
-        self.job: tuple[str, int, Future] | None = None
+        self.job = None
         self.intent: tuple[DesktopNudge, float] | None = None
         self.epoch = 0
         now = monotonic()
@@ -1552,13 +1558,26 @@ class _DesktopOverlay:
 
     @property
     def scanning(self) -> bool:
-        return self.job is not None and self.job[:2] == ("manual", self.epoch)
+        return self._reading_badge or (self.job is not None and self.job[:2] == ("manual", self.epoch))
+
+    def _sync_reading(self) -> None:
+        # Only a worker with real material to interpret may light the reading
+        # indicator. A timer tick, unchanged pixels or an idle job cannot do so.
+        active = (self.job is not None and self.job[:2] == ("observe", self.epoch)
+                  and self.controller.reading.is_set() and not self.glancing
+                  and self.enabled.get() and self.pet.status.activity != "focus")
+        if active != self._reading_badge:
+            self._reading_badge = active
+            self.pet._draw_status()
+            if active:
+                desktop_dialogue.event("reading")
 
     def _read_switches(self) -> None:
         settings = self.controller.settings()
         self.enabled.set(settings["enabled"])
         self.auto_launch.set(settings["auto_launch"])
         self.rate.set(settings["interaction_rate"])
+        self._lively = settings["interaction_rate"] == "lively"
         selected = self.controller.window_api(settings)
         self.window_api.set(selected)
         reader = self.controller.host_reader
@@ -1573,7 +1592,9 @@ class _DesktopOverlay:
     def status_line(self) -> str:
         if not self.enabled.get() or self.pet.status.activity == "focus":
             return "主动观察已暂停"
-        return f"互动 · {RHYTHM_NAMES[self.rate.get()]}"
+        mode = f"互动 · {RHYTHM_NAMES[self.rate.get()]}"
+        reason = self.controller.observation_status
+        return mode + " · " + reason if isinstance(reason, str) and reason else mode
 
     def _set_rate(self) -> None:
         self.cancel()
@@ -1621,6 +1642,7 @@ class _DesktopOverlay:
 
     def cancel(self) -> None:
         scanning = self.scanning
+        self._reading_badge = False
         self.epoch += 1
         self.controller.interrupt()
         self._clear_glance()
@@ -1714,8 +1736,10 @@ class _DesktopOverlay:
         if nudge.hosted and not self.controller.window_api():
             return False
         target = desktop_screensense.foreground_target()
-        return bool(target and page_id(target) == nudge.page and desktop_screensense.user_present()
-                    and not self.controller.ignored(target))
+        if not desktop_screensense.user_present() or (target and self.controller.ignored(target)):
+            return False
+        return bool(target and page_id(target) == nudge.page) or bool(
+            nudge.keep_on_switch and not nudge.app_id and self.controller.can_display_on(target))
 
     def _queue_reaction(self, nudge: DesktopNudge, now: float) -> None:
         # Reading in the worker may finish without a remark. Announce a peek
@@ -1744,8 +1768,9 @@ class _DesktopOverlay:
         if self._show_thought(reaction.text, mood=reaction.mood if sticker else "", reaction=reaction):
             if self.visible:
                 self.glancing = True
-                self.glance_ends = now + 4.5
+                self.glance_ends = max(self.expires_at, now + 4.5) if nudge.rate == "lively" else now + 4.5
                 self.pet._draw_status()
+                desktop_dialogue.event("shown_badge", int(nudge.rate == "lively"))
                 desktop_dialogue.event("peek", int(nudge.semantic))
                 if (nudge.remember_caption and nudge.text == reaction.text and not reaction.emote_only
                         and self.thought.winfo_viewable()):
@@ -1760,6 +1785,12 @@ class _DesktopOverlay:
             self.controller.presented(nudge)
             self.replies += 1
             self.source_page = nudge.page
+            self.keep_on_switch = nudge.keep_on_switch and not nudge.app_id
+            if self.keep_on_switch:
+                current = desktop_screensense.foreground_target()
+                if not current or page_id(current) != nudge.page:
+                    self._switch_seen = True
+                    desktop_dialogue.event("switched_before")
             self.check_page_at = now + 0.45
             self.next_idle_thought = now + uniform(260, 425)
             if not self.after_peek:
@@ -1786,9 +1817,14 @@ class _DesktopOverlay:
         if self.source_page and now >= self.check_page_at:
             self.check_page_at = now + 0.45
             current = desktop_screensense.foreground_target()
-            if not current or page_id(current) != self.source_page or self.pet.status.activity == "focus":
+            switched = not current or page_id(current) != self.source_page
+            if ((switched and (not self.keep_on_switch or not self.controller.can_display_on(current)))
+                    or self.pet.status.activity == "focus" or not desktop_screensense.user_present()):
                 self.cancel()
                 return
+            if switched and not self._switch_seen:
+                self._switch_seen = True
+                desktop_dialogue.event("switched_visible")
         if now >= self.expires_at:
             if self.source_page and now < self.max_expiry and _pointer_over(self.thought):
                 self.expires_at = now + 1
@@ -1806,6 +1842,7 @@ class _DesktopOverlay:
             return
         try:
             self._step(monotonic())
+            self._sync_reading()
             self._tick_failed = False
         except Exception as exc:
             # Never let an expired Tk handle or an observation failure stop the loop.
@@ -1892,7 +1929,7 @@ class _DesktopOverlay:
                 elif self.pet.status.activity == "focus":
                     self.next_idle_thought = now + 45
                 elif self.manual_at is None and now >= self.next_check:
-                    self.next_check = now + uniform(1.5, 2.5)
+                    self.next_check = now + (uniform(.8, 1.3) if self._lively else uniform(1.5, 2.5))
                     self._submit("observe", self.controller.observe)
                 elif self.manual_at is None and now >= self.next_notice:
                     self.next_notice = now + 1.5
@@ -1920,8 +1957,11 @@ class _DesktopOverlay:
             if target is None or not desktop_screensense.target_is_current(target):
                 result = None
         elif kind == "observe":
-            self.next_check = max(self.next_check, now + 1.45)
-            if result is not None and result.source_window and not desktop_screensense.window_is_current(result.source_window):
+            self.next_check = max(self.next_check, now + (.7 if self._lively else 1.45))
+            if (result is not None and result.source_window
+                    and not desktop_screensense.window_is_current(result.source_window)
+                    and not (getattr(result, "keep_on_switch", False) is True
+                             and isinstance(result.reaction, Reaction) and not result.app_id)):
                 result = None
         if kind == "catalog":
             self._populate_manager(result)
@@ -2062,6 +2102,7 @@ class _DesktopOverlay:
 
     def _hide_thought(self) -> None:
         self.source_page = b""
+        self.keep_on_switch = self._switch_seen = False
         if self.thought is not None:
             old, self.thought = self.thought, None
             old.destroy()

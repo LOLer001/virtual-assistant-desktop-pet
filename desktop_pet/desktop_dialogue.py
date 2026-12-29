@@ -119,7 +119,10 @@ _EVENTS = frozenset({"sample", "changed", "no_material", "dedup", "protected", "
                      "invalid", "unsafe", "quiet", "unavailable", "unsupported", "copied", "repeat",
                      "peek", "cancelled", "displayed", "stale", "hidden", "no_frame", "timeout",
                      "generic", "speak", "remembered", "unverified", "mismatch", "scene", "basis", "visual",
-                     "api", "api_check", "api_error", "api_ready", "api_blocked", "api_displayed", "api_stale"})
+                     "api", "api_check", "api_error", "api_ready", "api_blocked", "api_displayed", "api_stale",
+                     "reading", "return_visit", "same_screen", "cooldown", "screen_idle", "read_failed",
+                     "read_started", "checked_rows", "shown_badge", "declined", "single_pass",
+                     "switched_before", "switched_visible"})
 
 
 def event(reason: str, *counts: int) -> None:
@@ -416,6 +419,44 @@ def current_text(window, *, messages: bool) -> list[str]:
     focus = max(range(len(lines)), key=lambda i: (bool(_CONCRETE.search(lines[i])), min(52, len(lines[i])), i))
     start = max(0, min(focus - 2, len(lines) - 5))
     return lines[start:start + 5]
+
+
+def another_detail(lines: list[str], covered: tuple[bytes, ...]) -> list[str]:
+    """Select a different complete fact from this read, without replaying a previous reply."""
+    if not covered or not all(source_visible(ref, lines) for ref in covered):
+        return []
+    originals = [_NONSEMANTIC.sub("", line) for line in lines if fingerprint(line) in covered]
+    choices = []
+    for line in lines:
+        compact = _NONSEMANTIC.sub("", line)
+        if (len(compact) < 7 or fingerprint(line) in covered or protected(line)
+                or only_controls(line) or _CHROME.search(line)
+                or re.match(r"^(?:所以|因为|然而|可是|但是|而且|结果|于是|不过|因此|还有|也就|不然|却|它|这个|那就)", line)):
+            continue
+        if any(compact in item or item in compact or
+               SequenceMatcher(None, compact, item, autojunk=False).ratio() > .60 for item in originals):
+            continue
+        if _CONCRETE.search(line) or (len(compact) >= 10 and re.search(r"[。？！？!?]$", line)):
+            choices.append(line)
+    return choices[-1:]
+
+
+def quick_choice(result: object, lines: list[str], *, private: bool) -> Decision:
+    """Check a ranked pair from a single request. Do not substitute an unreviewed alternative."""
+    if (not isinstance(result, dict) or set(result) != {"事件", "甲", "乙", "选择", "心情", "依据", "贴切", "表达"}
+            or any(not isinstance(value, str) for value in result.values())):
+        return Decision("invalid")
+    chosen = result["选择"]
+    if chosen == "无":
+        return Decision("quiet")
+    if chosen not in {"甲", "乙"}:
+        return Decision("invalid")
+    candidate = {"scene": result["事件"], "caption": result[chosen], "mood": result["心情"]}
+    verdict = {k: result[k] for k in ("事件", "依据", "贴切", "表达")}
+    indices = re.fullmatch(r"\s*([1-5])\s*(?:[+,，、和]\s*([1-5]))?\s*", verdict["依据"])
+    if indices:
+        verdict["依据"] = "+".join(sorted(x for x in indices.groups() if x))
+    return observation(candidate, lines, private=private, assessment=verdict, direct=True)
 
 
 def current_support(lines: list[str], reference: bytes, support: tuple[bytes, ...]) -> bool:

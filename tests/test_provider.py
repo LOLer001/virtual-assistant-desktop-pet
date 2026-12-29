@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from desktop_pet import settings
-from desktop_pet.provider import Model, ProviderError
+from desktop_pet.provider import Model, ProviderError, TransientProviderError
 
 
 class WindowProviderTests(unittest.TestCase):
@@ -52,6 +52,20 @@ class DeepSeekJSONTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "synthetic-value"}):
             self.model = Model("deepseekharness")
+
+    def test_transport_failure_can_be_distinguished_from_bad_credentials(self):
+        from urllib.error import HTTPError
+        with patch("desktop_pet.provider.build_opener") as patched:
+            send = patched.return_value.open
+            send.side_effect = TimeoutError("private details")
+            with self.assertRaises(TransientProviderError) as slow:
+                self.model._request("{}", [])
+            self.assertNotIn("private details", str(slow.exception))
+            send.side_effect = HTTPError("local", 401, "rejected", {}, None)
+            with self.assertRaises(ProviderError) as denied:
+                self.model._request("{}", [])
+            self.assertNotIsInstance(denied.exception, TransientProviderError)
+            self.assertEqual(send.call_count, 2)
 
     def test_plain_text_history_is_preserved_without_an_assistant_prefix(self):
         history = [

@@ -214,6 +214,32 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual((cue.total, cue.value), (3, 1))
         self.assertNotIn("×", sample.text)
 
+    def test_second_look_is_single_use_and_released_when_attention_moves(self):
+        timer = Attention()
+        page = page_id(self.a)
+        timer.ready(self.a, 1, "lively")
+        evidence = (digest("a complete sentence"),)
+        note = Impression(b"scene", b"view", frozenset(), None, followable=True, used_facts=evidence)
+        timer.delivered(page, note, "第一次的感想", "lively", 8)
+        self.assertFalse(timer.take_second_look(page, b"scene", 24))
+        self.assertFalse(timer.take_second_look(page, b"different", 105))
+        self.assertEqual(timer.take_second_look(page, b"scene", 105), evidence)
+        self.assertEqual(timer.take_second_look(page, b"scene", 106), ())
+        timer.delivered(page, note, "新的一页", "lively", 110)
+        timer.ready(self.b, 111, "lively")
+        self.assertFalse(timer.followup_due(page, 202))
+        self.assertNotIn("a complete sentence", repr(vars(timer)))
+
+    def test_lively_retry_is_bounded_and_never_speeds_up_a_privacy_refusal(self):
+        timer = Attention()
+        timer.ready(self.a, 1, "lively")
+        self.assertEqual(timer.retry_delay(b"a", 5, "unsafe"), 95)
+        self.assertEqual(timer.retry_delay(b"a", 5, "quiet"), 95)
+        self.assertLessEqual(timer.retry_delay(b"a", 15, "invalid"), 18)
+        self.assertGreaterEqual(timer.retry_delay(b"a", 35, "invalid"), 90)
+        timer.ready(self.a, 36, "natural")
+        self.assertEqual(timer.retry_delay(b"a", 40, "invalid"), 30)
+
     def test_second_pass_cannot_change_a_different_row_or_issue_a_command(self):
         raw = (sense.VisualLine("一行未标记文字", .1, .3, .22, .04),
                sense.VisualLine("[ ] 项目记录", .1, .46, .22, .04))

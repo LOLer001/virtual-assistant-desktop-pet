@@ -30,6 +30,56 @@ class ScreenSenseTests(unittest.TestCase):
         self.addCleanup(self.cache.stop)
         self.addCleanup(self.platform.stop)
 
+    def test_shell_and_focus_gap_need_an_unlocked_interactive_desktop(self):
+        with (patch.object(screensense, "_on_user_desktop", return_value=True) as unlocked,
+              patch.object(screensense, "win32gui", create=True) as gui):
+            gui.GetForegroundWindow.return_value = 0
+            self.assertTrue(screensense.on_switch_surface())
+            gui.GetForegroundWindow.return_value = 123
+            for label in ("Shell_TrayWnd", "WorkerW", "Progman", "MultitaskingViewFrame"):
+                gui.GetClassName.return_value = label
+                self.assertTrue(screensense.on_switch_surface())
+            gui.GetClassName.return_value = "credential-entry"
+            self.assertFalse(screensense.on_switch_surface())
+            unlocked.return_value = False
+            gui.GetForegroundWindow.return_value = 0
+            self.assertFalse(screensense.on_switch_surface())
+
+    def test_ocr_pipe_reuses_one_helper_and_resets_after_invalid_output(self):
+        reader = screensense._OcrPipe()
+        self.addCleanup(reader.close)
+        first, second = Mock(), Mock()
+        first.poll.return_value = second.poll.return_value = None
+        first.stdout.readline.side_effect = [b"[]\n", b"[{}]\n", b"!\n"]
+        second.stdout.readline.return_value = b"[]\n"
+        with patch.object(reader, "_start", side_effect=[first, second]) as start:
+            self.assertEqual(reader.read(b"image-a"), "[]")
+            self.assertEqual(reader.read(b"image-b"), "[{}]")
+            self.assertEqual(start.call_count, 1)
+            self.assertNotEqual(first.stdin.write.call_args_list[0], first.stdin.write.call_args_list[1])
+            self.assertIsNone(reader.read(b"unreadable"))
+            self.assertIsNone(reader.process)
+            first.kill.assert_called_once()
+            self.assertEqual(reader.read(b"fresh"), "[]")
+            self.assertEqual(start.call_count, 2)
+            self.assertNotIn("fresh", repr(vars(reader)))
+            reader.close()
+            self.assertIsNone(reader.expiry)
+            second.kill.assert_called_once()
+
+    def test_ocr_pipe_rejects_a_truncated_response_and_no_input(self):
+        reader = screensense._OcrPipe()
+        self.addCleanup(reader.close)
+        process = Mock()
+        process.poll.return_value = None
+        process.stdout.readline.return_value = b"["
+        with patch.object(reader, "_start", return_value=process) as start:
+            self.assertIsNone(reader.read(b""))
+            start.assert_not_called()
+            self.assertIsNone(reader.read(b"standalone"))
+            self.assertIsNone(reader.process)
+            process.kill.assert_called_once()
+
     def test_canvas_preview_excludes_top_and_side_controls_and_is_bounded(self):
         import io
         frame = Image.new("RGB", (1400, 840), "red")
@@ -38,6 +88,35 @@ class ScreenSenseTests(unittest.TestCase):
             self.assertLessEqual(cropped.width, 656)
             self.assertLessEqual(cropped.height, 512)
             self.assertLess(cropped.getextrema()[0][1], 10)
+
+    def test_motion_outside_text_does_not_invalidate_the_fact_but_a_changed_result_does(self):
+        image = Image.new("RGB", (320, 240), "white")
+        draw = ImageDraw.Draw(image)
+        draw.text((40, 45), "first line", fill="black")
+        draw.text((40, 130), "still running", fill="black")
+        rows = (screensense.VisualLine("第一处", .12, .18, .2, .05),
+                screensense.VisualLine("第二处", .12, .54, .2, .05))
+        bands = tuple(r.strip for r in screensense._seal_rows(image, rows))
+        self.assertTrue(screensense._same_bands(image, bands))
+        self.assertFalse(screensense._same_bands(image, ()))
+        self.assertNotIn("第一处", repr(bands))
+        changed = image.copy()
+        ImageDraw.Draw(changed).rectangle((10, 210, 319, 228), fill="red")
+        self.assertTrue(screensense._same_bands(changed, bands))
+        self.assertFalse(screensense._same_bands(changed.resize((240, 180)), bands))
+        ImageDraw.Draw(changed).text((230, 130), "cancelled", fill="black")
+        self.assertTrue(screensense._same_bands(changed, bands[:1]))
+        self.assertFalse(screensense._same_bands(changed, bands))
+
+    def test_band_match_still_requires_the_same_active_client(self):
+        image = _frame("sample")
+        band = screensense._seal_rows(image, _lines("公开段落"))[0].strip
+        with (patch.object(screensense, "foreground_target", return_value=self.target) as active,
+              patch.object(screensense, "_capture_visible_client", return_value=image)):
+            self.assertIsNotNone(screensense.matching_frame(self.target, b"Vdifferent", bands=(band,)))
+            self.assertIsNone(screensense.matching_frame(self.target, b"Vdifferent"))
+            active.side_effect = [self.target, None]
+            self.assertIsNone(screensense.matching_frame(self.target, b"Vdifferent", bands=(band,)))
 
     def test_messages_do_not_request_an_edit_position(self):
         target = screensense.WindowTarget(12, 18, "weixin.exe", "微信")

@@ -18,6 +18,10 @@ class ProviderError(RuntimeError):
     """Model request failed. Safe to log without logging request contents."""
 
 
+class TransientProviderError(ProviderError):
+    """The transport failed. Do not replay the previous input."""
+
+
 class _BlankJSON(ProviderError):
     """DeepSeek returned whitespace for a completed JSON-mode request."""
 
@@ -115,7 +119,7 @@ class Model:
         if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", model):
             raise ProviderError("未找到可用的桌宠模型")
         client = cls(host, model, effort=effort, credential=key)
-        client._timeout = 6 if host == "deepseekharness" else 10
+        client._timeout = 9 if host == "deepseekharness" else 10
         client._output_limit = 280 if effort in {"off", None} and host == "deepseekharness" else 2304
         return client
 
@@ -240,8 +244,12 @@ class Model:
                     rejected = _effort_rejection(error, self.effort)
                     if rejected:
                         raise rejected from None
+            if error.code in {408, 502, 503, 504}:
+                raise TransientProviderError("模型服务暂时繁忙") from None
             raise ProviderError(f"模型请求失败 (HTTP {error.code})") from None
-        except (URLError, OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+        except (URLError, OSError, HTTPException):
+            raise TransientProviderError("模型连接暂时不可用") from None
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
             raise ProviderError("模型暂未返回可用回复") from None
         if not isinstance(decoded, dict):
             raise ProviderError("模型回复格式不正确")

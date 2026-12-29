@@ -25,7 +25,7 @@ class Rhythm:
 RHYTHMS = {
     "quiet": Rhythm((12, 21), (32, 52), (220, 350), (130, 210), 65, 0.35),
     "natural": Rhythm((5, 10), (15, 26), (80, 145), (43, 76), 20, 0.68),
-    "lively": Rhythm((2.3, 3.8), (5, 8), (28, 36), (13, 21), 10, 0.90),
+    "lively": Rhythm((1.5, 2.5), (3.5, 5.5), (19, 24), (10, 14), 10, 0.90),
 }
 RHYTHM_NAMES = {"quiet": "安静", "natural": "自然", "lively": "活泼"}
 
@@ -57,6 +57,7 @@ class Impression:
     words: frozenset[bytes]
     event: tuple[bytes, str, int] | None
     followable: bool = False
+    used_facts: tuple[bytes, ...] = ()
 
 
 class Attention:
@@ -77,9 +78,13 @@ class Attention:
         self._paragraphs: deque[tuple[bytes, frozenset[bytes], float]] = deque(maxlen=6)
         self._rate = "natural"
         self._second: tuple[bytes, bytes, float, float] | None = None
+        self._covered: tuple[bytes, ...] = ()
+        self._last_check: tuple[bytes, float] | None = None
 
     def reset_window(self) -> None:
         self._page, self._due = b"", 0.0
+        self._second = self._last_check = None
+        self._covered = ()
 
     def ready(self, target: WindowTarget, now: float, rate: str) -> bool:
         page = page_id(target)
@@ -91,6 +96,7 @@ class Attention:
             self.reset_window()
         # Gaps include sleep, menus, focus mode, and long captures. Dwell again.
         if page != self._page or now - self._last_poll > 35:
+            self.reset_window()
             self._page = page
             self._due = now + uniform(*pace.dwell)
         self._last_poll = now
@@ -166,10 +172,30 @@ class Attention:
         return (page == origin and earliest <= now < latest and
                 (scene is None or subject == scene) and self.can_speak(page, now))
 
-    def delivered(self, page: bytes, note: Impression, line: str, rate: str, now: float) -> None:
+    def take_second_look(self, page: bytes, scene: bytes, now: float) -> tuple[bytes, ...]:
+        """One fresh read of unused facts on an uninterrupted page. No text is replayed."""
+        if not self.followup_due(page, now, scene):
+            return ()
+        covered, self._covered = self._covered, ()
         self._second = None
+        return covered
+
+    def retry_delay(self, key: bytes, now: float, reason: str) -> float:
+        """Do not let a malformed first answer silence a lively window for minutes."""
+        usual = 95 if reason in {"quiet", "unsafe"} else 30
+        if self._rate != "lively" or reason in {"unsafe", "quiet", "copied"}:
+            return usual
+        if self._last_check and self._last_check[0] == key and now < self._last_check[1]:
+            return 95
+        self._last_check = key, now + 120
+        return uniform(12, 18)
+
+    def delivered(self, page: bytes, note: Impression, line: str, rate: str, now: float) -> None:
+        self._second = self._last_check = None
+        self._covered = ()
         if rate == "lively" and note.followable:
             self._second = (page, note.scene, now + uniform(65, 88), now + 160)
+            self._covered = note.used_facts
         self.remember(b"line/" + digest(line), now, 360 if rate == "lively" else 1200)
         self.remember(b"topic/" + note.scene, now, 900 if note.event else 1500)
         if note.stamp:

@@ -160,6 +160,52 @@ class LivelyControllerTests(unittest.TestCase):
         self.controller.reader.decide.assert_not_called()
         self.launch.assert_not_called()
 
+    def test_switch_during_generation_keeps_only_the_original_visible_material(self):
+        self.options["window_model_hosts"] = ["deepseekharness"]
+        self.target = original = sense.WindowTarget(45, 17, "weixin.exe", "微信")
+        self.source = original_text = "刚把伞收起来又开始下雨。"
+        self.controller.host_reader = Mock()
+        def write(lines, allowed, **_):
+            self.assertEqual(lines, [original_text])
+            self.target = sense.WindowTarget(23, 98, "notepad.exe", "新文档")
+            self.source = "这段从来没交给模型。"
+            self.assertTrue(allowed())
+            return desk.dialogue.Decision("speak", reactions.Reaction("伞一休息，雨就上班了。", "amused"),
+                                          desk.dialogue.fingerprint(original_text))
+        self.controller.host_reader.decide.side_effect = write
+        self.read(0)
+        nudge = self.read(8)
+        self.assertTrue(nudge.keep_on_switch)
+        self.assertTrue(nudge.hosted)
+        self.assertEqual(nudge.page, page_id(original))
+        self.assertNotIn(original_text, repr(nudge))
+        with patch.object(sense, "observe_window") as read:
+            self.assertTrue(self.controller.confirm(nudge))
+            read.assert_not_called()
+        self.target = sense.WindowTarget(8, 9, "editor.exe", "输入验证码")
+        self.assertFalse(self.controller.confirm(nudge))
+        self.target = None
+        with patch.object(sense, "on_switch_surface", return_value=False):
+            self.assertFalse(self.controller.confirm(nudge))
+        with patch.object(sense, "on_switch_surface", return_value=True):
+            self.assertTrue(self.controller.confirm(nudge))
+        self.controller.host_reader.decide.assert_called_once()
+        self.launch.assert_not_called()
+
+    def test_switch_permission_expires_and_cannot_outlive_cancel_or_sensitive_target(self):
+        old = self.target
+        allowed = self.controller._finishing(old, lambda: False)
+        self.target = sense.WindowTarget(9, 10, "browser.exe", "普通页面")
+        self.assertTrue(allowed())
+        self.target = sense.WindowTarget(9, 10, "browser.exe", "输入密码")
+        self.assertFalse(allowed())
+        self.target = sense.WindowTarget(9, 10, "browser.exe", "普通页面")
+        self.controller.interrupt()
+        self.assertFalse(allowed())
+        allowed = self.controller._finishing(old, lambda: False)
+        self.now += 16
+        self.assertFalse(allowed())
+
     def test_cloud_priority_covers_both_control_states_and_free_text(self):
         self.options["window_model_hosts"] = ["deepseekharness"]
         self.target = sense.WindowTarget(42, 55, "editor.exe", "导出窗口")
@@ -197,6 +243,52 @@ class LivelyControllerTests(unittest.TestCase):
         self.assertEqual(returned, [])
         self.launch.assert_not_called()
 
+    def test_static_page_gets_one_new_visible_detail_in_lively_mode(self):
+        self.options["window_model_hosts"] = ["deepseekharness"]
+        self.target = sense.WindowTarget(46, 19, "weixin.exe", "微信")
+        original = "窗外的松鼠刚把坚果藏在树下。"
+        other = "小鸟正在屋檐下面躲雨。"
+        self.source = original + "\n" + other
+        self.controller.host_reader = Mock()
+        self.controller.host_reader.decide.side_effect = [
+            desk.dialogue.Decision("speak", reactions.Reaction("这棵树还兼职保管箱啊。", "amused"),
+                                   desk.dialogue.fingerprint(original)),
+            desk.dialogue.Decision("speak", reactions.Reaction("屋檐今天成了鸟儿的候车亭。", "amused"),
+                                   desk.dialogue.fingerprint(other))]
+        with patch("desktop_pet.desktop_attention.uniform", side_effect=lambda a, b: a):
+            self.read(0)
+            first = self.read(6)
+            self.assertTrue(first.impression.followable)
+            self.controller.presented(first)
+            for _ in range(6):
+                self.assertIsNone(self.read(10))
+            second = self.read(8)
+            self.assertIsNotNone(second)
+            self.assertFalse(second.impression.followable)
+            self.assertTrue(self.controller.confirm(second))
+            self.controller.presented(second)
+            for _ in range(14):
+                self.assertIsNone(self.read(10))
+        calls = self.controller.host_reader.decide.call_args_list
+        self.assertEqual([c.args[0] for c in calls], [[original, other], [other]])
+        self.assertNotIn(original, repr(vars(self.controller._attention)))
+        self.launch.assert_not_called()
+
+    def test_single_static_fact_cannot_generate_periodic_replies(self):
+        self.options["window_model_hosts"] = ["deepseekharness"]
+        self.source = "今天修复了窗口的显示问题。"
+        self.controller.host_reader = Mock()
+        self.controller.host_reader.decide.return_value = desk.dialogue.Decision(
+            "speak", reactions.Reaction("终于不用跟边框捉迷藏了。", "amused"),
+            desk.dialogue.fingerprint(self.source))
+        self.read(0)
+        first = self.read(6)
+        self.assertFalse(first.impression.followable)
+        self.controller.presented(first)
+        for _ in range(10):
+            self.assertIsNone(self.read(15))
+        self.controller.host_reader.decide.assert_called_once()
+
     def test_offline_new_content_same_scene_can_get_a_different_line_after_pause(self):
         self.controller.reader_path = self.controller.reader_path.with_name("absent")
         self.source = "我打算修改按钮图标的布局和对齐。"
@@ -205,9 +297,9 @@ class LivelyControllerTests(unittest.TestCase):
         self.controller.presented(first)
         self.stamp = b"two"
         self.source = "文字的间距太宽了，调一下字号和边距。"
-        self.assertIsNone(self.read(15))
-        self.assertIsNone(self.read(12))
-        reply = self.read(20)
+        self.assertIsNone(self.read(11))
+        self.assertIsNone(self.read(6))
+        reply = self.read(8)
         self.assertIsNotNone(reply)
         self.assertNotEqual(reply.text, first.text)
         self.assertIsNone(reply.app_id)
@@ -513,9 +605,54 @@ class GlanceTests(unittest.TestCase):
         ui._guard_thought(105.9)
         self.assertTrue(ui.glancing)
         ui._guard_thought(106.1)
+        self.assertTrue(ui.glancing)
+        self.assertTrue(ui.visible)
+        ui._guard_thought(114.9)
+        self.assertTrue(ui.glancing)
+        with patch("desktop_pet.overlay._pointer_over", return_value=False):
+            ui._guard_thought(115)
+        self.assertFalse(ui.glancing)
+        self.assertFalse(ui.visible)
+        ui.controller.presented.assert_called_once()
+
+    def test_reading_status_needs_a_real_worker_and_clears_on_cancel(self):
+        ui = self.ui
+        ui.job = ("observe", ui.epoch, Future())
+        ui.controller.reading.is_set.return_value = False
+        ui._sync_reading()
+        self.assertFalse(ui.scanning)
+        ui.controller.reading.is_set.return_value = True
+        ui._sync_reading()
+        self.assertTrue(ui.scanning)
+        self.assertFalse(ui.glancing)
+        ui.pet._draw_status.assert_called_once()
+        ui._sync_reading()
+        ui.pet._draw_status.assert_called_once()
+        ui.cancel()
+        self.assertFalse(ui.scanning)
+        ui.controller.presented.assert_not_called()
+
+    def test_waiting_state_is_visible_without_making_up_a_peek(self):
+        ui = self.ui
+        ui.controller.observation_status = "等待操作"
+        self.assertEqual(ui.status_line(), "互动 · 活泼 · 等待操作")
+        self.assertFalse(ui.glancing)
+        ui.controller.observation_status = "等新内容"
+        self.assertIn("等新内容", ui.status_line())
+        ui._show_thought.assert_not_called()
+
+    def test_natural_still_uses_the_short_badge(self):
+        ui = self.ui
+        ui.expires_at = 120
+        def draw(*a, **kw):
+            ui.thought = Mock()
+            return True
+        ui._show_thought.side_effect = draw
+        ui._show_reaction(replace(self.nudge, rate="natural"), 100)
+        self.assertTrue(ui.glancing)
+        ui._guard_thought(105)
         self.assertFalse(ui.glancing)
         self.assertTrue(ui.visible)
-        ui.controller.presented.assert_called_once()
 
     def test_switch_after_old_peek_deadline_still_cancels_the_new_longer_peek(self):
         self.deliver(self.nudge)
@@ -550,6 +687,63 @@ class GlanceTests(unittest.TestCase):
         self.assertFalse(self.ui.glancing)
         self.assertIsNone(self.ui.pending_reaction)
         self.ui._show_thought.assert_not_called()
+
+    def test_finished_comment_survives_switch_at_publish_and_on_screen(self):
+        ui = self.ui
+        ui.controller.can_display_on.return_value = True
+        def mapped(*args, **kwargs):
+            ui.thought = Mock()
+            ui.expires_at = ui.max_expiry = 113
+            return True
+        ui._show_thought.side_effect = mapped
+        item = replace(self.nudge, keep_on_switch=True)
+        self.target = sense.WindowTarget(24, 25, "notepad.exe", "打开的笔记")
+        with patch.object(sense, "window_is_current", return_value=False):
+            self.deliver(item)
+        self.assertIsNotNone(ui.pending_reaction)
+        self.target = sense.WindowTarget(26, 27, "reader.exe", "新页面")
+        ui._step(100.3)
+        self.assertTrue(ui.visible)
+        self.assertTrue(ui.glancing)
+        self.target = sense.WindowTarget(28, 30, "viewer.exe", "别的窗口")
+        ui._guard_thought(102)
+        self.assertTrue(ui.visible)
+        self.assertEqual(ui.replies, 1)
+        ui.controller.presented.assert_called_once_with(item)
+        ui.controller.can_display_on.return_value = False
+        ui._guard_thought(103)
+        self.assertFalse(ui.visible)
+        self.assertFalse(ui.glancing)
+
+    def test_switch_gap_is_a_display_surface_only_until_the_next_window(self):
+        ui = self.ui
+        item = replace(self.nudge, keep_on_switch=True)
+        ui.controller.can_display_on.return_value = True
+        self.target = None
+        self.assertTrue(ui._can_present(item, 100))
+        ui.source_page = item.page
+        ui.keep_on_switch = True
+        ui.check_page_at = 0
+        ui.thought = Mock()
+        ui.expires_at = 112
+        ui.cancel = Mock()
+        ui._guard_thought(101)
+        ui.cancel.assert_not_called()
+        self.target = sense.WindowTarget(32, 109, "reader.exe", "另一个窗口")
+        ui._guard_thought(102)
+        ui.cancel.assert_not_called()
+        ui.controller.can_display_on.return_value = False
+        ui._guard_thought(103)
+        ui.cancel.assert_called_once()
+        ui.controller.observe.assert_not_called()
+
+    def test_app_actions_and_disabled_windows_never_travel_with_a_comment(self):
+        ui = self.ui
+        self.target = sense.WindowTarget(33, 42, "work.exe", "另一个页面")
+        ui.controller.can_display_on.return_value = True
+        self.assertFalse(ui._can_present(replace(self.nudge, keep_on_switch=True, app_id="calculator"), 100))
+        ui.enabled.get.return_value = False
+        self.assertFalse(ui._can_present(replace(self.nudge, keep_on_switch=True), 100))
 
     def test_lively_stage_fails_closed_on_expiry_or_hidden_window(self):
         self.ui._queue_reaction(self.nudge, 107)

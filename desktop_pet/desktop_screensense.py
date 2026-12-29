@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import io
 import json
@@ -18,6 +19,8 @@ from pathlib import Path
 from statistics import median
 
 from PIL import Image, ImageChops, ImageOps
+
+from .settings import SECRET_KEYS
 
 if sys.platform == "win32":
     import ctypes
@@ -70,6 +73,15 @@ _LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
+class Strip:
+    """Transient proof of a full-width band. No image or text leaves the read."""
+    size: tuple[int, int]
+    top: int
+    bottom: int
+    token: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class VisualLine:
     """An OCR fragment and its normalized position within the visible client."""
 
@@ -79,6 +91,7 @@ class VisualLine:
     width: float
     height: float
     lane: str = ""
+    strip: Strip | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +225,22 @@ def _active_target() -> WindowTarget | None:
         return target if win32gui.GetForegroundWindow() == window else None
     except (OSError, pywintypes.error):
         return None
+
+
+def on_switch_surface() -> bool:
+    """Allow an existing bubble on the shell without ever treating it as a readable app."""
+    if sys.platform != "win32" or not _on_user_desktop():
+        return False
+    try:
+        handle = win32gui.GetForegroundWindow()
+        if not handle:  # a brief foreground gap during Alt+Tab
+            return True
+        if win32gui.GetClassName(handle) not in {
+                "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "MultitaskingViewFrame"}:
+            return False
+        return handle == win32gui.GetForegroundWindow()
+    except (OSError, pywintypes.error):
+        return False
 
 
 def foreground_target() -> WindowTarget | None:
@@ -400,32 +429,40 @@ function Read-Result($Operation, [Type]$ResultType) {
     $task = $asTask.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
     $task.GetAwaiter().GetResult()
 }
-$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd())
-$stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
-$writer = [Windows.Storage.Streams.DataWriter]::new($stream)
-try {
-    $writer.WriteBytes($bytes)
-    $null = Read-Result ($writer.StoreAsync()) ([uint32])
-    $null = $writer.DetachStream()
-    $stream.Seek(0)
-    $decoder = Read-Result ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $bitmap = Read-Result ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) { exit 2 }
+function Read-OcrFrame([string]$EncodedFrame) {
+    $bytes = [Convert]::FromBase64String($EncodedFrame)
+    $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
+    $writer = [Windows.Storage.Streams.DataWriter]::new($stream)
     try {
-        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-        if ($null -eq $engine) { exit 2 }
-        $result = Read-Result ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-        $lines = @(foreach ($line in ($result.Lines | Select-Object -First 180)) {
-            $words = @(foreach ($word in ($line.Words | Select-Object -First 80)) {
-                $rect = $word.BoundingRect
-                [pscustomobject]@{ text = $word.Text; x = $rect.X; y = $rect.Y; w = $rect.Width; h = $rect.Height }
+        $writer.WriteBytes($bytes)
+        $null = Read-Result ($writer.StoreAsync()) ([uint32])
+        $null = $writer.DetachStream()
+        $stream.Seek(0)
+        $decoder = Read-Result ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bitmap = Read-Result ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        try {
+            $result = Read-Result ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+            $lines = @(foreach ($line in ($result.Lines | Select-Object -First 180)) {
+                $words = @(foreach ($word in ($line.Words | Select-Object -First 80)) {
+                    $rect = $word.BoundingRect
+                    [pscustomobject]@{ text = $word.Text; x = $rect.X; y = $rect.Y; w = $rect.Width; h = $rect.Height }
+                })
+                [pscustomobject]@{ words = $words }
             })
-            [pscustomobject]@{ words = $words }
-        })
-        [Console]::WriteLine((ConvertTo-Json -InputObject $lines -Depth 4 -Compress))
-    } finally { $bitmap.Dispose() }
-} finally {
-    $writer.Dispose()
-    $stream.Dispose()
+            [Console]::WriteLine((ConvertTo-Json -InputObject $lines -Depth 4 -Compress))
+        } finally { $bitmap.Dispose() }
+    } finally {
+        $writer.Dispose()
+        $stream.Dispose()
+        [Array]::Clear($bytes, 0, $bytes.Length)
+    }
+}
+while ($null -ne ($encoded = [Console]::In.ReadLine())) {
+    try { Read-OcrFrame $encoded }
+    catch { [Console]::WriteLine('!') }
+    finally { $encoded = $null; $Error.Clear() }
 }
 """
 
@@ -602,10 +639,95 @@ def _ocr_lines(payload: str, frame: Image.Image, *, chat: bool) -> tuple[VisualL
     return tuple(lines)
 
 
+class _OcrPipe:
+    """Serialize WinRT recognition on a private pipe; release the helper when unused."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.process = None
+        self.expiry = None
+
+    def _start(self):
+        path = Path(win32api.GetSystemDirectory()) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        command = base64.b64encode(_OCR_SCRIPT.encode("utf-16-le")).decode("ascii")
+        return subprocess.Popen([str(path), "-NoLogo", "-NoProfile", "-NonInteractive",
+                                 "-EncodedCommand", command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                                close_fds=True, env={key: val for key, val in os.environ.items()
+                                                   if key.upper() not in SECRET_KEYS})
+
+    def _stop(self) -> None:
+        if self.expiry is not None:
+            self.expiry.cancel()
+            self.expiry = None
+        process, self.process = self.process, None
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                for stream in (process.stdin, process.stdout):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def close(self) -> None:
+        with self.lock:
+            self._stop()
+
+    def _expire(self):
+        with self.lock:
+            if self.expiry is threading.current_thread():
+                self._stop()
+
+    def read(self, png: bytes, timeout: float = 8) -> str | None:
+        if not png or len(png) > 32 * 1024 * 1024:
+            return None
+        with self.lock:
+            if self.expiry:
+                self.expiry.cancel()
+                self.expiry = None
+            try:
+                if self.process is None or self.process.poll() is not None:
+                    self._stop()
+                    self.process = self._start()
+            except (OSError, ValueError, AttributeError):
+                return None
+            process = self.process
+            answer = []
+
+            def exchange():
+                try:
+                    process.stdin.write(base64.b64encode(png) + b"\n")
+                    process.stdin.flush()
+                    answer.append(process.stdout.readline(256_002))
+                except (OSError, ValueError):
+                    pass
+
+            worker = threading.Thread(target=exchange, name="pet-ocr-pipe", daemon=True)
+            worker.start()
+            worker.join(timeout)
+            if (worker.is_alive() or not answer or not answer[0].endswith(b"\n")
+                    or len(answer[0]) > 256_000 or answer[0].strip() == b"!"):
+                self._stop()
+                return None
+            self.expiry = threading.Timer(45, self._expire)
+            self.expiry.daemon = True
+            self.expiry.start()
+            return answer[0].decode("utf-8-sig", errors="replace").strip()
+
+
+_OCR_PIPE = _OcrPipe()
+atexit.register(_OCR_PIPE.close)
+
+
 def _recognize_visual(frame: Image.Image, *, chat: bool = False) -> tuple[VisualLine, ...]:
     with io.BytesIO() as buffer:
         frame.save(buffer, format="PNG")
-        payload = _powershell_output(_OCR_SCRIPT, base64.b64encode(buffer.getvalue()), timeout=8)
+        payload = _OCR_PIPE.read(buffer.getvalue())
     return _ocr_lines(payload, frame, chat=chat) if payload else ()
 
 
@@ -958,6 +1080,32 @@ def observation_preview(frame: Image.Image) -> bytes:
     return local_preview(canvas)
 
 
+def _band(frame: Image.Image, top: int, bottom: int) -> bytes:
+    return blake2s(frame.crop((0, top, frame.width, bottom)).tobytes(), digest_size=16).digest()
+
+
+def _seal_rows(frame: Image.Image, lines: tuple[VisualLine, ...]) -> tuple[VisualLine, ...]:
+    # Keep the neighbouring line on either side. A moving pet elsewhere or
+    # an unrelated blinking footer should not require another full OCR pass.
+    sealed = []
+    for row in lines:
+        padding = max(6, round(row.height * frame.height * 1.25))
+        top = max(0, int(row.y * frame.height) - padding)
+        bottom = min(frame.height, round((row.y + row.height) * frame.height) + padding)
+        if bottom <= top or row.lane:
+            sealed.append(row)
+            continue
+        proof = Strip(frame.size, top, bottom, _band(frame, top, bottom))
+        sealed.append(replace(row, strip=proof))
+    return tuple(sealed)
+
+
+def _same_bands(frame: Image.Image, bands: tuple[Strip, ...]) -> bool:
+    return bool(bands) and all(
+        item.size == frame.size and 0 <= item.top < item.bottom <= frame.height
+        and _band(frame, item.top, item.bottom) == item.token for item in bands)
+
+
 def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> WindowObservation | None:
     """Short-lived foreground read. Never hand out raw pixels or cache a transcript."""
     frame = _capture_visible_client(target, still_current)
@@ -987,6 +1135,8 @@ def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> Window
             return None
         if lines:
             display = lines if chat else _response_lines(frame, lines)
+            if not chat and caret is None and skip_unchanged is not None:
+                display = _seal_rows(frame, display)
             if not still_current():
                 return None
             return replace(_text_observation(target, _recognized_text(lines), "ocr", _mean_hash(frame), display),
@@ -999,8 +1149,8 @@ def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> Window
                                      _mean_hash(frame) if frame is not None else ""), stamp=stamp, caret=caret)
 
 
-def matching_frame(target: WindowTarget, stamp: bytes) -> Image.Image | None:
-    """Recheck the exact visible content before local vision or delayed speech."""
+def matching_frame(target: WindowTarget, stamp: bytes, *, bands: tuple[Strip, ...] = ()) -> Image.Image | None:
+    """Check the whole frame for vision, or each complete supporting band for a text remark."""
     if not stamp or not _LOCK.acquire(blocking=False):
         return None
     try:
@@ -1009,7 +1159,7 @@ def matching_frame(target: WindowTarget, stamp: bytes) -> Image.Image | None:
             return None
         capture = _capture_client if stamp[:1] == b"P" else _capture_visible_client
         frame = capture(target, current)
-        if frame is not None and _content_probe(frame) == stamp[1:] and current():
+        if frame is not None and (_content_probe(frame) == stamp[1:] or _same_bands(frame, bands)) and current():
             return frame
         return None
     finally:

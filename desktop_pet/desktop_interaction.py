@@ -95,6 +95,8 @@ class DesktopNudge:
     reference: bytes = field(default=b"", repr=False)
     remember_caption: bool = False
     hosted: bool = False
+    keep_on_switch: bool = False
+    bands: tuple[desktop_screensense.Strip, ...] = field(default=(), repr=False)
 
 
 def _settings_values(value: dict) -> dict:
@@ -207,6 +209,21 @@ def _evidence_present(window, rows, reference: bytes, support: tuple[bytes, ...]
         return False
     return all(dialogue.source_visible(ref, _snapshot_lines(window, rows, reference=ref))
                for ref in (reference, *support))
+
+
+def _proof_bands(window, facts: tuple[bytes, ...]) -> tuple[desktop_screensense.Strip, ...]:
+    """Fast path only for unambiguous OCR rows of a non-messaging foreground client."""
+    if (not facts or window.text_origin != "ocr" or getattr(window, "caret", None)
+            or reactions.is_chat(window.app.casefold(), window.title)):
+        return ()
+    bands = []
+    for ref in facts:
+        matches = [line.strip for line in window.visual_lines
+                   if line.strip is not None and dialogue.fingerprint(line.text.strip()) == ref]
+        if len(matches) != 1:
+            return ()
+        bands.append(matches[0])
+    return tuple(bands)
 
 
 def _can_remember(window, caption: str, *, private: bool) -> bool:
@@ -400,6 +417,7 @@ class DesktopInteraction:
         self._candidate_since = 0.0
         self._attention = Attention()
         self.reading = Event()
+        self.observation_status = ""
         self._identity = identity
         self._ignored: set[tuple[int, int]] = set()
         self._revision = self._observing = 0
@@ -487,6 +505,29 @@ class DesktopInteraction:
         return not (any(name in app.casefold() for name in _PRIVATE_APPS) or _PRIVATE.search(title)
                     or reactions.blocked(title))
 
+    def can_display_on(self, target) -> bool:
+        """A changed foreground can host a remark but never supplies text to that job."""
+        if not desktop_screensense.user_present():
+            return False
+        if target is None:
+            return desktop_screensense.on_switch_surface()
+        return (not self.ignored(target) and not any(name in target.app.casefold() for name in _PRIVATE_APPS)
+                and not dialogue.protected(target.title) and not re.search(r"登录|付款|支付|认证", target.title))
+
+    def _finishing(self, target, still_current):
+        """After capture, bind the response to its original input rather than to focus."""
+        revision = self._revision
+        deadline = time.monotonic() + 15
+
+        def allowed():
+            if revision != self._revision or time.monotonic() > deadline:
+                return False
+            if still_current():
+                return True
+            return bool(self._wait_for_display and target is not None and not self.ignored(target)
+                        and self.can_display_on(desktop_screensense.foreground_target()))
+        return allowed
+
     def _tone(self) -> str:
         try:
             return reactions.tone_for(self._identity()) if self._identity is not None else ""
@@ -572,18 +613,27 @@ class DesktopInteraction:
                 self._attention.remember(page + stamp, now, 18)
             return None
         key = digest("\n".join(lines))
-        if self._attention.seen(b"topic/" + key, now):
+        covered = self._attention.take_second_look(page, key, now) if pace == "lively" else ()
+        if covered:
+            lines = dialogue.another_detail(lines, covered)
+            if not lines:
+                return None
+            dialogue.event("return_visit")
+        elif self._attention.seen(b"topic/" + key, now):
+            self.observation_status = "等新内容"
             dialogue.event("dedup")
             if stamp:
                 self._attention.remember(page + stamp, now, 25)
             return None
+        self.observation_status = ""
+        finishing = self._finishing(target, still_current)
         self.reading.set()
         dialogue.event("sample", int(private), len(lines))
         try:
             if hosted:
-                decision = self._api_decision(window, lines, still_current, private=private, automatic=True, pace=pace)
+                decision = self._api_decision(window, lines, finishing, private=private, automatic=True, pace=pace)
             else:
-                decision = self.reader.decide(lines, still_current, host=self.host, tone=self._tone(),
+                decision = self.reader.decide(lines, finishing, host=self.host, tone=self._tone(),
                                               private=private, lively=pace == "lively",
                                               surface=_surface(window.app.casefold(), private=private))
         except (OSError, RuntimeError, ValueError):
@@ -591,7 +641,7 @@ class DesktopInteraction:
         finally:
             self.reading.clear()
         end = time.monotonic()
-        if not still_current() or not self.settings()["enabled"] or (hosted and not self.window_api()):
+        if not finishing() or not self.settings()["enabled"] or (hosted and not self.window_api()):
             dialogue.event("changed")
             return None
         reply = decision.reaction
@@ -601,7 +651,8 @@ class DesktopInteraction:
             if decision.reason == "stale" or (hosted and decision.reason == "unavailable"):
                 self._attention.recheck(end, .5)
                 return None
-            pause = 95 if decision.reason in {"quiet", "unsafe"} else 30
+            self.observation_status = "等新内容"
+            pause = self._attention.retry_delay(key, end, decision.reason)
             self._attention.remember(b"topic/" + key, end, pause)
             if stamp:
                 self._attention.remember(page + stamp, end, pause)
@@ -615,12 +666,16 @@ class DesktopInteraction:
             self._attention.recheck(time.monotonic(), 1.0)
             dialogue.event("newer_text")
             return None
-        if not self.settings()["enabled"] or not still_current():
+        if not self.settings()["enabled"] or not finishing():
             return None
-        note = Impression(key, stamp, frozenset(), None)
+        facts = (decision.reference, *decision.support)
+        can_revisit = bool(pace == "lively" and not covered and dialogue.another_detail(lines, facts))
+        note = Impression(key, stamp, frozenset(), None, followable=can_revisit, used_facts=facts)
         nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=time.monotonic(),
                              reaction=reply, page=page, rate=pace, impression=note, anchor=key, semantic=True,
                              reference=decision.reference, support=decision.support, hosted=hosted,
+                             keep_on_switch=self._wait_for_display and target is not None,
+                             bands=_proof_bands(window, facts) if hosted else (),
                              remember_caption=_can_remember(window, reply.text, private=private))
         dialogue.event("ready", int(private), len(reply.text), round((end - now) * 1000))
         if not self._wait_for_display:
@@ -686,6 +741,7 @@ class DesktopInteraction:
         changed = bool(cue and cue.follows(previous))
         milestone = bool(cue and cue.kind in {"last_bit", "done", "passed", "failed"})
         if not self._attention.ready_to_react(page, now, transition=changed, milestone=milestone):
+            dialogue.event("cooldown")
             return None
         if not stamp and not text:
             self._attention.recheck(now, 5)
@@ -774,6 +830,7 @@ class DesktopInteraction:
         if cue and not reply:
             reply = reactions.respond(cue, self.host, None, tone)
         passage = b""
+        finishing = self._finishing(target, still_current)
         if (not reply and target and self.reader_path.is_file() and (prose or visual)
                 and still_current() and not self._attention.seen(b"attempt/" + key, now)):
             image = None
@@ -793,13 +850,13 @@ class DesktopInteraction:
             self.reading.set()
             try:
                 surface = "video" if visual and pane_scene == "cinema" else _surface(app)
-                reply = self.reader.aside(material, image, still_current, host=self.host, tone=tone, lively=extras,
+                reply = self.reader.aside(material, image, finishing, host=self.host, tone=tone, lively=extras,
                                           surface=surface)
             except (OSError, RuntimeError, ValueError):
                 reply = None
             finally:
                 self.reading.clear()
-            if not still_current():
+            if not finishing():
                 return None
             if visual and not context.supported(reply, material, projected=False):
                 reply = None
@@ -808,7 +865,7 @@ class DesktopInteraction:
                 passage = _passage_id(prose)
             # The GUI verifies the selected passage in confirm() immediately
             # before mapping. Do not OCR the whole window twice in succession.
-            if (not title_only and not (self._wait_for_display and passage)
+            if (not title_only and not (self._wait_for_display and (passage or visual))
                     and not self._same_body(target, stamp, [] if visual else prose, still_current, reply.text if reply else "")):
                 self._attention.recheck(now, 5)
                 return None
@@ -822,7 +879,7 @@ class DesktopInteraction:
             fallback = _reflection(text, "", app, manual=False, text_origin=window.text_origin)
             if fallback and fallback[0] in text:
                 reply = reactions.Reaction(fallback[1], "curious", "think")
-        if not still_current() or not self.settings()["enabled"]:
+        if not finishing() or not self.settings()["enabled"]:
             return None
         if not reply or reply.emote_only or not reply.text.strip():
             dialogue.event("no_material" if not prose else "unsupported", int(private), len(prose))
@@ -839,6 +896,7 @@ class DesktopInteraction:
         nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=end,
                              reaction=reply, page=page, rate=pace, impression=memory,
                              anchor=b"" if visual else _anchor(window, rows, chat),
+                             keep_on_switch=bool(self._wait_for_display and target and (cue or passage or visual or specific)),
                              passage=passage, remember_caption=_can_remember(window, reply.text, private=private))
         if passage:
             dialogue.event("ready", 0, len(reply.text), round((end - now) * 1000))
@@ -856,13 +914,15 @@ class DesktopInteraction:
     def confirm(self, nudge: DesktopNudge) -> bool:
         """Revalidate during the peek, on the worker. No old frames or text are held."""
         target = desktop_screensense.foreground_target()
-        if (not target or page_id(target) != nudge.page or self.ignored(target)
-                or not desktop_screensense.user_present() or not nudge.impression):
+        if (not desktop_screensense.user_present() or not nudge.impression or not self.settings()["enabled"]
+                or (nudge.hosted and not self.window_api()) or (target and self.ignored(target))):
             return False
-        if nudge.hosted and not self.window_api():
-            return False
+        if not target or page_id(target) != nudge.page:
+            return bool(nudge.keep_on_switch and not nudge.app_id and self.can_display_on(target))
         stamp = nudge.impression.stamp
-        if stamp and desktop_screensense.matching_frame(target, stamp) is not None:
+        if stamp and desktop_screensense.matching_frame(target, stamp, bands=nudge.bands) is not None:
+            if nudge.bands:
+                dialogue.event("checked_rows", len(nudge.bands))
             return True
         # A caret or other small animation can change the pixel signature. Only
         # reuse a remark if the foreground still contains the same active body.
@@ -899,10 +959,16 @@ class DesktopInteraction:
                         return True
                 elif nudge.anchor and _anchor(fresh, rows, chat) == nudge.anchor:
                     return True
-        self._attention.recheck(time.monotonic(), 1.0)
+        if nudge.keep_on_switch and not nudge.app_id:
+            current = desktop_screensense.foreground_target()
+            if (not current or page_id(current) != nudge.page) and self.can_display_on(current):
+                return True
+        self.observation_status = "内容已变"
+        self._attention.recheck(time.monotonic(), .55 if nudge.rate == "lively" else 1.0)
         return False
 
     def presented(self, nudge: DesktopNudge) -> None:
+        self.observation_status = ""
         if nudge.impression is not None:
             now = time.monotonic()
             self._attention.delivered(nudge.page, nudge.impression, nudge.text, nudge.rate, now)
@@ -932,6 +998,7 @@ class DesktopInteraction:
                 return False
             if not self._attention.ready(active, now, settings["interaction_rate"]):
                 return False
+            dialogue.event("read_started")
             automatic_target = active
             return True
 
@@ -939,7 +1006,13 @@ class DesktopInteraction:
             if not automatic_target:
                 return False
             page = page_id(automatic_target)
-            return self._attention.seen(page + stamp, now)
+            if self._attention.followup_due(page, now):
+                return False
+            skip = self._attention.seen(page + stamp, now)
+            if skip:
+                self.observation_status = "等新内容"
+                dialogue.event("same_screen")
+            return skip
 
         if local:
             window = desktop_screensense.observe_window(target, include_image=True)
@@ -948,6 +1021,12 @@ class DesktopInteraction:
         else:
             self.reader.release_idle()
             window = desktop_screensense.observe_window(ready=ready, skip_unchanged=unchanged)
+            if window is None and not desktop_screensense.user_present():
+                if self.observation_status != "等待操作":
+                    dialogue.event("screen_idle")
+                self.observation_status = "等待操作"
+            elif self.observation_status == "等待操作":
+                self.observation_status = ""
 
         def still_current() -> bool:
             if window is None or revision != self._revision:
@@ -967,6 +1046,7 @@ class DesktopInteraction:
                 or any(reactions.blocked(line.text) for line in getattr(window, "visual_lines", ()))):
             self._candidate = None
             if not force:
+                self.observation_status = "已跳过"
                 dialogue.event("protected")
             return DesktopNudge("这个窗口我先跳过。") if force else None
         rows = _visible_reading(window)
