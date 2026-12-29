@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 
+from .continuity import WINDOW_ASIDE, safe_window_caption
 from .settings import PERSONAS, read_json, write_json
 
 LINK = "cloud-link.json"
@@ -205,10 +206,21 @@ DESKTOP_FACTS = {"rice": "刚才在桌面吃了口白饭。", "app_opened": "刚
 
 
 def desktop_activity(journal, last_id: int) -> list[dict]:
-    """Only allow anonymous action types. Never copy a window, file name, URL or raw bubble."""
-    return [{"id": r["id"], "kind": r["kind"], "at": int(r["created_at"])}
-            for r in journal.recent(8, max_age_seconds=180, channel="desktop")
-            if r["id"] > last_id and r["kind"] in DESKTOP_FACTS]
+    """Forward actions by type, plus only the screened caption of a displayed observation."""
+    events = []
+    for row in journal.recent(8, max_age_seconds=180, channel="desktop"):
+        if row["id"] <= last_id:
+            continue
+        item = {"id": row["id"], "kind": row["kind"], "at": int(row["created_at"])}
+        if row["kind"] == WINDOW_ASIDE:
+            caption = safe_window_caption(row["text"])
+            if not caption or row.get("url") or row.get("bubble"):
+                continue
+            item["caption"] = caption
+        elif row["kind"] not in DESKTOP_FACTS:
+            continue
+        events.append(item)
+    return events
 
 
 _log = logging.getLogger(__name__)
@@ -283,7 +295,7 @@ async def _follow_session(home: Path, host: str) -> None:
                     if events:
                         last_sent = events[-1]["id"]
                     if time.monotonic() >= check_after:
-                        check_after = time.monotonic() + 12
+                        check_after = time.monotonic() + 1.8
                     delay = 1
                     await asyncio.sleep(2)
             except (OSError, ValueError, LinkError, TimeoutError):

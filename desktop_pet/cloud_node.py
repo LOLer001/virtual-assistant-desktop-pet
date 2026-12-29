@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from .cloud_link import DESKTOP_FACTS, MAX_LINE, check_link
+from .continuity import WINDOW_ASIDE, safe_window_caption
 from .cloud_state import MAX_DATABASE, bili_identity, initialize, portable_settings
 from .settings import PERSONAS, PROVIDER_KEYS, read_json, write_json, write_bytes
 
@@ -143,13 +144,17 @@ class Control:
             if not isinstance(events, list) or len(events) > 8:
                 raise ValueError
             for item in events:
-                if (not isinstance(item, dict) or set(item) != {"id", "kind", "at"}
-                        or type(item["id"]) is not int or item["id"] <= 0
-                        or type(item["at"]) is not int or abs(item["at"] - time.time()) > 240
-                        or item["kind"] not in DESKTOP_FACTS):
+                if not isinstance(item, dict) or not isinstance(item.get("kind"), str):
                     continue
-                self.journal.record("desktop", item["kind"], DESKTOP_FACTS[item["kind"]],
-                                    event_key=f"desktop/{item['id']}/{item['at']}")
+                aside = item["kind"] == WINDOW_ASIDE
+                fields = {"id", "kind", "at", "caption"} if aside else {"id", "kind", "at"}
+                if (set(item) != fields or type(item["id"]) is not int or item["id"] <= 0
+                        or type(item["at"]) is not int or abs(item["at"] - time.time()) > 240):
+                    continue
+                text = safe_window_caption(item["caption"]) if aside else DESKTOP_FACTS.get(item["kind"])
+                if text:
+                    self.journal.record("desktop", item["kind"], text,
+                                        event_key=f"desktop/{item['id']}/{item['at']}")
             try:
                 state = read_json(self.home / "status.json")
             except (FileNotFoundError, ValueError):

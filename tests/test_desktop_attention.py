@@ -317,7 +317,7 @@ class AmbientCycleTests(unittest.TestCase):
             self.assertIsNone(self.advance(19))
         self.assertEqual(self.controller.reader.aside.call_count, 2)
 
-    def test_only_visible_progress_can_set_up_a_callback(self):
+    def test_only_visible_progress_can_change_the_cooldown(self):
         self.controller._wait_for_display = True
         self.source = "正在导出图片 99%"
         self.controller.observe()
@@ -328,7 +328,8 @@ class AmbientCycleTests(unittest.TestCase):
         self.stamp = b"finished"
         self.source = "导出完成"
         finished = self.advance(24)
-        self.assertIn("刚才", finished.text)
+        self.assertIn("导出", finished.text)
+        self.assertNotIn("刚才", finished.text)
         self.assertEqual(len(self.controller._attention._beats), 1)
         self.controller.presented(finished)
         self.assertEqual(len(self.controller._attention._beats), 2)
@@ -374,21 +375,20 @@ class AmbientCycleTests(unittest.TestCase):
         self.controller.reader.aside.assert_called_once()
         self.launch.assert_not_called()
 
-    def test_the_detail_behind_a_reaction_must_still_be_visible_even_with_identical_tail(self):
-        lines = ["雪地里有一排脚印。", "往左边看。", "是不是还在？", "应该就在这附近。"]
-        roles = ("incoming", "outgoing", "incoming", "outgoing")
-        reaction = Reaction("小脚印拐了个弯。", "curious")
-        decision, _ = desk.dialogue.assess([reaction], {"甲据": "1", "甲": "合适"}, lines, roles)
+    def test_confirm_checks_the_visible_item_without_interpreting_later_messages(self):
         self.controller.observe()
         base = self.advance()
-        note = desk.DesktopNudge(reaction.text, reaction=reaction, page=base.page, impression=base.impression,
-                                 semantic=True, anchor=digest(desk.dialogue.anchor(lines, roles)),
-                                 reference=decision.reference)
+        reference = desk.dialogue.fingerprint("雪地里有一排脚印。")
+        note = desk.DesktopNudge("小脚印拐了个弯。", page=base.page, impression=base.impression,
+                                 semantic=True, anchor=digest("focus"), reference=reference)
         self.match.return_value = None
-        with patch.object(desk, "_dialogue_turns", return_value=(lines, roles)) as read:
+        with patch.object(desk, "_snapshot_lines", return_value=["公园", "雪地里有一排脚印。"]) as read:
             self.assertTrue(self.controller.confirm(note))
-            read.return_value = (["窗外有一只大雁。", *lines[1:]], roles)
+            read.return_value = ["雪地里有一排脚印。", "画笔", "画布尺寸"]
+            self.assertTrue(self.controller.confirm(note))
+            read.return_value = ["窗外有一只大雁。", "画笔", "画布尺寸"]
             self.assertFalse(self.controller.confirm(note))
+            self.assertNotIn("雪地", repr(note))
 
     def test_gui_validates_the_reviewed_paragraph_once_and_ignores_unrelated_controls(self):
         self.controller._wait_for_display = True
@@ -462,14 +462,13 @@ class AmbientCycleTests(unittest.TestCase):
         self.controller.reader.aside.side_effect = cancel
         self.assertIsNone(self.advance())
 
-    def test_unconfigured_chat_keeps_local_nonverbatim_fallback(self):
+    def test_unconfigured_chat_without_a_visible_item_does_not_guess_a_mood(self):
         self.controller.reader_path = self.home / "absent"
         self.target = sense.WindowTarget(15, 71, "weixin.exe", "微信")
         self.source = "城南的礼品店\n哈哈哈哈哈哈"
         self.controller.observe()
         result = self.advance()
-        self.assertEqual(result.reaction.mood, "amused")
-        self.assertNotIn("礼品店", result.text)
+        self.assertIsNone(result)
         self.controller.reader.aside.assert_not_called()
 
     def test_same_window_progress_interrupts_only_after_a_measured_gap(self):
@@ -481,7 +480,8 @@ class AmbientCycleTests(unittest.TestCase):
         self.stamp = b"next"
         self.assertIsNone(self.advance(16))
         second = self.advance(16)
-        self.assertIn("又勾掉", second.text)
+        self.assertIn("完成了 2 项", second.text)
+        self.assertNotIn("又勾掉", second.text)
         self.controller.reader.aside.assert_not_called()
 
     def test_repeated_identical_paragraph_does_not_go_to_model_on_a_new_tab(self):
@@ -497,10 +497,11 @@ class AmbientCycleTests(unittest.TestCase):
         self.target = sense.WindowTarget(15, 91, "weixin.exe", "微信")
         self.source = "列表里的联系人\n落日之前能赶上吗\n到沙滩刚好看晚霞"
         lanes = (
-            sense.VisualLine("落日之前能赶上吗", 0.6, 0.5, 0.25, 0.05, "outgoing"),
-            sense.VisualLine("到沙滩刚好看晚霞", 0.3, 0.7, 0.25, 0.05, "incoming"),
+            sense.VisualLine("落日之前能赶上吗", 0.6, 0.25, 0.25, 0.05, "outgoing"),
+            sense.VisualLine("到沙滩刚好看晚霞", 0.3, 0.5, 0.25, 0.05, "incoming"),
         )
-        self.controller.reader.decide.return_value = desk.dialogue.Decision("speak", Reaction("晚霞那几分钟，眨眼都舍不得。", "love"))
+        self.controller.reader.decide.return_value = desk.dialogue.Decision(
+            "speak", Reaction("晚霞那几分钟，眨眼都舍不得。", "love"), desk.dialogue.fingerprint(lanes[1].text))
         original = self.capture
 
         def capture_rows(**kwargs):
@@ -518,9 +519,17 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertNotIn("联系人", result.text)
         self.assertTrue(result.semantic)
         self.assertTrue(self.controller.reader.decide.call_args.kwargs["private"])
-        self.assertEqual(self.controller.reader.decide.call_args.kwargs["speakers"], ("outgoing", "incoming"))
+        self.assertNotIn("speakers", self.controller.reader.decide.call_args.kwargs)
+        self.assertEqual(self.controller.reader.decide.call_args.args[0], [lanes[1].text])
         self.assertNotIn("联系人", repr(self.controller.reader.decide.call_args.args[0]))
         self.controller.reader.aside.assert_not_called()
+
+    def test_memory_gate_rejects_window_names_original_words_and_account_fields(self):
+        scene = sense.WindowObservation("weixin.exe", "小团子", "一群小鹿穿过森林。", 7, "x")
+        self.assertTrue(desk._can_remember(scene, "鹿角都快挂住树枝啦！", private=True))
+        for caption in ("小团子都看呆了。", "一群小鹿穿过森林。", "那群小鹿真好看。",
+                        "这是验证码。", "帮我查一查密码。", "先给我发个链接。"):
+            self.assertFalse(desk._can_remember(scene, caption, private=True))
 
     def test_no_inference_for_a_chat_sidebar_or_incidental_calculation(self):
         self.target = sense.WindowTarget(15, 91, "qq.exe", "QQ")

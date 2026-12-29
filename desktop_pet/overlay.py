@@ -29,6 +29,7 @@ except ImportError:  # The headless panel uses read_status without a display too
 import webbrowser
 
 from . import cloud_link, desktop_dialogue, desktop_screensense
+from .continuity import WINDOW_ASIDE
 from .bubble_surface import BUBBLE_INSET, BubbleSurface
 from .desktop_attention import RHYTHMS, RHYTHM_NAMES, page_id
 from .desktop_reactions import Reaction
@@ -1712,10 +1713,14 @@ class _DesktopOverlay:
                 self.glance_ends = now + 4.5
                 self.pet._draw_status()
                 desktop_dialogue.event("peek", int(nudge.semantic))
+                if (nudge.remember_caption and nudge.text == reaction.text and not reaction.emote_only
+                        and self.thought.winfo_viewable()):
+                    self._local_event(WINDOW_ASIDE, reaction.text, cooldown=0)
                 if not self.pet.hovered:
                     self.pet._preview_animation("native-peek" if "native-peek" in self.pet.animations else "review")
                     self.after_peek = now + 1.35, reaction
-            desktop_dialogue.event("displayed", int(nudge.semantic), len(reaction.text), int(sticker))
+            if self.visible:
+                desktop_dialogue.event("displayed", int(nudge.semantic), len(reaction.text), int(sticker))
             self.controller.presented(nudge)
             self.replies += 1
             self.source_page = nudge.page

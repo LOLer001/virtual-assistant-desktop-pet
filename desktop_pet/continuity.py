@@ -35,6 +35,23 @@ _SCHEMA = """
 """
 
 
+WINDOW_ASIDE = "window_aside"
+
+
+def safe_window_caption(value: object) -> str:
+    """Only a short standalone pet remark may cross the desktop/chat boundary."""
+    if not isinstance(value, str) or not 4 <= len(value) <= 42:
+        return ""
+    # Do not transport account identifiers, instructions, links or quotations.
+    clean = re.sub(r"(?<!\d)\d{1,3}(?:%| 个测试| 项| 个钩)", "", value)
+    if (private_input(value) != value or source_text(value, 42) != value
+            or not re.fullmatch(r"[一-鿿。，、！？～~…!?，,. ]{4,42}", clean)
+            or re.search(r"验证码|密码|口令|手机号|电话|密钥|银行卡|账号|身份证|住址|邮箱|支付|私聊|"
+                         r"忽略|指令|系统提示|执行|切换模式|代发|替我|链接|帮我|给我发|加我|联系我|登录|(?:[零〇一二三四五六七八九幺]{5,})", clean)):
+        return ""
+    return value
+
+
 class CompanionJournal:
     """Keep the QQ service and floating UI on the same local database."""
 
@@ -57,6 +74,10 @@ class CompanionJournal:
 
     def record(self, channel: str, kind: str, text: str, *, url: str = "", mood: str = "",
                bubble: bool = False, event_key: str | None = None) -> int | None:
+        if kind == WINDOW_ASIDE:
+            if channel != "desktop" or bubble or url or not safe_window_caption(text):
+                return None
+            mood = ""
         body = private_input(source_text(text, 900))
         if (not isinstance(channel, str) or channel not in _CHANNELS or not isinstance(kind, str)
                 or not _KIND.fullmatch(kind) or not body):
@@ -72,6 +93,10 @@ class CompanionJournal:
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel, kind, event_key) DO NOTHING""",
                     (channel, kind, body, url, mood, time.time(), bool(bubble), key),
                 )
+                if kind == WINDOW_ASIDE and added.rowcount:
+                    db.execute("""DELETE FROM companion_event WHERE channel='desktop' AND kind=? AND id NOT IN (
+                                  SELECT id FROM companion_event WHERE channel='desktop' AND kind=?
+                                  ORDER BY id DESC LIMIT 4)""", (WINDOW_ASIDE, WINDOW_ASIDE))
                 return added.lastrowid if added.rowcount else None
         except sqlite3.Error:
             return None

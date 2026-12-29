@@ -149,16 +149,13 @@ class LivelyControllerTests(unittest.TestCase):
         self.assertNotIn("工具图标", result.text)
         self.controller.reader.aside.assert_not_called()
         self.controller.presented(result)
-        # Lively mode can return once with a different angle on a long read.
+        # A static screen does not cause a scheduled follow-up on the same item.
         returned = []
         for _ in range(12):
             if follow := self.read(22):
                 returned.append(follow)
                 self.controller.presented(follow)
-        self.assertEqual(len(returned), 1)
-        self.assertNotEqual(returned[0].text, result.text)
-        self.assertGreaterEqual(returned[0].created_at - result.created_at, 65)
-        self.assertIsNone(returned[0].app_id)
+        self.assertEqual(returned, [])
         self.launch.assert_not_called()
 
     def test_offline_new_content_same_scene_can_get_a_different_line_after_pause(self):
@@ -178,9 +175,10 @@ class LivelyControllerTests(unittest.TestCase):
 
     def test_chat_keeps_the_topic_and_never_uses_an_emote_as_a_caption(self):
         self.target = sense.WindowTarget(45, 17, "weixin.exe", "微信")
-        self.source = "小草长得可真快呀。\n刚好能躲在树荫下面。"
+        self.source = "草地上有一小片树荫。\n晚点再说。"
         self.controller.reader.decide.return_value = desk.dialogue.Decision(
-            "speak", reactions.Reaction("小草都能乘树荫了，我也想挤个位置。", "love"))
+            "speak", reactions.Reaction("小草都能乘树荫了，我也想挤个位置。", "love"),
+            desk.dialogue.fingerprint(self.source.splitlines()[0]))
         self.read(0)
         result = self.read(7)
         self.assertFalse(result.reaction.emote_only)
@@ -206,7 +204,8 @@ class LivelyControllerTests(unittest.TestCase):
         self.stamp = b"final"
         with patch.object(sense, "recheck_progress", return_value="导出完成"):
             finished = self.read(9)
-        self.assertIn("导出完成", finished.text)
+        self.assertIn("导出", finished.text)
+        self.assertNotIn("刚才", finished.text)
         self.assertIsNone(finished.app_id)
         self.launch.assert_not_called()
 
@@ -243,7 +242,8 @@ class LivelyControllerTests(unittest.TestCase):
     def test_workbench_gives_the_local_reader_the_relationship_between_objects(self):
         self.source = "小松鼠请美术同事看看背景和分辨率之间的关系。"
         self.controller.reader.decide.return_value = desk.dialogue.Decision(
-            "speak", reactions.Reaction("换分辨率以后，背景的细节还能看清吗？", "curious"))
+            "speak", reactions.Reaction("换分辨率以后，背景的细节还能看清吗？", "curious"),
+            desk.dialogue.fingerprint(self.source))
         self.read(0)
         result = self.read(8)
         self.assertIn("分辨率", result.text)
@@ -262,7 +262,7 @@ class LivelyControllerTests(unittest.TestCase):
             self.source = "分辨率和背景需要一起考虑。" + ("今天", "昨天", "改过")[i]
             self.target = sense.WindowTarget(56 + i, 18, "codex.exe", f"选择 {i}")
             result = (desk.dialogue.Decision("invalid", reply) if reply.emote_only
-                      else desk.dialogue.reviewed([reply], {"甲": "离题"}))
+                      else desk.dialogue.Decision("speak", reply, desk.dialogue.fingerprint("另一张图")))
             self.controller.reader.decide.return_value = result
             self.stamp = b"source" + bytes([i])
             self.read(62)
@@ -369,6 +369,26 @@ class GlanceTests(unittest.TestCase):
         ui.controller.presented.assert_called_once_with(self.nudge)
         self.assertEqual(ui.replies, 1)
         self.assertEqual(ui.status_line(), "互动 · 活泼")
+
+    def test_only_an_actually_visible_checked_caption_is_offered_to_chat(self):
+        ui = self.ui
+        ui._local_event = Mock()
+        def display(note, *, shown=True, mapped=True):
+            ui.thought = None
+            def draw(*args, **kwargs):
+                if shown:
+                    ui.thought = Mock()
+                    ui.thought.winfo_viewable.return_value = mapped
+                return shown
+            ui._show_thought = draw
+            ui._show_reaction(note, 100)
+        eligible = replace(self.nudge, remember_caption=True)
+        display(eligible, mapped=False)
+        display(self.nudge)
+        display(eligible, shown=False)
+        ui._local_event.assert_not_called()
+        display(eligible)
+        ui._local_event.assert_called_once_with("window_aside", self.reaction.text, cooldown=0)
 
     def test_recheck_precedes_peek_without_spending_a_turn_on_a_stale_answer(self):
         for outcome in (False, True):
