@@ -621,9 +621,12 @@ def _ocr_lines(payload: str, frame: Image.Image, *, chat: bool) -> tuple[VisualL
         words.sort(key=lambda word: word[1])
         fragments = []
         for word in words:
-            if chat and fragments:
+            if fragments:
                 prior = fragments[-1][-1]
-                if word[1] - prior[1] - prior[3] > max(word[4], prior[4]) * 1.35:
+                height = max(word[4], prior[4])
+                # Word spacing is not a column boundary. A large blank gutter is.
+                gap = 1.35 * height if chat else max(.09 * w, 5 * height)
+                if word[1] - prior[1] - prior[3] > gap:
                     fragments.append([])
             if not fragments:
                 fragments.append([])

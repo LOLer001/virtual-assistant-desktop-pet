@@ -80,11 +80,26 @@ class Attention:
         self._second: tuple[bytes, bytes, float, float] | None = None
         self._covered: tuple[bytes, ...] = ()
         self._last_check: tuple[bytes, float] | None = None
+        self._view: tuple[bytes, frozenset[bytes], frozenset[bytes]] | None = None
 
     def reset_window(self) -> None:
         self._page, self._due = b"", 0.0
         self._second = self._last_check = None
         self._covered = ()
+        self._view = None
+
+    def active_rows(self, page: bytes, rows: frozenset[bytes]) -> frozenset[bytes]:
+        """Identify what changed in place using only the last visible row signatures."""
+        previous = self._view
+        changed = frozenset()
+        if previous and previous[0] == page and previous[1] & rows:
+            added = rows - previous[1]
+            if not added:
+                changed = previous[2] & rows
+            elif len(added) <= max(3, len(rows) // 3):
+                changed = added
+        self._view = page, rows, changed
+        return changed
 
     def ready(self, target: WindowTarget, now: float, rate: str) -> bool:
         page = page_id(target)
@@ -194,7 +209,7 @@ class Attention:
         self._second = self._last_check = None
         self._covered = ()
         if rate == "lively" and note.followable:
-            self._second = (page, note.scene, now + uniform(65, 88), now + 160)
+            self._second = (page, note.scene, now + uniform(38, 55), now + 145)
             self._covered = note.used_facts
         self.remember(b"line/" + digest(line), now, 360 if rate == "lively" else 1200)
         self.remember(b"topic/" + note.scene, now, 900 if note.event else 1500)

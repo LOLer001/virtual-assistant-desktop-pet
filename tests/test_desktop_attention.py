@@ -50,6 +50,35 @@ class AttentionTests(unittest.TestCase):
                    row("侧边条目", .02, .77, .06, .025)]
         self.assertEqual(desk.dialogue.work_lines(visible), ["完成了？", "答复还没下来。"])
 
+    def test_fresh_line_in_active_pane_beats_an_old_status_and_survives_a_caret_blink(self):
+        timer = Attention()
+        page = page_id(self.a)
+        Row = sense.VisualLine
+        rows = (Row("正在整理先前那些非常长的文件记录。", .27, .28, .61, .04),
+                Row("旧的显示内容仍然没有改变。", .3, .38, .37, .04),
+                Row("最后只剩一处标题要调整。", .28, .82, .26, .04))
+        def update(lines):
+            window = sense.WindowObservation("reader.exe", "页", "", 2, "view", visual_lines=lines)
+            focus = timer.active_rows(page, desk.dialogue.visible_signatures(window))
+            return desk.dialogue.current_text(window, messages=False, focus=focus)
+        self.assertIn(rows[0].text, update(rows))
+        fresh = Row("段末又多出了一行空白。", .28, .82, .26, .04)
+        new = (*rows[:2], fresh)
+        self.assertEqual(update(new), [fresh.text])
+        self.assertEqual(update(new), [fresh.text])
+        self.assertNotIn(fresh.text, repr(vars(timer)))
+        timer.reset_window()
+        self.assertIn(rows[0].text, update(new))
+
+    def test_sparse_colour_detection_does_not_hide_an_adjacent_body_line(self):
+        row = sense.VisualLine
+        visible = (row("是的", .74, .51, .12, .04, "outgoing"),
+                   row("窗外的树刚落满了雪。", .37, .38, .36, .04),
+                   row("联系人一侧不能送出去。", .05, .3, .22, .04),
+                   row("没有发出去的草稿。", .46, .88, .39, .05))
+        win = sense.WindowObservation("weixin.exe", "页", "", 2, "frame", visual_lines=visible)
+        self.assertEqual(desk.dialogue.current_text(win, messages=True), [visible[1].text, "是的"])
+
     def test_edit_location_beats_a_longer_column_and_neighbours_stay_in_the_same_pane(self):
         row = sense.VisualLine
         both = [row("正在修改导出对话框的默认选项。", .31, .46, .27, .025),
@@ -186,7 +215,7 @@ class AttentionTests(unittest.TestCase):
         note = Impression(b"article", b"first", frozenset(), None, followable=True)
         with patch("desktop_pet.desktop_attention.uniform", side_effect=lambda low, high: low):
             timer.delivered(b"book", note, "给第一段起个名字。", "lively", 50)
-            self.assertFalse(timer.followup_due(b"book", 114, b"article"))
+            self.assertFalse(timer.followup_due(b"book", 87, b"article"))
             self.assertFalse(timer.followup_due(b"other", 120, b"article"))
             self.assertFalse(timer.followup_due(b"book", 120, b"other"))
             self.assertTrue(timer.followup_due(b"book", 120, b"article"))

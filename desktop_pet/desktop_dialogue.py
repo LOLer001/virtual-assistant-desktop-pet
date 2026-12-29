@@ -396,7 +396,27 @@ def _visible_text(value: str) -> str:
     return text
 
 
-def current_text(window, *, messages: bool) -> list[str]:
+def visible_signatures(window) -> frozenset[bytes]:
+    """Ignore decorative timers and controls when looking for a changed line."""
+    visual = getattr(window, "visual_lines", ())
+    words = work_lines(visual) if visual else window.text.splitlines()
+    return frozenset(fingerprint(text) for raw in words[:180]
+                     if (text := _visible_text(raw)) and len(re.findall(r"[一-鿿a-zA-Z]", text)) >= 5)
+
+
+def _sentences(lines: list[str]) -> list[str]:
+    # A single OCR block may be a paragraph. Only split complete sentences,
+    # never join two private messages or break a question and its qualifiers.
+    if len(lines) != 1 or len(lines[0]) < 19:
+        return lines
+    sections = [s.strip() for s in re.split(r"(?<=[。！？!?])\s*", lines[0]) if s.strip()]
+    if (not 2 <= len(sections) <= 5
+            or any(len(_NONSEMANTIC.sub("", line)) < 7 for line in sections)):
+        return lines
+    return sections
+
+
+def current_text(window, *, messages: bool, focus: frozenset[bytes] = frozenset()) -> list[str]:
     """Return a bounded excerpt from one visible region, never a saved chat or a title."""
     visual = getattr(window, "visual_lines", ())
     if (window.text_origin not in {"ocr", "uia"} or protected(window.title) or protected(window.text)
@@ -406,19 +426,29 @@ def current_text(window, *, messages: bool) -> list[str]:
         # Only the central message area. Avoid the contact rail, header and composer.
         bubbles = [v for v in visual if v.lane in {"outgoing", "incoming"} and .12 <= v.y
                    and v.y + v.height <= .84 and v.x + v.width * .5 > .24 and v.x < .94]
-        if not bubbles:
-            bubbles = [v for v in visual if .26 <= v.x < .82 and .16 <= v.y
-                       and v.y + v.height < .76 and v.width >= .095 and len(v.text) >= 6]
+        # Sparse chat clients often recognise a single coloured bubble and
+        # miss the neutral message next to it. Recover only central body rows.
+        if len(bubbles) < 2:
+            anchor = bubbles[0] if bubbles else None
+            for v in visual:
+                if (v.lane or not .16 <= v.y or v.y + v.height >= .76 or not .32 <= v.x < .82
+                        or v.width < .095 or len(v.text) < 6 or _NAME.search(v.text)):
+                    continue
+                if anchor and (len(_NONSEMANTIC.sub("", v.text)) < 7 or abs(v.y - anchor.y) > .26):
+                    continue
+                if not any(abs(v.y - b.y) < .01 and (v.text in b.text or b.text in v.text) for b in bubbles):
+                    bubbles.append(v)
         rows = [_visible_text(v.text) for v in sorted(bubbles, key=lambda row: (row.y, row.x))]
-        return [v for v in rows if v][-5:]
+        return _sentences([v for v in rows if v][-5:])
     if visual:
-        return scene_lines(visual, getattr(window, "caret", None), direct=True)
+        return _sentences(scene_lines(visual, getattr(window, "caret", None), direct=True, focus=focus))
     lines = [text for line in window.text.splitlines() if (text := _visible_text(line))]
     if not lines:
         return []
-    focus = max(range(len(lines)), key=lambda i: (bool(_CONCRETE.search(lines[i])), min(52, len(lines[i])), i))
-    start = max(0, min(focus - 2, len(lines) - 5))
-    return lines[start:start + 5]
+    center = max(range(len(lines)), key=lambda i: (
+        fingerprint(lines[i]) in focus, bool(_CONCRETE.search(lines[i])), min(52, len(lines[i])), i))
+    start = max(0, min(center - 2, len(lines) - 5))
+    return _sentences(lines[start:start + 5])
 
 
 def another_detail(lines: list[str], covered: tuple[bytes, ...]) -> list[str]:
@@ -436,15 +466,22 @@ def another_detail(lines: list[str], covered: tuple[bytes, ...]) -> list[str]:
         if any(compact in item or item in compact or
                SequenceMatcher(None, compact, item, autojunk=False).ratio() > .60 for item in originals):
             continue
-        if _CONCRETE.search(line) or (len(compact) >= 10 and re.search(r"[。？！？!?]$", line)):
+        if (_CONCRETE.search(line) or len(re.findall(r"[一-鿿]", line)) >= 9
+                or (len(compact) >= 8 and re.search(r"[。？！？!?]$", line))):
             choices.append(line)
     return choices[-1:]
 
 
 def quick_choice(result: object, lines: list[str], *, private: bool) -> Decision:
     """Check a ranked pair from a single request. Do not substitute an unreviewed alternative."""
-    if (not isinstance(result, dict) or set(result) != {"事件", "甲", "乙", "选择", "心情", "依据", "贴切", "表达"}
-            or any(not isinstance(value, str) for value in result.values())):
+    if not isinstance(result, dict) or set(result) != {"事件", "甲", "乙", "选择", "心情", "依据", "贴切", "表达"}:
+        return Decision("invalid")
+    basis = result["依据"]
+    if type(basis) is int:
+        result = {**result, "依据": str(basis)}
+    elif isinstance(basis, list) and 1 <= len(basis) <= 2 and all(type(n) is int for n in basis):
+        result = {**result, "依据": "+".join(map(str, basis))}
+    if any(not isinstance(value, str) for value in result.values()):
         return Decision("invalid")
     chosen = result["选择"]
     if chosen == "无":
@@ -468,7 +505,8 @@ def current_support(lines: list[str], reference: bytes, support: tuple[bytes, ..
     return all(item in candidates for item in (reference, *support))
 
 
-def scene_lines(visible, caret=None, *, reference: bytes = b"", direct: bool = False) -> list[str]:
+def scene_lines(visible, caret=None, *, reference: bytes = b"", direct: bool = False,
+                focus: frozenset[bytes] = frozenset()) -> list[str]:
     """Pick one active region and adjacent lines. Never combine different columns."""
     allowed = set(work_lines(visible))
     entries = [(row, _visible_text(row.text) if direct else _detail(row.text, private=False))
@@ -491,6 +529,8 @@ def scene_lines(visible, caret=None, *, reference: bytes = b"", direct: bool = F
             score -= 14
         if row.x + row.width < .34 or row.x > .78:
             score -= 14
+        elif direct and not caret and fingerprint(text) in focus:
+            score += 40
         if caret:
             dx = max(0, row.x - caret[0], caret[0] - row.x - row.width)
             score += max(0, 42 - abs(mid - caret[1]) * 230 - dx * 75)

@@ -752,7 +752,10 @@ class DesktopInteraction:
                       if pane and extras and not cue else "")
         private = chat and not work
         if self.window_api(settings) and target is not None and self.host_reader.available():
-            direct = dialogue.current_text(window, messages=private)
+            focus = frozenset()
+            if extras and not private and not dialogue.protected(window.text):
+                focus = self._attention.active_rows(page, dialogue.visible_signatures(window))
+            direct = dialogue.current_text(window, messages=private, focus=focus)
             if direct:
                 return self._observe_detail(window, rows, target, still_current, pace, now, page, stamp,
                                             private=private, direct=direct)
@@ -908,7 +911,7 @@ class DesktopInteraction:
     def _current_api_support(self, window, reference: bytes, support: tuple[bytes, ...]) -> bool:
         app = window.app.casefold()
         private = reactions.is_chat(app, window.title) and not lively.workbench(app)
-        lines = dialogue.current_text(window, messages=private)
+        lines = dialogue.current_text(window, messages=private, focus=frozenset((reference, *support)))
         return self.window_api() and dialogue.current_support(lines, reference, support)
 
     def confirm(self, nudge: DesktopNudge) -> bool:

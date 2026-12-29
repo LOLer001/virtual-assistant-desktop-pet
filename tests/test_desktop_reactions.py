@@ -99,6 +99,23 @@ class HostedObservationTests(unittest.TestCase):
                         self.assertEqual(decision.reaction.text, choice["甲"])
                         self.assertEqual(len(decision.support), 1)
 
+    def test_fast_mode_accepts_numeric_evidence_but_never_missing_or_invalid_references(self):
+        result = {"事件": "圆圈挤到画布边了", "甲": "再挤挤就要滚出画框啦。", "乙": "边框快没有位置了。",
+                  "选择": "甲", "心情": "想笑", "表达": "妙喻", "贴切": "是"}
+        for basis in (1, [1], "1"):
+            item = dialogue.quick_choice({**result, "依据": basis}, ["圆圈靠着画布边缘。"], private=False)
+            self.assertIsNotNone(item.reaction)
+        for basis in (0, [2], [1, 1], [1, 2, 3], True, [False], {"display": 1}):
+            item = dialogue.quick_choice({**result, "依据": basis}, ["圆圈靠着画布边缘。"], private=False)
+            self.assertIsNone(item.reaction)
+
+    def test_second_look_can_use_an_independent_sentence_from_a_single_ocr_paragraph(self):
+        a, b = "排到队头才发现门关了。", "屋檐上有只猫在睡大觉。"
+        block = SimpleNamespace(text_origin="uia", title="内容", text=a + b, visual_lines=())
+        current = dialogue.current_text(block, messages=False)
+        self.assertEqual(current, [a, b])
+        self.assertEqual(dialogue.another_detail(current, (dialogue.fingerprint(a),)), [b])
+
     def test_transient_network_pause_backs_off_without_replaying_a_window(self):
         item = reader.HostWindowReader(Path("sample") / "deepseekharness", "deepseekharness")
         now = 100

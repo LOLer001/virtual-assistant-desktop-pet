@@ -260,9 +260,9 @@ class LivelyControllerTests(unittest.TestCase):
             first = self.read(6)
             self.assertTrue(first.impression.followable)
             self.controller.presented(first)
-            for _ in range(6):
+            for _ in range(3):
                 self.assertIsNone(self.read(10))
-            second = self.read(8)
+            second = self.read(10)
             self.assertIsNotNone(second)
             self.assertFalse(second.impression.followable)
             self.assertTrue(self.controller.confirm(second))

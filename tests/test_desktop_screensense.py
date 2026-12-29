@@ -276,6 +276,12 @@ class ScreenSenseTests(unittest.TestCase):
             observed = screensense.observe_window(self.target)
         self.assertEqual((observed.title, observed.text), ("Fixture", ""))
 
+    def test_ocr_keeps_a_sidebar_across_a_large_gutter_separate_from_the_editor(self):
+        payload = '[{"words":[{"x":6,"y":120,"w":38,"h":10,"text":"左栏"},' \
+                  '{"x":195,"y":120,"w":57,"h":10,"text":"改到第二版了"}]}]'
+        lines = screensense._ocr_lines(payload, Image.new("RGB", (400, 300)), chat=False)
+        self.assertEqual([row.text for row in lines], ["左栏", "改到第二版了"])
+
     def test_normalizes_winrt_chinese_word_separators(self):
         self.assertEqual(screensense._clean_text("白 龙 娘 ， 测 试\r\nHello  world", 30),
                          "白龙娘，测试\nHello world")
