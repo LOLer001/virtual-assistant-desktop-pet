@@ -97,6 +97,32 @@ class DialoguePolicyTests(unittest.TestCase):
         for reply in ("你可以尝试多去看看。", "这地方简直就像个梦。", "我以后发给你密码。", "真好呀！"):
             self.assertFalse(dialogue.candidates(self.draft(reply), ["山上好多雾。"], private=True)[0])
 
+    def test_a_positive_review_requires_a_real_turn_with_the_right_speaker(self):
+        options = [r.Reaction("难怪跑得这么急。", "curious"), r.Reaction("这下可以喘口气了。", "comfort")]
+        lines, roles = ["最后一班渡船。", "还好赶上了！"], ("incoming", "outgoing")
+        marks = {"甲据": "1", "甲": "猜测", "乙据": "2", "乙": "合适"}
+        answer, _ = dialogue.assess(options, marks, lines, roles)
+        self.assertIs(answer.reaction, options[1])
+        self.assertTrue(dialogue.source_visible(answer.reference, lines[1:], roles[1:]))
+        self.assertFalse(dialogue.source_visible(answer.reference, lines, roles[::-1]))
+        self.assertFalse(dialogue.source_visible(answer.reference, lines[:1], roles[:1]))
+        self.assertNotIn("渡船", repr(answer))
+        for problem in ("无", "0", "3", "2.0", None, True, {}):
+            answer, _ = dialogue.assess(options, {**marks, "乙据": problem}, lines, roles)
+            self.assertIsNone(answer.reaction)
+        missing, _ = dialogue.assess(options, {"甲": "猜测", "乙": "合适"}, lines, roles)
+        self.assertIsNone(missing.reaction)
+
+    def test_a_rapid_exchange_requires_an_attributed_overlap_before_review(self):
+        lines = ["小松鼠把松果运到哪儿了？", "坡顶上。"]
+        roles = ("incoming", "outgoing")
+        more = [*lines, "哇", "等一下", "方向反了"]
+        speakers = (*roles, "incoming", "outgoing", "outgoing")
+        self.assertTrue(dialogue.continuing(lines, roles, more, speakers))
+        self.assertFalse(dialogue.continuing(lines, roles, more, ("outgoing",) * 5))
+        self.assertFalse(dialogue.continuing(["在吗", "好呀"], roles,
+                                             ["在吗", "好呀", *more[-3:]], speakers))
+
     def test_a_style_rejection_is_local_but_sensitive_content_blocks_the_pair(self):
         text = ["花园里新来的小松鼠认路了。"]
         okay = "小家伙连路标都省了。"
@@ -324,6 +350,8 @@ class AsideReaderTests(unittest.TestCase):
 
     @staticmethod
     def packet(value):
+        if isinstance(value, dict) and value and set(value) <= {"甲", "乙"}:
+            value = {**value, **{key + "据": "1" for key in value}}
         return json.dumps({"choices": [{"message": {"content": json.dumps(value)}}]}).encode()
 
     def test_two_pass_review_preserves_roles_but_hides_first_pass_assumptions(self):
@@ -362,7 +390,7 @@ class AsideReaderTests(unittest.TestCase):
                                        refresh=lambda: (fresh, ("incoming", "outgoing")))
             self.assertIsNone(result.reaction)
             body = json.loads(request.call_args.args[3])
-            self.assertEqual(json.loads(body["messages"][1]["content"])["原文"][-1], ["用户", fresh[-1]])
+            self.assertEqual(json.loads(body["messages"][1]["content"])["原文"][-1], [2, "用户", fresh[-1]])
             request.reset_mock()
             request.side_effect = [self.packet(draft)]
             stale = self.model.decide(self.paragraph, lambda: True, **kwargs, refresh=lambda: None)

@@ -91,6 +91,7 @@ class DesktopNudge:
     semantic: bool = False
     support: tuple[bytes, ...] = field(default=(), repr=False)
     passage: bytes = field(default=b"", repr=False)
+    reference: bytes = field(default=b"", repr=False)
 
 
 def _settings_values(value: dict) -> dict:
@@ -484,6 +485,7 @@ class DesktopInteraction:
             return None
         if not still_current():
             return None
+
         def for_review():
             # A page may move during inference, especially an active chat. Re-read
             # the foreground just before evaluation, never after a tab switch.
@@ -559,7 +561,7 @@ class DesktopInteraction:
                           followable=pace == "lively" and not private and not follow)
         nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=time.monotonic(),
                              reaction=reply, page=page, rate=pace, impression=note, anchor=key, semantic=True,
-                             support=dialogue.support(lines, reply.text, speakers))
+                             support=dialogue.support(lines, reply.text, speakers), reference=decision.reference)
         dialogue.event("ready", int(private), len(reply.text), round((end - now) * 1000))
         if not self._wait_for_display:
             self.presented(nudge)
@@ -811,8 +813,9 @@ class DesktopInteraction:
                     dialogue.event("newer_text")
                 elif nudge.semantic:
                     current, roles = _dialogue_turns(fresh, rows)
-                    if (digest(dialogue.anchor(current, roles)) == nudge.anchor
-                            or dialogue.still_supported(nudge.support, current, nudge.text, roles)):
+                    if (dialogue.source_visible(nudge.reference, current, roles)
+                            and (digest(dialogue.anchor(current, roles)) == nudge.anchor
+                                 or dialogue.still_supported(nudge.support, current, nudge.text, roles))):
                         return True
                     dialogue.event("newer_text")
                 elif _anchor(fresh, rows, chat) == nudge.anchor:

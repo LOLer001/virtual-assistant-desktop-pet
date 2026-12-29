@@ -23,6 +23,7 @@ from .workflows import private_input
 class Decision:
     reason: str
     reaction: reactions.Reaction | None = field(default=None, repr=False)
+    reference: bytes = field(default=b"", repr=False)
 
 
 # Describe the situation before writing. These are conversational functions,
@@ -53,11 +54,41 @@ SINGLE_SCHEMA = {
 VERDICTS = ("合适", "离题", "语气不合", "生硬", "复述", "认错人", "多余追问", "猜测", "信息不足")
 
 
-def review_schema(count: int) -> dict:
-    keys = ["甲", "乙"][:count]
-    return {"type": "object", "properties": {
-        key: {"type": "string", "enum": list(VERDICTS)} for key in keys
-    }, "required": keys, "additionalProperties": False}
+def review_schema(count: int, size: int) -> dict:
+    if count not in (1, 2) or not 1 <= size <= 6:
+        raise ValueError("review size")
+    properties = {}
+    for key in ("甲", "乙")[:count]:
+        properties[key + "据"] = {"type": "string", "enum": [str(i + 1) for i in range(size)] + ["无"]}
+        properties[key] = {"type": "string", "enum": list(VERDICTS)}
+    return {"type": "object", "properties": properties, "required": list(properties),
+            "additionalProperties": False}
+
+
+def assess(options: list[reactions.Reaction], result: object, lines: list[str],
+           speakers: tuple[str, ...]) -> tuple[Decision, tuple[str, ...]]:
+    """Tie each verdict to a visible, attributed source. Only its digest leaves the worker."""
+    if (not isinstance(result, dict) or len(lines) != len(speakers)
+            or not 1 <= len(lines) <= 6 or len(options) not in (1, 2)):
+        return Decision("invalid"), ()
+    specs = review_schema(len(options), len(lines))["properties"]
+    if set(result) != set(specs) or any(result[k] not in v["enum"] for k, v in specs.items()):
+        return Decision("invalid"), ()
+    verdict = {}
+    for key in ("甲", "乙")[:len(options)]:
+        verdict[key] = result[key] if result[key + "据"] != "无" else "信息不足"
+    decision = reviewed(options, verdict)
+    if decision.reaction:
+        key = next(k for k in verdict if verdict[k] == "合适")
+        index = int(result[key + "据"]) - 1
+        reference = digest(anchor([lines[index]], (speakers[index],)))
+        decision = Decision("speak", decision.reaction, reference)
+    return decision, tuple(verdict.values())
+
+
+def source_visible(reference: bytes, lines: list[str], speakers: tuple[str, ...]) -> bool:
+    return bool(reference and len(lines) == len(speakers) and any(
+        digest(anchor([text], (speaker,))) == reference for speaker, text in zip(speakers, lines)))
 
 
 # These are interface and privacy exclusions. They do not decide the topic or mood.
@@ -267,6 +298,14 @@ def continuing(original: list[str], roles: tuple[str, ...], current: list[str], 
         shared = old[match.a:match.a + match.size]
         if len(_NONSEMANTIC.sub("", shared)) >= 12 and re.search(r"[一-鿿]{3}|[a-zA-Z]{5}", shared):
             return True
+    # A fast exchange can add several short messages while drafting.
+    # Require two substantive adjacent turns with both speakers in order.
+    if len(original) >= 2 and len(current) >= 4:
+        pair = original[-2:]
+        if sum(len(_NONSEMANTIC.sub("", line)) for line in pair) >= 12:
+            for i in range(len(current) - 2):
+                if anchor(pair, roles[-2:]) == anchor(current[i:i+2], now_roles[i:i+2]):
+                    return True
     # Permit an overlapping exchange even if a new message arrived while drafting.
     # Never join two conversations on a lone short acknowledgement.
     for extra in range(min(2, len(current) - 1) + 1):
@@ -389,7 +428,7 @@ def reviewed(options: list[reactions.Reaction], verdict: object) -> Decision:
     """A separate pass sees only the actual scene and safe candidate captions."""
     if not isinstance(verdict, dict) or not 1 <= len(options) <= 2:
         return Decision("invalid")
-    fields = review_schema(len(options))["required"]
+    fields = ("甲", "乙")[:len(options)]
     if set(verdict) != set(fields) or any(verdict[k] not in VERDICTS for k in fields):
         return Decision("invalid")
     event("verdict", *(VERDICTS.index(verdict[k]) for k in fields))

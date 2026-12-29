@@ -374,6 +374,22 @@ class AmbientCycleTests(unittest.TestCase):
         self.controller.reader.aside.assert_called_once()
         self.launch.assert_not_called()
 
+    def test_the_detail_behind_a_reaction_must_still_be_visible_even_with_identical_tail(self):
+        lines = ["雪地里有一排脚印。", "往左边看。", "是不是还在？", "应该就在这附近。"]
+        roles = ("incoming", "outgoing", "incoming", "outgoing")
+        reaction = Reaction("小脚印拐了个弯。", "curious")
+        decision, _ = desk.dialogue.assess([reaction], {"甲据": "1", "甲": "合适"}, lines, roles)
+        self.controller.observe()
+        base = self.advance()
+        note = desk.DesktopNudge(reaction.text, reaction=reaction, page=base.page, impression=base.impression,
+                                 semantic=True, anchor=digest(desk.dialogue.anchor(lines, roles)),
+                                 reference=decision.reference)
+        self.match.return_value = None
+        with patch.object(desk, "_dialogue_turns", return_value=(lines, roles)) as read:
+            self.assertTrue(self.controller.confirm(note))
+            read.return_value = (["窗外有一只大雁。", *lines[1:]], roles)
+            self.assertFalse(self.controller.confirm(note))
+
     def test_gui_validates_the_reviewed_paragraph_once_and_ignores_unrelated_controls(self):
         self.controller._wait_for_display = True
         self.match.return_value = None
