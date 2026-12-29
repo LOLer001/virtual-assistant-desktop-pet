@@ -197,6 +197,30 @@ def _passage_id(lines: list[str]) -> bytes:
     return digest(content) if content else b""
 
 
+def _passage_visible(expected: bytes, body: str, *, ocr: bool) -> bool:
+    """Allow a neighbouring headline to change the selection, not a fact in the passage."""
+    if not expected or not body or reactions.blocked(body):
+        return False
+    selected = reactions.prose(body, ocr=ocr)
+    if not selected:
+        return False
+    if _passage_id(selected) == expected:
+        return True
+    # Reranking or a narrower window can move a whole paragraph out of the
+    # three selected rows. Look for its complete normalized text, in order.
+    # Keep the end of the current selection in it: newer conclusions win.
+    latest = re.sub(r"\s+", "", unicodedata.normalize("NFKC", selected[-1]))
+    if len(latest) < 6:
+        return False
+    rows = [re.sub(r"\s+", "", unicodedata.normalize("NFKC", raw)) for raw in body.splitlines()]
+    for end in range(len(rows), 0, -1):
+        for start in range(max(0, end - 8), end):
+            part = "".join(rows[start:end])
+            if len(part) >= 12 and latest in part and digest(part) == expected:
+                return True
+    return False
+
+
 def _anchor(window, rows, chat: bool) -> bytes:
     """A short-lived comparison only. Neither the screen nor a transcript leaves the worker."""
     if chat and not lively.workbench(window.app.casefold()):
@@ -807,8 +831,7 @@ class DesktopInteraction:
                     # Clock text, sidebars or a blinking caret may have changed.
                     # A paraphrase should not have to repeat a keyword to survive.
                     body = _reading_area(fresh, rows, False)
-                    chosen = reactions.prose(body, ocr=fresh.text_origin == "ocr")
-                    if not chat and _passage_id(chosen) == nudge.passage:
+                    if not chat and _passage_visible(nudge.passage, body, ocr=fresh.text_origin == "ocr"):
                         return True
                     dialogue.event("newer_text")
                 elif nudge.semantic:

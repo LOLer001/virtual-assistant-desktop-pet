@@ -408,6 +408,19 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertEqual(desk._passage_id(["雨夜，", "有灯。"]), desk._passage_id(["雨夜，有灯。"]))
         self.assertNotEqual(desk._passage_id(["已经完成。"]), desk._passage_id(["尚未完成。"]))
 
+    def test_entire_passage_can_reflow_but_must_include_the_current_conclusion(self):
+        source = ["池塘里的鸭子排着队，", "游过了开满荷花的小桥。"]
+        proof = desk._passage_id(source)
+        heading = "这是一篇沿着小河散步时写的短短游记。"
+        reflow = heading + "\n池塘\n里的鸭子排着队，\n游过了开满荷花的小桥。"
+        self.assertNotEqual(desk._passage_id(desk.reactions.prose(reflow, ocr=True)), proof)
+        self.assertTrue(desk._passage_visible(proof, reflow, ocr=True))
+        for changed in (reflow.replace("游过了", "没游过"), reflow.replace("池塘", "果园"),
+                        reflow + "\n后来才发现那群鸭子没有过桥，而是拐到了旁边的小水沟。",
+                        reflow + "\n验证码", ""):
+            self.assertFalse(desk._passage_visible(proof, changed, ocr=True))
+        self.assertFalse(desk._passage_visible(b"", reflow, ocr=True))
+
     def test_minor_pixel_change_is_not_an_automatic_rejection(self):
         self.match.return_value = None
         self.controller.observe()
