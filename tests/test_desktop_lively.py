@@ -109,6 +109,7 @@ class LivelyControllerTests(unittest.TestCase):
         self.controller.reader_path.write_text("{}", encoding="utf8")
         self.controller.reader = Mock()
         self.controller.reader.aside.return_value = None
+        self.controller.reader.decide.return_value = desk.dialogue.Decision("quiet")
         self.now = 200
         self.target = sense.WindowTarget(44, 17, "codex.exe", "写作")
         self.source = "给短片调整一下镜头顺序。"
@@ -136,7 +137,8 @@ class LivelyControllerTests(unittest.TestCase):
         self.now += step
         return self.controller.observe()
 
-    def test_active_workbench_can_respond_without_inference_or_command_execution(self):
+    def test_offline_active_workbench_can_respond_without_inference_or_command_execution(self):
+        self.controller.reader_path = self.controller.reader_path.with_name("absent")
         self.source = "正在调整工具图标的布局和边距。"
         self.assertIsNone(self.read(0))
         self.assertIsNone(self.read(1))
@@ -159,7 +161,8 @@ class LivelyControllerTests(unittest.TestCase):
         self.assertIsNone(returned[0].app_id)
         self.launch.assert_not_called()
 
-    def test_new_content_same_scene_can_get_a_different_line_after_pause(self):
+    def test_offline_new_content_same_scene_can_get_a_different_line_after_pause(self):
+        self.controller.reader_path = self.controller.reader_path.with_name("absent")
         self.source = "我打算修改按钮图标的布局和对齐。"
         self.read(0)
         first = self.read(7)
@@ -176,7 +179,8 @@ class LivelyControllerTests(unittest.TestCase):
     def test_chat_keeps_the_topic_and_never_uses_an_emote_as_a_caption(self):
         self.target = sense.WindowTarget(45, 17, "weixin.exe", "微信")
         self.source = "小草长得可真快呀。\n刚好能躲在树荫下面。"
-        self.controller.reader.aside.return_value = reactions.Reaction("咦？", "curious", emote_only=True)
+        self.controller.reader.decide.return_value = desk.dialogue.Decision(
+            "speak", reactions.Reaction("小草都能乘树荫了，我也想挤个位置。", "love"))
         self.read(0)
         result = self.read(7)
         self.assertFalse(result.reaction.emote_only)
@@ -225,7 +229,8 @@ class LivelyControllerTests(unittest.TestCase):
         self.controller.reader.aside.assert_not_called()
         self.launch.assert_not_called()
 
-    def test_old_task_cannot_outvote_the_last_request_in_a_workbench(self):
+    def test_offline_old_task_cannot_outvote_the_last_request_in_a_workbench(self):
+        self.controller.reader_path = self.controller.reader_path.with_name("absent")
         self.source = "上一个任务要改手机的价格对比。\n现在要看键盘输入延迟的问题。"
         self.read(0)
         result = self.read(8)
@@ -235,17 +240,19 @@ class LivelyControllerTests(unittest.TestCase):
         self.assertFalse(result.reaction.emote_only)
         self.controller.reader.aside.assert_not_called()
 
-    def test_unfamiliar_topic_pairs_reach_the_reader_without_source_or_identity(self):
+    def test_workbench_gives_the_local_reader_the_relationship_between_objects(self):
         self.source = "小松鼠请美术同事看看背景和分辨率之间的关系。"
-        self.controller.reader.aside.return_value = reactions.Reaction("换分辨率以后，背景的细节还能看清吗？", "curious")
+        self.controller.reader.decide.return_value = desk.dialogue.Decision(
+            "speak", reactions.Reaction("换分辨率以后，背景的细节还能看清吗？", "curious"))
         self.read(0)
         result = self.read(8)
         self.assertIn("分辨率", result.text)
         self.assertIn("背景", result.text)
-        args = self.controller.reader.aside.call_args
-        self.assertIsNone(args.args[1])
-        self.assertNotIn("同事", repr(args.args[0]))
-        self.assertNotIn("之间的关系", repr(args.args[0]))
+        args = self.controller.reader.decide.call_args
+        self.assertEqual(args.args[0], [self.source])
+        self.assertFalse(args.kwargs["private"])
+        self.assertNotIn("同事", result.text)
+        self.controller.reader.aside.assert_not_called()
         self.launch.assert_not_called()
 
     def test_unrelated_or_emote_only_readings_do_not_turn_into_a_peek(self):
@@ -254,11 +261,13 @@ class LivelyControllerTests(unittest.TestCase):
                                    reactions.Reaction("分辨率真有意思。", "happy"))):
             self.source = "分辨率和背景需要一起考虑。" + ("今天", "昨天", "改过")[i]
             self.target = sense.WindowTarget(56 + i, 18, "codex.exe", f"选择 {i}")
-            self.controller.reader.aside.return_value = reply
+            result = desk.dialogue.validate({"action": "接话", "evidence": "分辨率", "reply": reply.text, "mood": "好奇"},
+                                            [self.source], private=False)
+            self.controller.reader.decide.return_value = result
             self.stamp = b"source" + bytes([i])
             self.read(62)
             self.assertIsNone(self.read(8))
-        self.assertGreaterEqual(self.controller.reader.aside.call_count, 1)
+        self.assertEqual(self.controller.reader.decide.call_count, 3)
         self.launch.assert_not_called()
 
     def test_bilibili_visible_body_takes_priority_over_heading(self):
@@ -279,12 +288,14 @@ class LivelyControllerTests(unittest.TestCase):
         self.assertIsNone(self.read(8))
         self.controller.reader.aside.assert_not_called()
 
-    def test_model_does_not_see_plain_receipts(self):
+    def test_explicit_silence_does_not_fall_back_to_a_canned_reply(self):
         self.target = sense.WindowTarget(45, 17, "weixin.exe", "微信")
         self.source = "文件已收到，多谢。\n等会确认会议的时间。"
         self.read(0)
         self.assertIsNone(self.read(7))
         self.controller.reader.aside.assert_not_called()
+
+        self.controller.reader.decide.assert_called_once()
 
     def test_an_ignored_client_never_gets_a_lively_fallback(self):
         self.controller.ignore(self.target)
@@ -292,6 +303,8 @@ class LivelyControllerTests(unittest.TestCase):
         self.read(0)
         self.assertIsNone(self.read(7))
         self.controller.reader.aside.assert_not_called()
+
+        self.controller.reader.decide.assert_not_called()
 
     def test_no_software_launch_before_two_reads_even_on_lively(self):
         self.target = sense.WindowTarget(10, 21, "notepad.exe", "一张纸")
@@ -344,14 +357,12 @@ class GlanceTests(unittest.TestCase):
     def test_glance_only_after_a_real_reaction_and_shows_exactly_once(self):
         ui = self.ui
         self.deliver(self.nudge)
-        self.assertTrue(ui.glancing)
-        ui.pet._preview_animation.assert_called_once_with("native-peek")
-        ui._step(100.2)
+        self.assertFalse(ui.glancing)
+        ui.pet._preview_animation.assert_not_called()
+        ui._step(100.1)
         ui._show_thought.assert_not_called()
         ui.controller.presented.assert_not_called()
-        ui._step(101.2)
-        ui._show_thought.assert_not_called()
-        ui._step(101.5)
+        ui._step(100.3)
         self.assertFalse(ui.glancing)
         self.assertIsNone(ui.pending_reaction)
         ui._show_thought.assert_called_once_with(self.reaction.text, mood="curious", reaction=self.reaction)
@@ -359,7 +370,7 @@ class GlanceTests(unittest.TestCase):
         self.assertEqual(ui.replies, 1)
         self.assertEqual(ui.status_line(), "互动 · 活泼")
 
-    def test_recheck_during_peek_without_spending_a_turn_on_a_stale_answer(self):
+    def test_recheck_precedes_peek_without_spending_a_turn_on_a_stale_answer(self):
         for outcome in (False, True):
             self.ui.pool = Mock()
             checked = Future()
@@ -369,6 +380,8 @@ class GlanceTests(unittest.TestCase):
             self.ui._step(101)
             self.ui.pool.submit.assert_called_once_with(self.ui.controller.confirm, item)
             self.ui._step(101.5)
+            self.assertFalse(self.ui.glancing)
+            self.ui.pet._preview_animation.assert_not_called()
             self.ui._show_thought.assert_not_called()
             checked.set_result(outcome)
             self.ui._step(101.8)
@@ -406,9 +419,13 @@ class GlanceTests(unittest.TestCase):
         ui._step(101.5)
         self.assertTrue(ui.glancing)
         self.assertTrue(ui.visible)
-        ui._guard_thought(104.4)
+        ui.pet._preview_animation.assert_called_once_with("native-peek")
+        ui._perform.assert_not_called()
+        ui._guard_thought(103)
+        ui._perform.assert_called_once_with(self.reaction)
+        ui._guard_thought(105.9)
         self.assertTrue(ui.glancing)
-        ui._guard_thought(104.6)
+        ui._guard_thought(106.1)
         self.assertFalse(ui.glancing)
         self.assertTrue(ui.visible)
         ui.controller.presented.assert_called_once()

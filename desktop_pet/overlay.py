@@ -28,7 +28,7 @@ except ImportError:  # The headless panel uses read_status without a display too
     tk = ttk = None
 import webbrowser
 
-from . import cloud_link, desktop_screensense
+from . import cloud_link, desktop_dialogue, desktop_screensense
 from .bubble_surface import BUBBLE_INSET, BubbleSurface
 from .desktop_attention import RHYTHMS, RHYTHM_NAMES, page_id
 from .desktop_reactions import Reaction
@@ -1472,6 +1472,7 @@ class _DesktopOverlay:
     glancing = False
     glance_ends = 0.0
     pending_reaction: tuple[DesktopNudge, float] | None = None
+    after_peek: tuple[float, Reaction] | None = None
     in_focus = False
     source_page = b""
     _tick_failed = False
@@ -1675,7 +1676,7 @@ class _DesktopOverlay:
 
     def _can_present(self, nudge: DesktopNudge, now: float) -> bool:
         if (self.pet.status.activity == "focus" or not self.enabled.get() or self.visible
-                or now - nudge.created_at > 4):
+                or now - nudge.created_at > 5):
             return False
         target = desktop_screensense.foreground_target()
         return bool(target and page_id(target) == nudge.page and desktop_screensense.user_present()
@@ -1687,17 +1688,15 @@ class _DesktopOverlay:
         if (not nudge.reaction or not nudge.reaction.text.strip() or nudge.reaction.emote_only
                 or not self._can_present(nudge, now)):
             return
-        # Let the 1.33 s peek play through. Keep the badge readable while
-        # the first part of the bubble is visible, not only for half a second.
-        self.pending_reaction = nudge, now + 1.35
-        self.glance_ends = now + 4.5
-        self.glancing = True
-        self.pet._draw_status()
-        if not self.pet.hovered:
-            self.pet._preview_animation("native-peek" if "native-peek" in self.pet.animations else "review")
+        # A changing page may still revoke a pending thought. Finish the worker
+        # check before the user sees any promise of a bubble.
+        self.pending_reaction = nudge, now + 0.2
+        if nudge.impression:
+            self._submit("confirm", self.controller.confirm, nudge)
 
     def _clear_glance(self) -> None:
         self.pending_reaction = None
+        self.after_peek = None
         if self.glancing:
             self.glancing = False
             self.pet._draw_status()
@@ -1708,12 +1707,22 @@ class _DesktopOverlay:
         reaction = nudge.reaction
         sticker = not self.replies or random() < RHYTHMS[nudge.rate].expressions
         if self._show_thought(reaction.text, mood=reaction.mood if sticker else "", reaction=reaction):
+            if self.visible:
+                self.glancing = True
+                self.glance_ends = now + 4.5
+                self.pet._draw_status()
+                desktop_dialogue.event("peek", int(nudge.semantic))
+                if not self.pet.hovered:
+                    self.pet._preview_animation("native-peek" if "native-peek" in self.pet.animations else "review")
+                    self.after_peek = now + 1.35, reaction
+            desktop_dialogue.event("displayed", int(nudge.semantic), len(reaction.text), int(sticker))
             self.controller.presented(nudge)
             self.replies += 1
             self.source_page = nudge.page
             self.check_page_at = now + 0.45
             self.next_idle_thought = now + uniform(260, 425)
-            self._perform(reaction)
+            if not self.after_peek:
+                self._perform(reaction)
 
     def _answer(self, reaction: Reaction) -> None:
         if not self.visible or not reaction.answer or self.pet.status.activity == "focus":
@@ -1726,6 +1735,11 @@ class _DesktopOverlay:
             self._perform(response)
 
     def _guard_thought(self, now: float) -> None:
+        if self.after_peek and now >= self.after_peek[0]:
+            _, expression = self.after_peek
+            self.after_peek = None
+            if not self.pet.hovered and now < self.glance_ends:
+                self._perform(expression)
         if self.glancing and now >= self.glance_ends:
             self._clear_glance()
         if self.source_page and now >= self.check_page_at:
@@ -1780,9 +1794,8 @@ class _DesktopOverlay:
         if self.pending_reaction is not None:
             nudge, due = self.pending_reaction
             if not self._ready() or not self._can_present(nudge, now):
+                desktop_dialogue.event("timeout" if now - nudge.created_at > 5 else "hidden")
                 self._clear_glance()
-            elif nudge.impression and self.job is None and now >= due - 0.42:
-                self._submit("confirm", self.controller.confirm, nudge)
             elif now >= due:
                 if nudge.impression:
                     if self.job is None or not self.job[2].done():
@@ -1791,6 +1804,7 @@ class _DesktopOverlay:
                     self.job = None
                     if (kind != "confirm" or epoch != self.epoch or future.cancelled()
                             or future.exception() is not None or not future.result()):
+                        desktop_dialogue.event("cancelled")
                         self._clear_glance()
                         self.next_check = now
                         return

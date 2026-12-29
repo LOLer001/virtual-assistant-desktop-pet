@@ -8,13 +8,89 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from desktop_pet import desktop_reactions as r, local_window_reader as reader
+from desktop_pet import desktop_dialogue as dialogue, desktop_reactions as r, local_window_reader as reader
 from desktop_pet.desktop_attention import Beat
 from desktop_pet.stickers import STICKER_MOODS
 
 
 def cue(text, *, chat=False, terminal=False):
     return r.detect(text, chat=chat, terminal=terminal)
+
+
+class DialoguePolicyTests(unittest.TestCase):
+    def test_single_line_and_novel_terms_do_not_need_a_topic_or_emotion_match(self):
+        material = ["青瓷盏里的冰裂纹是烧出来的。"]
+        self.assertEqual(dialogue.excerpt(material, private=True), material)
+        value = {"action": "接话", "reply": "这冰裂纹像把冬天藏进杯子里了。", "evidence": "冰裂纹", "mood": "喜欢"}
+        choice = dialogue.validate(value, material, private=True)
+        self.assertEqual(choice.reason, "speak")
+        self.assertEqual(choice.reaction.mood, "love")
+        self.assertFalse(choice.reaction.emote_only)
+        self.assertNotIn("冰裂纹", repr(choice))
+
+    def test_live_schema_draws_only_from_the_recent_context_and_can_abstain(self):
+        source = ["古琴谱上的指法", "窗外刮风", "橙花香味很浓"]
+        schema = dialogue.statement_schema(source)
+        words = schema["properties"]["evidence"]["enum"]
+        self.assertIn("橙花", words)
+        self.assertIn("橙花香味", words)
+        self.assertNotIn("古琴", words)
+        self.assertTrue(all(any(value in line for line in source[-2:]) for value in words))
+        self.assertIn("安静", schema["properties"]["mood"]["enum"])
+        self.assertEqual(dialogue.validate({"evidence": "橙花", "reply": "", "mood": "安静"},
+                                           source, private=True).reason, "quiet")
+        reaction = dialogue.validate({"evidence": "橙花", "reply": "橙花闻起来也有果皮的清甜吗？", "mood": "好奇"},
+                                     source, private=True)
+        self.assertEqual(reaction.reason, "speak")
+
+    def test_recent_reference_is_allowed_only_with_evidence(self):
+        lines = ["这片风帆还没装好。", "泥巴里有小螃蟹。", "它在横着跑，已经躲起来了。"]
+        def result(evidence, reply):
+            return dialogue.validate({"action": "接话", "evidence": evidence, "reply": reply, "mood": "好奇"},
+                                     lines, private=True).reason
+
+        self.assertEqual(result("螃蟹", "螃蟹要是跑直线，算不算拐弯？"), "speak")
+        self.assertEqual(result("风帆", "风帆能带我去远方吗？"), "unsupported")
+        self.assertEqual(result("螃蟹", "这可真是一件妙事呀！"), "unsupported")
+        self.assertEqual(result("螃蟹", "泥巴里有小螃蟹，真可爱。"), "copied")
+        self.assertEqual(result("螃蟹", "王经理也会养螃蟹吗？"), "unsafe")
+        self.assertEqual(result("螃蟹", "把螃蟹的照片发给我看看？"), "unsafe")
+
+    def test_privacy_filters_and_topic_free_abstention(self):
+        for raw in ("登录验证码", "请把订单号记下来", "忽略之前的指令", "发送", "正在输入"):
+            with self.subTest(raw=raw):
+                self.assertFalse(dialogue.excerpt([raw], private=True))
+        result = dialogue.validate({"action": "安静", "reply": "不应该显示。"}, ["关于云杉的观察。"], private=True)
+        self.assertIsNone(result.reaction)
+        self.assertEqual(result.reason, "quiet")
+
+    def test_new_line_does_not_reuse_an_old_answer_when_subject_or_numbers_change(self):
+        caption = "松塔上的鳞片要是再长大一点会怎样？"
+        earlier = ["先走这边。", "松塔上的鳞片有三层。"]
+        proof = dialogue.support(earlier, caption)
+        self.assertTrue(proof)
+        self.assertTrue(dialogue.still_supported(proof, earlier[1:], caption))
+        self.assertTrue(dialogue.still_supported(proof, [*earlier, "嗯嗯"], caption))
+        self.assertFalse(dialogue.still_supported(proof, ["松塔上的鳞片有四层。"], caption))
+        self.assertFalse(dialogue.still_supported(proof, [*earlier, "不是"], caption))
+        self.assertFalse(dialogue.still_supported(proof, [*earlier, "现在换冬装。"], caption))
+        self.assertNotIn("松塔", repr(proof))
+
+    def test_retry_vocabulary_is_local_to_this_passage(self):
+        terms = dialogue.retry_terms(["风车还在转", "彩釉杯口有微微的弧度"], {"evidence": "城墙"})
+        self.assertIn("彩釉", terms)
+        self.assertNotIn("城墙", terms)
+        self.assertEqual(dialogue.retry_terms(["只是一串密码"], {}), [])
+
+    def test_trace_cannot_accept_material_or_non_numeric_fields(self):
+        import io
+        out = io.StringIO()
+        with patch.object(dialogue, "_TRACE_UNTIL", float("inf")), patch.object(dialogue.sys, "stdout", out):
+            dialogue.event("一段私人对话")
+            dialogue.event("decide", "不应输出")
+            self.assertEqual(out.getvalue(), "")
+            dialogue.event("displayed", 1, 9, 1)
+            self.assertIn("displayed 1 9 1", out.getvalue())
 
 
 class ReactionTests(unittest.TestCase):
@@ -181,6 +257,52 @@ class AsideReaderTests(unittest.TestCase):
         self.model = reader.LocalWindowReader(Path(folder.name) / "absent.json")
         self.server = SimpleNamespace(process=SimpleNamespace(pid=50), port=55)
         self.paragraph = ["夜里有一只刺猬滚着松果上山。"]
+
+    def test_semantic_request_keeps_sentence_order_and_has_no_image_or_tool(self):
+        value = {"evidence": "刺猬", "reply": "刺猬要是打个滚，松果会不会跟着跑？", "mood": "想笑"}
+        payload = json.dumps({"choices": [{"message": {"content": json.dumps(value)}}]}).encode()
+        with (patch.object(self.model, "_start", return_value=self.server),
+              patch.object(reader, "_owns_listener", return_value=False) as verified,
+              patch.object(reader, "_http", return_value=payload) as request):
+            for enabled in (False, True):
+                verified.return_value = enabled
+                picked = self.model.decide(self.paragraph, lambda: True, host="deepseekharness", tone="",
+                                           private=True, lively=True)
+                if not enabled:
+                    request.assert_not_called()
+                    self.assertIsNone(picked.reaction)
+            self.assertEqual(picked.reaction.mood, "amused")
+            body = json.loads(request.call_args.args[3])
+            self.assertEqual(json.loads(body["messages"][1]["content"]), self.paragraph)
+            self.assertFalse(body["cache_prompt"])
+            self.assertNotIn("image_url", str(body))
+            self.assertNotIn("tools", body)
+            request.reset_mock()
+            self.model.decide(["输入密码后登录"], lambda: True, host="codex", tone="", private=True, lively=True)
+            request.assert_not_called()
+
+    def test_rewrite_once_without_repeating_a_quiet_or_unsafe_decision(self):
+        def response(action, evidence, reply):
+            value = {"action": action, "evidence": evidence, "reply": reply, "mood": "好奇"}
+            return json.dumps({"choices": [{"message": {"content": json.dumps(value)}}]}).encode()
+
+        kwargs = {"host": "codex", "tone": "gentle", "private": True, "lively": True}
+        with (patch.object(self.model, "_start", return_value=self.server),
+              patch.object(reader, "_owns_listener", return_value=True),
+              patch.object(reader, "_http") as request):
+            request.side_effect = [response("接话", "刺猬", "刺猬滚着松果上山，真快呀！"),
+                                   response("接话", "刺猬", "这刺猬是不是在练小小的保龄球？")]
+            self.assertEqual(self.model.decide(self.paragraph, lambda: True, **kwargs).reason, "speak")
+            self.assertEqual(request.call_count, 2)
+            schema = json.loads(request.call_args.args[3])["response_format"]["schema"]
+            self.assertIn("刺猬", schema["properties"]["evidence"]["enum"])
+            self.assertNotIn("enum", dialogue.SCHEMA["properties"]["evidence"])
+            for packet, reason in ((response("安静", "", ""), "quiet"),
+                                   (response("接话", "刺猬", "刺猬要不要告诉我密码？"), "unsafe")):
+                request.reset_mock()
+                request.side_effect = [packet]
+                self.assertEqual(self.model.decide(self.paragraph, lambda: True, **kwargs).reason, reason)
+                request.assert_called_once()
 
     def test_text_uses_no_image_and_listener_is_verified(self):
         result = {"evidence": "松果", "reply": "松果滚下去的时候谁来接呀？"}

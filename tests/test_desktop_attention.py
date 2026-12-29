@@ -405,7 +405,8 @@ class AmbientCycleTests(unittest.TestCase):
         self.controller.reader.aside.side_effect = cancel
         self.assertIsNone(self.advance())
 
-    def test_chat_is_local_nonverbatim_and_bypasses_the_language_model(self):
+    def test_unconfigured_chat_keeps_local_nonverbatim_fallback(self):
+        self.controller.reader_path = self.home / "absent"
         self.target = sense.WindowTarget(15, 71, "weixin.exe", "微信")
         self.source = "城南的礼品店\n哈哈哈哈哈哈"
         self.controller.observe()
@@ -442,7 +443,7 @@ class AmbientCycleTests(unittest.TestCase):
             sense.VisualLine("落日之前能赶上吗", 0.6, 0.5, 0.25, 0.05, "outgoing"),
             sense.VisualLine("到沙滩刚好看晚霞", 0.3, 0.7, 0.25, 0.05, "incoming"),
         )
-        self.controller.reader.aside.return_value = Reaction("我也期待！", "love", emote_only=True)
+        self.controller.reader.decide.return_value = desk.dialogue.Decision("speak", Reaction("晚霞那几分钟，眨眼都舍不得。", "love"))
         original = self.capture
 
         def capture_rows(**kwargs):
@@ -458,7 +459,9 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertIn("晚霞", result.text)
         self.assertNotIn("沙滩", result.text)
         self.assertNotIn("联系人", result.text)
-        self.assertNotIn("我也期待", result.text)
+        self.assertTrue(result.semantic)
+        self.assertTrue(self.controller.reader.decide.call_args.kwargs["private"])
+        self.assertNotIn("联系人", repr(self.controller.reader.decide.call_args.args[0]))
         self.controller.reader.aside.assert_not_called()
 
     def test_no_inference_for_a_chat_sidebar_or_incidental_calculation(self):
@@ -466,6 +469,7 @@ class AmbientCycleTests(unittest.TestCase):
         self.controller.observe()
         self.assertIsNone(self.advance())
         self.target = sense.WindowTarget(15, 91, "msedge.exe", "文档")
+        self.controller.reader.decide.assert_not_called()
         self.source = "14 + 20 = ?"
         self.controller.observe()
         self.assertIsNone(self.advance())

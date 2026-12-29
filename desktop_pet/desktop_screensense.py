@@ -55,7 +55,7 @@ _PRIVATE_APPS = {"lockapp.exe", "logonui.exe", "consent.exe", "credentialuibroke
 _OWN_TITLES = {"虚拟助手桌宠", "大肥鱼桌宠", "白龙娘桌宠"}
 _HAN_SPACES = re.compile(r"(?<=[\u3400-\u9fff，。！？、：]) +(?=[\u3400-\u9fff，。！？、：])")
 _OCR_LIMIT = 1400
-_CHAT_APPS = {"weixin.exe", "wechat.exe", "wechatappex.exe"}
+_CHAT_APPS = {"weixin.exe", "wechat.exe", "wechatappex.exe", "qq.exe", "qqnt.exe", "tim.exe"}
 _CHANGE_THRESHOLD = 6
 _LOCK = threading.Lock()
 
@@ -534,7 +534,8 @@ def _chat_lane(frame: Image.Image, box: tuple[int, int, int, int]) -> str:
     points = ((left - inset, mid_y), (right + inset, mid_y), (mid_x, top - inset), (mid_x, bottom + inset))
     pixels = [frame.getpixel((x, y)) for x, y in points if 0 <= x < w and 0 <= y < h]
     green = sum(g - r >= 15 and g - b >= 13 for r, g, b in pixels)
-    if mid_x > w * .40 and green >= 2:
+    blue = sum(b - r >= 20 and b - g >= 5 and g - r >= 8 for r, g, b in pixels)
+    if mid_x > w * .40 and (green >= 2 or blue >= 3):
         return "outgoing"
     outer_y = max(0, top - (bottom - top) * 2)
     inside = [r for r, g, b in pixels if max(r, g, b) - min(r, g, b) <= 7]
@@ -613,8 +614,9 @@ def _chat_bubble_boxes(frame: Image.Image):
             if count < area * .00016 or count > area * .30:
                 continue
             green = g - r >= 15 and g - b >= 13 and r >= 25
-            grey = max(color) - min(color) <= 6 and 40 < r < 248
-            if not (green if lane == "outgoing" else grey):
+            blue = b - r >= 20 and b - g >= 5 and g - r >= 8
+            grey = max(color) - min(color) <= 6 and r > 40
+            if not ((green or blue) if lane == "outgoing" else grey):
                 continue
             masks = [channel.crop((x0, y0, x1, h)).point([255 if x == value else 0 for x in range(256)])
                      for channel, value in zip(rgb, color)]

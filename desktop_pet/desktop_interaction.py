@@ -12,7 +12,8 @@ import re
 import time
 import unicodedata
 
-from . import desktop_context as context, desktop_lively as lively, desktop_reactions as reactions, desktop_screensense, desktop_ufo
+from . import desktop_context as context, desktop_dialogue as dialogue, desktop_lively as lively
+from . import desktop_reactions as reactions, desktop_screensense, desktop_ufo
 from .desktop_attention import Attention, Impression, RHYTHMS, digest, page_id
 from .local_window_reader import LocalWindowReader
 from .settings import read_json, write_json
@@ -87,6 +88,8 @@ class DesktopNudge:
     rate: str = "natural"
     impression: Impression | None = field(default=None, repr=False)
     anchor: bytes = field(default=b"", repr=False)
+    semantic: bool = False
+    support: tuple[bytes, ...] = field(default=(), repr=False)
 
 
 def _settings_values(value: dict) -> dict:
@@ -154,6 +157,24 @@ def _chat_material(window, rows: list[dict[str, str]]) -> list[str]:
              if 0.24 <= line.x < 0.83 and 0.15 < line.y < 0.86 and line.width > 0.075
              and len(re.findall(r"[\u3400-\u9fff]", line.text)) >= 5]
     return reactions.chat_excerpt([{"位置": "正文", "文字": value} for value in lines[-2:]])
+
+
+def _dialogue_lines(window, rows) -> list[str]:
+    app = window.app.casefold()
+    if reactions.is_chat(app, window.title) and not lively.workbench(app):
+        return dialogue.active_chat(window, rows)
+    lines = _reading_area(window, rows, True).splitlines()
+    return dialogue.excerpt(lines, private=False)
+
+
+def _support(text: str, reply: str) -> tuple[bytes, ...]:
+    """Keep only digests of visible clauses that support a public passage."""
+    clauses = []
+    for part in re.split(r"[。？！!?\n]", text):
+        if (len(part) >= 7 and any(term in reply for term in re.findall(r"(?=([一-鿿]{2}))", part)
+                                   if not re.search(r"[我你他这在的有个着是也了和]", term))):
+            clauses.append(digest(re.sub(r"[\s，,]", "", part)))
+    return tuple(clauses[-3:])
 
 
 def _anchor(window, rows, chat: bool) -> bytes:
@@ -394,7 +415,8 @@ class DesktopInteraction:
             return DesktopNudge(f"我看到「{heading}」了。这次只读到了窗口标题。")
         return DesktopNudge("窗口找到了，这次没有读到可用的内容。")
 
-    def _same_body(self, target, stamp: bytes, lines: list[str], still_current, reply: str = "") -> bool:
+    def _same_body(self, target, stamp: bytes, lines: list[str], still_current, reply: str = "",
+                   *, conversation: bool = False) -> bool:
         # A caret, media player or moving pet can change pixels without changing the paragraph.
         if not still_current():
             return False
@@ -407,6 +429,10 @@ class DesktopInteraction:
                 or any(reactions.blocked(line.text) for line in getattr(again, "visual_lines", ()))):
             return False
         rows = _visible_reading(again)
+        if conversation:
+            current = _dialogue_lines(again, rows)
+            return (dialogue.anchor(current) == dialogue.anchor(lines)
+                    or dialogue.still_supported(dialogue.support(lines, reply), current, reply))
         if reactions.is_chat(again.app.casefold(), again.title):
             if lively.workbench(again.app.casefold()):
                 fresh = context.current_passage(_reading_area(again, rows, True))
@@ -417,6 +443,73 @@ class DesktopInteraction:
                                        all(a == b or lively.equivalent(a, b) for a, b in zip(lines, recent)))
         fresh = _reading_area(again, rows, False)
         return all(line in fresh for line in lines) or lively.still_readable(lines, fresh, reply)
+
+    def _dialogue(self, window, rows, target, still_current, pace: str, now: float, page: bytes,
+                  stamp: bytes, *, private: bool) -> DesktopNudge | None:
+        """The local model owns both the decision to speak and the wording."""
+        lines = _dialogue_lines(window, rows)
+        if not lines:
+            dialogue.event("no_material", int(private), len(getattr(window, "visual_lines", ())), len(rows))
+            if stamp:
+                self._attention.remember(page + stamp, now, 18)
+            return None
+        active = dialogue.anchor(lines)
+        key = digest(active)
+        topic = b"talk/" + page + key
+        follow = not private and self._attention.followup_due(page, now, key)
+        if self._attention.seen(topic, now) or (not follow and self._attention.seen(b"topic/" + key, now)):
+            dialogue.event("dedup")
+            if stamp and not follow:
+                self._attention.remember(page + stamp, now, 25)
+            return None
+        if not still_current():
+            return None
+        self.reading.set()
+        dialogue.event("decide", int(private), len(lines), len(active))
+        try:
+            decision = self.reader.decide(lines, still_current, host=self.host, tone=self._tone(),
+                                          private=private, lively=pace == "lively", revisit=follow)
+        except (OSError, RuntimeError, ValueError):
+            decision = dialogue.Decision("unavailable")
+        finally:
+            self.reading.clear()
+        end = time.monotonic()
+        if not still_current() or not self.settings()["enabled"]:
+            dialogue.event("changed")
+            return None
+        reply = decision.reaction
+        if not reply:
+            dialogue.event(decision.reason)
+            # Suppress an explicit "quiet" decision for this text. A transient
+            # inference failure gets a shorter pause, and new messages a new key.
+            pause = 180 if decision.reason == "quiet" else 20
+            self._attention.remember(topic, end, pause)
+            if stamp:
+                self._attention.remember(page + stamp, end, pause)
+            return None
+        if (reply.emote_only or not reply.text.strip() or self._attention.seen(b"line/" + digest(reply.text), end)):
+            dialogue.event("repeat")
+            return None
+        # Tk will immediately run confirm() before mapping the bubble. Do
+        # not pay for two independent OCR passes on a fast-moving conversation.
+        if (not self._wait_for_display and not self._same_body(
+                target, stamp, lines, still_current, reply.text, conversation=True)):
+            self._attention.recheck(time.monotonic(), 1.0)
+            dialogue.event("newer_text")
+            return None
+        if not self.settings()["enabled"] or not still_current():
+            return None
+        if self._tone() not in {"quiet", "cool"}:
+            reply = reactions.with_invitation(reply, self.host)
+        note = Impression(key, stamp, frozenset(), None,
+                          followable=pace == "lively" and not private and not follow)
+        nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=time.monotonic(),
+                             reaction=reply, page=page, rate=pace, impression=note, anchor=key, semantic=True,
+                             support=dialogue.support(lines, reply.text))
+        dialogue.event("ready", int(private), len(reply.text), round((end - now) * 1000))
+        if not self._wait_for_display:
+            self.presented(nudge)
+        return nudge
 
     def _automatic(self, window, rows, target, still_current, settings: dict, now: float) -> DesktopNudge | None:
         app = window.app.casefold()
@@ -451,7 +544,10 @@ class DesktopInteraction:
             return DesktopNudge(nudge, app_id, window.window_id, time.monotonic(), detail,
                                 page=page if target else b"")
 
-        cue = None if chat and lively.workbench(app) else reactions.detect(
+        local = target is not None and self.reader_path.is_file()
+        work = lively.workbench(app)
+        # Private conversations must never depend on the old emotion selector.
+        cue = None if chat and (local or work) else reactions.detect(
             text, chat=chat, terminal=app in _TERMINALS)
         stamp = getattr(window, "stamp", b"")
         percent = re.search(r"(?:进度|完成度)\s*[:：]?\s*(\d{1,2})\s*%", text)
@@ -481,8 +577,15 @@ class DesktopInteraction:
         pane_body = _usable_text(window.text, 2300) if pane else ""
         pane_scene = (lively.pane_activity(app, pane_body, has_frame=bool(stamp))
                       if pane and extras and not cue else "")
-        work = lively.workbench(app)
         private = chat and not work
+        if local and not cue and not pane:
+            # Short UI fragments and an unfamiliar app deserve the same chance
+            # as a complete paragraph. Avoid interpreting a lone expression.
+            short_body = (not chat and not reactions.prose(text, ocr=window.text_origin == "ocr")
+                          and not reactions.visual_app(app) and not _calculation(text)
+                          and re.search(r"[一-鿿]{4}", text))
+            if chat or short_body or (work and re.search(r"[一-鿿]{4}", text)):
+                return self._dialogue(window, rows, target, still_current, pace, now, page, stamp, private=private)
         # Conversation lanes are the only place private topics may come from.
         # Workbenches can span several paragraphs. Keep the most recent section.
         if private:
@@ -501,15 +604,14 @@ class DesktopInteraction:
         scene = pane_scene or (lively.activity(app, body, chat=chat) if not cue and not pane else "")
         tone = self._tone()
         candidates = []
-        if body and (not cue or cue.group == "exchange") and (extras or chat):
+        if body and (not local or pane) and (not cue or cue.group == "exchange") and (extras or chat):
             candidates = context.options(body, host=self.host, private=private, scene=scene,
                                          pane=pane_scene, tone=tone)
-        # Only public prose reaches the free-text reader. Assistant workspaces
-        # can offer a card of safe topics. Private messages never go to it.
-        projected = work and chat
+        # Chats with a configured local reader have already made a decision.
+        # Never route them through a document prompt or the old topic card.
         prose = []
-        if not (cue or pane or private):
-            prose = context.topic_card(body) if projected else reactions.prose(body, ocr=window.text_origin == "ocr")
+        if not (cue or pane or chat):
+            prose = reactions.prose(body, ocr=window.text_origin == "ocr")
         heading = ""
         video = _BILI_TITLE.match(window.title) if app in _BROWSERS and not chat else None
         if video:
@@ -571,7 +673,7 @@ class DesktopInteraction:
             self.reading.set()
             try:
                 reply = self.reader.aside(material, image, still_current, host=self.host, tone=tone)
-                if not context.supported(reply, material, projected=projected):
+                if not context.supported(reply, material, projected=False):
                     reply = None
                     # One targeted retry for a genuine passage, never a generic
                     # cheer, never another private chat read or a stale answer.
@@ -589,7 +691,7 @@ class DesktopInteraction:
                 self.reading.clear()
             if not still_current():
                 return None
-            if not context.supported(reply, material, projected=projected):
+            if not context.supported(reply, material, projected=False):
                 reply = None
             if (not (heading and prose == [heading])
                     and not self._same_body(target, stamp, prose, still_current, reply.text if reply else "")):
@@ -599,7 +701,7 @@ class DesktopInteraction:
                 self._attention.remember(b"attempt/" + key, now, 90)
 
         reply = reply or specific
-        if not reply and heading and not (video and prose):
+        if not reply and heading and not (local and prose):
             reply = reactions.title_reaction(heading, video=bool(video), fish=self.host == "deepseekharness")
         if not reply and app in _TERMINALS and not chat and not _calculation(text):
             fallback = _reflection(text, "", app, manual=False, text_origin=window.text_origin)
@@ -608,6 +710,7 @@ class DesktopInteraction:
         if not still_current() or not self.settings()["enabled"]:
             return None
         if not reply or reply.emote_only or not reply.text.strip():
+            dialogue.event("no_material" if not prose else "unsupported", int(private), len(prose))
             if stamp:
                 self._attention.remember(page + stamp, now, 95)
             return None
@@ -621,7 +724,8 @@ class DesktopInteraction:
                             followable=bool(can_follow and not follow and tone != "quiet"))
         nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=end,
                              reaction=reply, page=page, rate=pace, impression=memory,
-                             anchor=b"" if visual else _anchor(window, rows, chat))
+                             anchor=b"" if visual else _anchor(window, rows, chat),
+                             support=_support(text, reply.text) if prose and not chat and not cue else ())
         # Synchronous callers consume the result here. Tk may discard it before painting.
         if not self._wait_for_display:
             self.presented(nudge)
@@ -645,8 +749,25 @@ class DesktopInteraction:
                     and not reactions.blocked(fresh.text)
                     and not any(reactions.blocked(line.text) for line in getattr(fresh, "visual_lines", ()))):
                 chat = reactions.is_chat(fresh.app.casefold(), fresh.title)
-                if _anchor(fresh, _visible_reading(fresh), chat) == nudge.anchor:
+                rows = _visible_reading(fresh)
+                if nudge.semantic:
+                    current = _dialogue_lines(fresh, rows)
+                    if (digest(dialogue.anchor(current)) == nudge.anchor
+                            or dialogue.still_supported(nudge.support, current, nudge.text)):
+                        return True
+                    dialogue.event("newer_text")
+                elif _anchor(fresh, rows, chat) == nudge.anchor:
                     return True
+                if not chat and not nudge.semantic:
+                    body = _reading_area(fresh, rows, False)
+                    if nudge.impression.event:
+                        latest = reactions.detect(body, chat=False, terminal=fresh.app.casefold() in _TERMINALS)
+                        if latest and (latest.topic, latest.kind, latest.value) == nudge.impression.event:
+                            return True
+                    elif nudge.support:
+                        present = _support(body, nudge.text)
+                        if all(part in present for part in nudge.support):
+                            return True
         self._attention.recheck(time.monotonic(), 1.0)
         return False
 
@@ -713,6 +834,8 @@ class DesktopInteraction:
         if (not self._suitable(window.app, window.title) or reactions.blocked(window.text)
                 or any(reactions.blocked(line.text) for line in getattr(window, "visual_lines", ()))):
             self._candidate = None
+            if not force:
+                dialogue.event("protected")
             return DesktopNudge("这个窗口我先跳过。") if force else None
         rows = _visible_reading(window)
         if force:
