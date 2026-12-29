@@ -215,7 +215,7 @@ def _safe_reply(raw: str, lines: list[str], private: bool) -> tuple[str, str]:
 
 
 def observation(result: object, lines: list[str], *, private: bool) -> Decision:
-    """The selected detail must exist in this read. Never emit the model's evidence."""
+    """The pet may name a short visible object, never quote a message or send evidence."""
     if (not isinstance(result, dict) or set(result) != {"detail", "caption", "mood"}
             or any(not isinstance(v, str) for v in result.values())):
         return Decision("invalid")
@@ -234,12 +234,13 @@ def observation(result: object, lines: list[str], *, private: bool) -> Decision:
         return Decision(reason)
     if re.search(r"上一句|接着说|你刚才说|你刚刚说|上次聊|你俩|对方|你们俩|上回说|还记得|我记得你", caption):
         return Decision("invalid")
-    # In a messaging pane there is just one short object to react to. A
-    # pronoun alone gives the user no way to recognise what caught the eye.
-    if private and re.search(r"[一-鿿]{2}", source):
-        visible = _NONSEMANTIC.sub("", source)
-        terms = re.findall(r"(?=([一-鿿]{2}))", visible)
-        if not any(term in caption and not re.search(r"[我你他她它这那的是了也就都还吗吧啊呢呀]", term)
-                   for term in terms):
+    # Bind the caption to the actual selected object. An unrelated word from
+    # another part of the same sentence cannot stand in for it.
+    if re.fullmatch(r"[一-鿿]+", detail):
+        if (len(detail) > 4 or detail not in caption or re.search(r"[我你他她它吗吧啊呢呀]", detail)
+                or detail in {"这边", "那个", "这个", "今天", "现在", "刚才", "时候", "什么", "一下",
+                              "怎么", "还是", "可以", "感觉", "真的", "好像", "已经", "东西", "事情"}):
             return Decision("unsupported")
+    elif private:
+        return Decision("unsupported")
     return Decision("speak", reactions.Reaction(caption, MOODS[result["mood"]]), fingerprint(source))

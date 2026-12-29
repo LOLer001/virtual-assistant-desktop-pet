@@ -19,7 +19,7 @@ def cue(text, *, chat=False, terminal=False):
 
 class CurrentWindowTests(unittest.TestCase):
     @staticmethod
-    def result(detail="纸船", caption="这小船载得动一整片月光吗？", mood="好奇"):
+    def result(detail="纸船", caption="纸船载得动一整片月光吗？", mood="好奇"):
         return dict(detail=detail, caption=caption, mood=mood)
 
     def test_evidence_must_belong_to_the_current_sample(self):
@@ -70,11 +70,25 @@ class CurrentWindowTests(unittest.TestCase):
         sample = ["小猫窝在窗边晒太阳。"]
         vague = dialogue.observation(self.result("小猫", "那块暖洋洋的位置我也想躺。"), sample, private=True)
         self.assertIsNone(vague.reaction)
-        result = dialogue.observation(self.result("小猫", "窗边那块暖和的位置我也想躺。"), sample, private=True)
+        unrelated = "窗边那块暖和的位置我也想躺。"
+        self.assertIsNone(dialogue.observation(self.result("小猫", unrelated), sample, private=True).reaction)
+        result = dialogue.observation(self.result("小猫", "小猫可真会挑暖和的地方。"), sample, private=True)
         self.assertIsNotNone(result.reaction)
-        self.assertNotIn("小猫", result.reaction.text)
+        self.assertIn("小猫", result.reaction.text)
+        self.assertNotIn(sample[0], result.reaction.text)
         for bad in ("", "猫", "外星人", "密码"):
             self.assertFalse(dialogue.observation(self.result(detail=bad), sample, private=True).reaction)
+
+    def test_a_generic_time_word_never_becomes_the_whole_basis(self):
+        choice = self.result("今天", "今天想去海边吹吹风。")
+        self.assertEqual(dialogue.observation(choice, ["今天新买的台灯到了。"], private=True).reason,
+                         "unsupported")
+        source = ["一盏台灯照着漫画。"]
+        for private in (True, False):
+            selected = self.result("台灯", "漫画里的角色都想晒太阳呢。")
+            self.assertIsNone(dialogue.observation(selected, source, private=private).reaction)
+            grounded = self.result("台灯", "台灯的光像一小块黄油。")
+            self.assertEqual(dialogue.observation(grounded, source, private=private).reason, "speak")
 
     def test_trace_cannot_accept_material_or_non_numeric_fields(self):
         import io
@@ -257,7 +271,7 @@ class AsideReaderTests(unittest.TestCase):
         return json.dumps({"choices": [{"message": {"content": json.dumps(value)}}]}).encode()
 
     def test_either_pet_uses_one_snapshot_in_one_local_request(self):
-        response = self.packet({"detail": "刺猬", "caption": "松果滚下去谁来接呀？", "mood": "好奇"})
+        response = self.packet({"detail": "松果", "caption": "松果滚下去谁来接呀？", "mood": "好奇"})
         for host, name in (("deepseekharness", "大肥鱼"), ("codex", "白龙")):
             with (patch.object(self.model, "_start", return_value=self.server),
                   patch.object(reader, "_owns_listener", return_value=True),
@@ -290,7 +304,7 @@ class AsideReaderTests(unittest.TestCase):
         def changed(*_args):
             nonlocal alive
             alive = False
-            return self.packet({"detail": "刺猬", "caption": "松果滚下去谁来接呀？", "mood": "好奇"})
+            return self.packet({"detail": "松果", "caption": "松果滚下去谁来接呀？", "mood": "好奇"})
         with (patch.object(self.model, "_start", return_value=self.server),
               patch.object(reader, "_owns_listener", return_value=True) as owner,
               patch.object(reader, "_http") as request):
@@ -308,7 +322,7 @@ class AsideReaderTests(unittest.TestCase):
             request.assert_not_called()
 
     def test_document_goes_to_text_only_reader_without_screenshot(self):
-        answer = {"detail": "刺猬", "caption": "松果滚下去谁来接呀？", "mood": "好奇"}
+        answer = {"detail": "松果", "caption": "松果滚下去谁来接呀？", "mood": "好奇"}
         with (patch.object(self.model, "_start", return_value=self.server),
               patch.object(reader, "_owns_listener", return_value=True),
               patch.object(reader, "_http", return_value=self.packet(answer)) as request):
