@@ -398,6 +398,88 @@ class HandoverTests(unittest.IsolatedAsyncioTestCase):
         self.host = self.cfg["host"]
         self.enterContext(patch.dict(os.environ, {"DEEPSEEK_API_KEY": "fixture", "DESKTOP_PET_QQ_TOKEN": "fixture"}))
 
+    async def test_locked_status_does_not_replay_requests_or_drop_the_next_heartbeat(self):
+        real = cloud_link.write_json
+        status = self.p / "status.json"
+        writes = []
+
+        def busy_then_free(path, data):
+            writes.append(data["activity"])
+            if len(writes) <= 3:
+                raise PermissionError(13, "private path")
+            real(path, data)
+
+        with patch.object(cloud_link, "write_json", busy_then_free), \
+                self.assertLogs("desktop_pet.cloud_link", "WARNING") as messages:
+            await cloud_link._write_view(cloud_link.write_json, status, {"activity": "offline"})
+            self.assertFalse(status.exists())
+            await cloud_link._write_view(cloud_link.write_json, status, {"activity": "idle"})
+        self.assertEqual(writes, ["offline"] * 3 + ["idle"])
+        self.assertEqual(read_json(status)["activity"], "idle")
+        self.assertNotIn("private path", str(messages.output))
+
+    async def test_local_status_retry_finishes_without_changing_cloud_ownership(self):
+        data = {"healthy": True, "status": {"host": self.host, "activity": "idle",
+                "qq_connected": True, "qq_link": "online"}}
+        attempts = []
+
+        def transient(path, value):
+            attempts.append(path.name)
+            if len(attempts) == 1:
+                raise PermissionError(13, "file busy")
+            write_json(path, value)
+
+        with patch.object(cloud_link, "write_json", transient), \
+                self.assertLogs("desktop_pet.cloud_link", "WARNING"):
+            await cloud_link._write_view(cloud_link.mirror, self.p, self.host, "node", data, None, None)
+        self.assertEqual(attempts, ["status.json", "status.json"])
+        state = read_json(self.p / "status.json")
+        self.assertTrue(state["cloud"])
+        self.assertTrue(state["qq_connected"])
+
+    async def test_access_failure_retries_only_the_cloud_follower_with_capped_backoff(self):
+        retry = AsyncMock(side_effect=[PermissionError(13, "private device")] * 8 + [None])
+        with patch.object(cloud_link, "_follow_session", retry), \
+                patch.object(cloud_link.asyncio, "sleep", new_callable=AsyncMock) as pause, \
+                patch("desktop_pet.core.run", new_callable=AsyncMock) as local, \
+                self.assertLogs("desktop_pet.cloud_link", "WARNING") as logs:
+            await cloud_link.follow(self.p, self.host)
+        self.assertEqual([call.args[0] for call in pause.await_args_list], [1, 2, 4, 8, 16, 32, 45, 45])
+        self.assertNotIn("private device", str(logs.output))
+        local.assert_not_awaited()
+        self.assertEqual(retry.await_count, 9)
+
+    async def test_temporarily_unreadable_stop_file_does_not_end_a_running_mirror(self):
+        write_json(self.p / cloud_link.LINK, link())
+        ready = asyncio.Event()
+        ended = asyncio.Event()
+        checks = []
+
+        async def follow(home, host):
+            try:
+                ready.set()
+                await asyncio.Event().wait()
+            finally:
+                ended.set()
+
+        def read(path):
+            checks.append(path.name)
+            if len(checks) == 1:
+                raise PermissionError(13, "example")
+            return read_json(self.p / "service-meta.json")
+
+        with patch("desktop_pet.__main__.follow", follow), \
+                patch("desktop_pet.__main__.read_json", side_effect=read), \
+                patch("desktop_pet.__main__.sys.stderr", new_callable=io.StringIO) as errors:
+            worker = asyncio.create_task(_run(self.p, self.host, self.cfg))
+            await asyncio.wait_for(ready.wait(), 2)
+            self.assertFalse(ended.is_set())
+            await asyncio.wait_for(worker, 3)
+            self.assertNotIn("example", errors.getvalue())
+        self.assertEqual(checks, ["stop-request.json"] * 2)
+        self.assertTrue(ended.is_set())
+        self.assertFalse((self.p / "service-meta.json").exists())
+
     async def test_corrupt_cloud_marker_cannot_start_another_local_dispatcher(self):
         (self.p / cloud_link.LINK).write_text("{")
         with patch("desktop_pet.core.run", new_callable=AsyncMock) as run:

@@ -137,12 +137,22 @@ async def _run(home: Path, host: str, settings: dict) -> None:
         run_id = uuid4().hex
         write_json(home / "service-meta.json", {"pid": os.getpid(), "run_id": run_id})
         service = asyncio.create_task(follow(home, host) if cloud else run(home, settings))
+        denied = False
         try:
             while not service.done():
                 try:
                     stop_id = read_json(home / "stop-request.json").get("run_id")
                 except (FileNotFoundError, ValueError):
                     stop_id = None
+                except PermissionError:
+                    # Retry the same stop request on the next poll. A temporary
+                    # sharing violation must not itself act like a stop command.
+                    if not denied:
+                        print("暂时无法读取停止请求，将继续重试。", file=sys.stderr, flush=True)
+                    denied = True
+                    await asyncio.sleep(0.5)
+                    continue
+                denied = False
                 if stop_id == run_id:
                     break
                 await asyncio.sleep(0.5)

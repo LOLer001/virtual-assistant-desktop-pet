@@ -5,6 +5,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -210,7 +211,46 @@ def desktop_activity(journal, last_id: int) -> list[dict]:
             if r["id"] > last_id and r["kind"] in DESKTOP_FACTS]
 
 
+_log = logging.getLogger(__name__)
+
+
+def _permission_notice(stage: str, error: PermissionError) -> None:
+    # OS exceptions can contain private paths. Record only a fixed stage and a numeric code.
+    code = getattr(error, "winerror", None) or error.errno or 0
+    _log.warning("桌面同步将重试（%s，系统错误 %d）", stage, code)
+
+
+async def _write_view(operation, *args) -> None:
+    """Retry local writes only, without replaying requests or closing a good connection."""
+    for delay in (0, .08, .24):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            operation(*args)
+            return
+        except PermissionError as error:
+            if not delay:
+                _permission_notice("同步本机状态" if operation is mirror else "保存连接状态", error)
+    # A later heartbeat will bring a fresh view. Never write the old one out of order.
+
+
 async def follow(home: Path, host: str) -> None:
+    """Keep the existing service lock and cloud ownership through transient access failures."""
+    delay = 1
+    while True:
+        started = time.monotonic()
+        try:
+            await _follow_session(home, host)
+            return
+        except PermissionError as error:
+            _permission_notice("重建本机同步连接", error)
+            if time.monotonic() - started > 60:
+                delay = 1
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 45)
+
+
+async def _follow_session(home: Path, host: str) -> None:
     """A broken desktop connection is not a reason to run the service twice."""
     from .__main__ import _status
     from .continuity import CompanionJournal
@@ -235,7 +275,7 @@ async def follow(home: Path, host: str) -> None:
                     await asyncio.wait_for(process.stdin.drain(), 10)
                     line = await asyncio.wait_for(process.stdout.readline(), 25)
                     data = unpack(link, line)
-                    mirror(home, host, link["node"], data, store, journal)
+                    await _write_view(mirror, home, host, link["node"], data, store, journal)
                     if (os.name == "nt" and data.get("healthy") and time.monotonic() >= backup_after
                             and (backup is None or backup.done())):
                         backup = asyncio.create_task(refresh(home, host))
@@ -248,9 +288,11 @@ async def follow(home: Path, host: str) -> None:
                     await asyncio.sleep(2)
             except (OSError, ValueError, LinkError, TimeoutError):
                 state = _status(host, "offline", "暂时连不上云端，还无法确认 QQ 是否在线。正在重连。")
-                write_json(home / "status.json", {**state, "cloud": True, "qq_connected": False})
+                await _write_view(write_json, home / "status.json", {**state, "cloud": True, "qq_connected": False})
             finally:
                 if process and process.returncode is None:
+                    if process.stdin is not None:
+                        process.stdin.close()
                     try:
                         process.terminate()
                     except ProcessLookupError:
