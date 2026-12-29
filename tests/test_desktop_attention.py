@@ -269,7 +269,7 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertEqual(result.page, page_id(self.target))
         call = self.controller.reader.aside.call_args
         self.assertEqual(call.args[:2], ([self.source], None))
-        self.assertEqual(call.kwargs, {"host": "codex", "tone": "gentle"})
+        self.assertEqual(call.kwargs, {"host": "codex", "tone": "gentle", "lively": False})
         self.assertNotIn("鸭子", repr(result))
         self.assertNotIn("鸭子", repr(vars(self.controller._attention)))
         self.assertFalse(result.app_id)
@@ -363,6 +363,24 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertFalse(self.controller.confirm(note))
         self.controller.reader.aside.assert_called_once()
         self.launch.assert_not_called()
+
+    def test_gui_validates_the_reviewed_paragraph_once_and_ignores_unrelated_controls(self):
+        self.controller._wait_for_display = True
+        self.match.return_value = None
+        self.controller.reader.aside.return_value = Reaction("这身打扮还挺讲究。", "curious")
+        self.controller.observe()
+        note = self.advance()
+        self.assertIsNotNone(note)
+        self.assertTrue(note.passage)
+        self.assertEqual(self.captures, 1)
+        self.source += "\n搜索\n文件"
+        self.assertTrue(self.controller.confirm(note))
+        self.assertEqual(self.captures, 2)
+        self.source = "池塘里面没有戴帽子的鸭子。"
+        self.assertFalse(self.controller.confirm(note))
+        self.assertNotIn("鸭子", repr(note))
+        self.assertEqual(desk._passage_id(["雨夜，", "有灯。"]), desk._passage_id(["雨夜，有灯。"]))
+        self.assertNotEqual(desk._passage_id(["已经完成。"]), desk._passage_id(["尚未完成。"]))
 
     def test_minor_pixel_change_is_not_an_automatic_rejection(self):
         self.match.return_value = None
@@ -461,6 +479,7 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertNotIn("联系人", result.text)
         self.assertTrue(result.semantic)
         self.assertTrue(self.controller.reader.decide.call_args.kwargs["private"])
+        self.assertEqual(self.controller.reader.decide.call_args.kwargs["speakers"], ("outgoing", "incoming"))
         self.assertNotIn("联系人", repr(self.controller.reader.decide.call_args.args[0]))
         self.controller.reader.aside.assert_not_called()
 

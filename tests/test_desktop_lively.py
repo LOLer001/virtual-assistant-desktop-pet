@@ -261,8 +261,8 @@ class LivelyControllerTests(unittest.TestCase):
                                    reactions.Reaction("分辨率真有意思。", "happy"))):
             self.source = "分辨率和背景需要一起考虑。" + ("今天", "昨天", "改过")[i]
             self.target = sense.WindowTarget(56 + i, 18, "codex.exe", f"选择 {i}")
-            result = desk.dialogue.validate({"action": "接话", "evidence": "分辨率", "reply": reply.text, "mood": "好奇"},
-                                            [self.source], private=False)
+            result = (desk.dialogue.Decision("invalid", reply) if reply.emote_only
+                      else desk.dialogue.reviewed([reply], {"甲": "离题"}))
             self.controller.reader.decide.return_value = result
             self.stamp = b"source" + bytes([i])
             self.read(62)

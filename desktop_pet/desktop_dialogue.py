@@ -25,18 +25,40 @@ class Decision:
     reaction: reactions.Reaction | None = field(default=None, repr=False)
 
 
+# Describe the situation before writing. These are conversational functions,
+# not topic keywords or stock replies.
+INTENTS = ("分享", "倾诉", "求助", "讨论", "纠正", "玩笑", "进展", "阅读", "略过")
+FEELINGS = ("平静", "高兴", "好奇", "无奈", "难过", "焦虑", "生气", "释然", "不明")
 MOODS = {"好奇": "curious", "开心": "happy", "想笑": "amused", "惊讶": "surprised",
          "心疼": "comfort", "得意": "proud", "喜欢": "love", "困了": "sleepy"}
+DISTRESS = {"难过", "焦虑", "生气"}
 SCHEMA = {
     "type": "object",
     "properties": {
-        "evidence": {"type": "string", "maxLength": 10},
-        "reply": {"type": "string", "maxLength": 44},
+        "intent": {"type": "string", "enum": list(INTENTS)},
+        "feeling": {"type": "string", "enum": list(FEELINGS)},
+        "reply": {"type": "string", "maxLength": 34},
+        "alternative": {"type": "string", "maxLength": 34},
         "mood": {"type": "string", "enum": [*MOODS, "安静"]},
     },
-    "required": ["evidence", "reply", "mood"],
+    "required": ["intent", "feeling", "reply", "alternative", "mood"],
     "additionalProperties": False,
 }
+# After a switch, draft a single line to cut latency. Still review it.
+SINGLE_SCHEMA = {
+    **SCHEMA,
+    "properties": {k: v for k, v in SCHEMA["properties"].items() if k != "alternative"},
+    "required": [k for k in SCHEMA["required"] if k != "alternative"],
+}
+VERDICTS = ("合适", "离题", "语气不合", "生硬", "复述", "认错人", "多余追问", "猜测", "信息不足")
+
+
+def review_schema(count: int) -> dict:
+    keys = ["甲", "乙"][:count]
+    return {"type": "object", "properties": {
+        key: {"type": "string", "enum": list(VERDICTS)} for key in keys
+    }, "required": keys, "additionalProperties": False}
+
 
 # These are interface and privacy exclusions. They do not decide the topic or mood.
 _CHROME = re.compile(
@@ -52,7 +74,7 @@ _SENSITIVE = re.compile(
     r"[\w.+-]+@|[@＠]|(?:https?|file)[:：]|www[.]|[a-z]:[\\/]|[\\/][\w.-]+[\\/]|"
     r"\b(?:password|token|secret|api[_ -]?key|cookie|authorization|bearer)\b|[A-Za-z0-9_-]{18,}|"
     r"(?:\d[ -]?){5,}|(?:[零〇一二三四五六七八九幺]{7,})|已隐藏|联系我|发给我", re.I)
-_METADATA = re.compile(r"^(?:[^，。！？\n]{1,18}[:：]\s*|(?:[上下]午\s*)?\d{1,2}[:：]\d{2}\s*)")
+
 _PERSON = re.compile(
     r"[\u3400-\u9fff]{1,3}(?:总监|先生|女士|经理|同学|老师|主任|师傅|博士|总工)|"
     r"(?:我叫|叫我|姓名是|名字是|网名|昵称|用户名|微信号|扣扣号|群号)|"
@@ -64,15 +86,14 @@ _NO_REPLY = re.compile(
     r"系统提示|这段话|截图|作为助手|这很有意思|加油加油|我会记住|执行|点开|打开软件|"
     r"已发送|已完成操作|无法判断|读不清|看不清|不太清楚|内容不足|不方便透露|私人信息|"
     r"([一-鿿]{2,5})(?:没(?:有)?|不(?:是)?)\1|(.{2,6})\2\2")
-_WEAK = re.compile(r"^(?:我也|真的|我们|他们|你们|还有|没事|然后|什么|已经|应该|你说|是的|感觉|事情|问题|"
-                   r"知道|现在|刚才|今天|明天|大家|可以|就是|这个|那个|好像|一个|一起|时候|这样|有点|看到|好的|怎么|这里)$")
 _NONSEMANTIC = re.compile(r"[\W_]+", re.UNICODE)
 
 
 _TRACE_UNTIL = time.monotonic() + 600 if os.getenv("DESKTOP_PET_OBSERVATION_TRACE") == "1" else 0
 _EVENTS = frozenset({"decide", "changed", "no_material", "dedup", "protected", "newer_text", "ready",
                      "invalid", "unsafe", "quiet", "unavailable", "unsupported", "copied", "repeat",
-                     "peek", "cancelled", "displayed", "rewrite", "stale", "hidden", "no_frame", "timeout"})
+                     "peek", "cancelled", "displayed", "rewrite", "stale", "hidden", "no_frame", "timeout",
+                     "draft", "generic", "mismatch", "review", "accepted", "continued", "verdict", "compact"})
 
 
 def event(reason: str, *counts: int) -> None:
@@ -89,173 +110,260 @@ def sensitive(text: str) -> bool:
     return bool(_SENSITIVE.search(text) or reactions.blocked(text) or private_input(text) != text)
 
 
-def clean_line(raw: str, *, private: bool) -> str:
-    text = " ".join(unicodedata.normalize("NFKC", raw).split())
-    if not text or _CHROME.search(text) or sensitive(text):
-        return ""
-    if private:
-        text = _METADATA.sub("", text).strip()
-        if _PERSON.search(text) or _CHROME.search(text):
-            return ""
-    if len(_NONSEMANTIC.sub("", text)) < 2 or re.search(r"[\ufffd\u200b]|[=|<>{}]{3,}", text):
-        return ""
-    return text[-160:]
+@dataclass(frozen=True)
+class Turn:
+    """One visible bubble, not one OCR row. Do not include its text in diagnostics."""
+    speaker: str
+    text: str = field(repr=False)
+
+
+SPEAKERS = {"incoming": "对方", "outgoing": "用户", "unknown": "未辨明", "body": "正文"}
+_ATOM = re.compile(r"^(?:[一-鿿]|[?!…]{1,6}|[😅😂😭🙃😓😞😡😔😳😄🤔🥲🤣👍😬❤️]{1,5})$")
+_GARBAGE = re.compile(r"[\ufffd\u200b亻忄讠冫氵扌纟礻衤犭饣钅辶]|[=|<>{}]{3,}")
+_TIMESTAMPS = re.compile(r"^(?:(?:上午|下午|昨天|今天|前天)\s*)?\d{1,2}:\d{2}(?::\d{2})?(?:\s+|$)")
+_UI_TIME = re.compile(r"^(?:(?:星期|周)[一二三四五六日天]|(?:\d{1,2}月)?\d{1,2}日)(?:[ \d:]+)?$")
+_NAME = re.compile(r"^[^\s:，。！？!?]{1,12}:\s+")
+_MAX_CHARS = 360
+_MAX_TURNS = 6
+
+
+def _clean_parts(raw: str, private: bool) -> list[str]:
+    parts = []
+    for source in raw.splitlines()[-6:]:
+        part = " ".join(unicodedata.normalize("NFKC", source).split())
+        if not part:
+            continue
+        part = _TIMESTAMPS.sub("", part)
+        if private:
+            part = _NAME.sub("", part)
+        if not part or _UI_TIME.fullmatch(part):
+            continue
+        # Preserve a short correction, reaction, or a question mark attached to
+        # a real conversation. A standalone interjection cannot start a topic.
+        if _ATOM.fullmatch(part) and part not in {"图", "文", "发"}:
+            parts.append(part)
+        elif not _CHROME.search(part) and not _GARBAGE.search(part):
+            parts.append(part)
+    return parts
+
+
+def collect(items: list[tuple[str, str]], *, private: bool) -> list[Turn]:
+    """Bound the exchange, keeping punctuation, speaker changes and short reversals."""
+    result: list[Turn] = []
+    for speaker, raw in items[-12:]:
+        # A hidden message is a boundary. Never speak to an earlier request
+        # after its answer was suppressed for privacy or unreadable OCR.
+        if sensitive(raw):
+            result.clear()
+            continue
+        parts = _clean_parts(raw, private)
+        if not parts:
+            if _GARBAGE.search(raw):
+                result.clear()
+            continue
+        text = "".join(parts)
+        if sensitive(text) or _PERSON.search(text) or len(text) > 240:
+            result.clear()
+            continue
+        if speaker not in SPEAKERS:
+            speaker = "unknown"
+        if _ATOM.fullmatch(text) and (not result or speaker == "unknown" and not private):
+            continue
+        turn = Turn(speaker, text)
+        if not result or result[-1] != turn:
+            result.append(turn)
+    result = result[-_MAX_TURNS:]
+    while result and sum(len(row.text) for row in result) > _MAX_CHARS:
+        result.pop(0)
+    if not any(len(_NONSEMANTIC.sub("", row.text)) >= 3 for row in result):
+        return []
+    return result
 
 
 def excerpt(lines: list[str], *, private: bool) -> list[str]:
-    """One clear message can be enough. Bound by recent turns, not by a dictionary."""
-    usable = []
-    for value in lines[-9:]:
-        for part in value.splitlines()[-4:]:
-            item = clean_line(part, private=private)
-            if item and (not usable or item != usable[-1]):
-                usable.append(item)
-    recent = usable[-4:]
-    if not recent or len(_NONSEMANTIC.sub("", "".join(recent))) < 3:
-        return []
-    # Never exceed a small, in-memory view of the most recent exchange.
-    while len(recent) > 1 and sum(map(len, recent)) > 340:
-        recent.pop(0)
-    return recent
+    speaker = "unknown" if private else "body"
+    return [t.text for t in collect([(speaker, line) for line in lines], private=private)]
 
 
-def active_chat(window, rows: list[dict]) -> list[str]:
-    """Never fall back to the whole chat window, which can include contacts and drafts."""
-    visible = list(getattr(window, "visual_lines", ()))
+def chat_turns(window, rows: list[dict]) -> list[Turn]:
+    """Prefer actual bubbles. Loose text may never assign an identity to a sentence."""
+    visible = getattr(window, "visual_lines", ())
     if not visible:
-        return excerpt([r["文字"] for r in rows if "位置" in r], private=True)
-    lanes = []
-    middle = []
+        labels = {"对方（左侧）": "incoming", "当前账号（右侧）": "outgoing"}
+        return collect([(labels.get(r["位置"], "unknown"), r["文字"]) for r in rows if "位置" in r],
+                       private=True)
+    lanes, middle = [], []
     for row in sorted(visible, key=lambda x: (x.y, x.x)):
         mid = row.x + row.width * .5
         if row.lane in {"incoming", "outgoing"} and .115 < row.y < .87 and row.x < .95 and mid > .20:
             lanes.append(row)
-        elif (.225 <= row.x < .88 and .14 < row.y < .80 and row.width >= .033
-              and mid > .26 and len(_NONSEMANTIC.sub("", row.text)) >= 3):
+        elif (.23 <= row.x < .88 and .145 < row.y < .78 and row.width >= .035
+              and mid > .27 and len(_NONSEMANTIC.sub("", row.text)) >= 3):
             middle.append(row)
-    # A single detected bubble (sometimes only a sticker) must not mask later
-    # messages. Keep central text beyond it, excluding timestamps and the draft.
-    positioned = excerpt([row.text for row in lanes], private=True)
-    if positioned:
-        last_y = lanes[-1].y + lanes[-1].height
-        tail = [row.text for row in middle if row.y >= last_y and len(row.text.strip()) >= 6]
-        return excerpt([*positioned, *tail], private=True)
-    # Central-only evidence is less reliable. Require a sentence or a coherent
-    # set of short lines rather than a single unlabelled name in a sidebar.
-    fallback = excerpt([row.text for row in middle], private=True)
-    if (len(fallback) == 1 and len(_NONSEMANTIC.sub("", fallback[0])) < 6
-            and not re.search(r"[?？!！。]", fallback[0])):
+    if lanes:
+        positioned = collect([(row.lane, row.text) for row in lanes], private=True)
+        if positioned:
+            return positioned
+        # A colored icon or a timestamp can be the sole "bubble" even
+        # when a full text message is visible. Only use later, central
+        # sentences. Never infer their speaker or backtrack across a redaction.
+        bottom = max(row.y + row.height for row in lanes)
+        middle = [row for row in middle if row.y >= bottom and len(row.text.strip()) >= 6]
+    fallback = collect([("unknown", row.text) for row in middle], private=True)
+    if (len(fallback) == 1 and len(_NONSEMANTIC.sub("", fallback[0].text)) < 6
+            and not re.search(r"[?？!！。]", fallback[0].text)):
         return []
     return fallback
 
 
-def anchor(lines: list[str]) -> str:
-    """A changing clock or the upper edge scrolling must not invalidate the last turn."""
-    return "\n".join(re.sub(r"[\s，,。！？?!…]+", "", s) for s in lines[-2:])
+def active_chat(window, rows: list[dict]) -> list[str]:
+    return [turn.text for turn in chat_turns(window, rows)]
 
 
-def _common_fragments(reply: str, source: str) -> set[str]:
-    return {pair for pair in re.findall(r"(?=([一-鿿]{2}))", source) if pair in reply and not (
-        _WEAK.fullmatch(pair) or re.search(r"[的这那你我是了他她它在个着也很吗呢啊呀吧就把]", pair))}
+def anchor(lines: list[str], speakers: tuple[str, ...] = ()) -> str:
+    """Speaker attribution and a change from a statement to a question matter."""
+    if speakers and len(speakers) != len(lines):
+        raise ValueError("speaker count")
+    pairs = zip(speakers or ("unknown",) * len(lines), lines)
+    return "\n".join(speaker + "|" + re.sub(r"[\s，,。]+", "", unicodedata.normalize("NFKC", line))
+                     for speaker, line in list(pairs)[-3:])
 
 
-def support(lines: list[str], caption: str) -> tuple[bytes, ...]:
-    """Evidence that survives an unrelated change to the penultimate line."""
-    if not lines:
+def continuing(original: list[str], roles: tuple[str, ...], current: list[str], now_roles: tuple[str, ...]) -> bool:
+    """A short continuation is eligible for a fresh review, never for automatic approval."""
+    if not original or not current or len(roles) != len(original) or len(now_roles) != len(current):
+        return False
+    if anchor(original, roles) == anchor(current, now_roles):
+        return True
+    # Streaming editors can append words to the same visible sentence. The
+    # second pass must see that extension, including a possible correction.
+    if roles[-1] == now_roles[-1] == "body":
+        old = re.sub(r"\s+", "", original[-1])
+        new = re.sub(r"\s+", "", current[-1])
+        if len(old) >= 12 and len(new) > len(old) and new.startswith(old):
+            return True
+    # Permit an overlapping exchange even if a new message arrived while drafting.
+    # Never join two conversations on a lone short acknowledgement.
+    for extra in range(min(2, len(current) - 1) + 1):
+        end = len(current) - extra
+        for count in (2, 1):
+            if min(end, len(original)) < count:
+                continue
+            overlap = current[end-count:end]
+            if sum(len(_NONSEMANTIC.sub("", text)) for text in overlap) < (7 if count == 1 else 5):
+                continue
+            if anchor(original[-count:], roles[-count:]) == anchor(overlap, now_roles[end-count:end]):
+                return True
+    return False
+
+
+def support(lines: list[str], caption: str, speakers: tuple[str, ...] = ()) -> tuple[bytes, ...]:
+    """Store only signatures for revalidation. Never carry the transcript to the UI."""
+    if not lines or len(_NONSEMANTIC.sub("", lines[-1])) < 5:
         return ()
-    last = anchor(lines[-1:])
-    if len(last) < 5 or not _common_fragments(caption, last):
-        return ()
-    return (digest(last),)
+    # Keep neighbouring turns, too. Two unrelated exchanges can end in
+    # the same sentence, especially when it only refers to "that one".
+    roles = speakers or ("unknown",) * len(lines)
+    return tuple(digest(anchor([text], (role,))) for role, text in zip(roles[-3:], lines[-3:]))
 
 
-def still_supported(proof: tuple[bytes, ...], lines: list[str], caption: str) -> bool:
+def still_supported(proof: tuple[bytes, ...], lines: list[str], caption: str,
+                    speakers: tuple[str, ...] = ()) -> bool:
     if not proof or not lines:
         return False
-    if support(lines, caption) == proof:
-        return True
-    # A short acknowledgement can follow a visible turn; do not treat
-    # new questions, negations, numbers or changed topics as punctuation.
-    return (len(lines) >= 2 and re.fullmatch(r"(?:[嗯哦哈啊噢呀唉嘿]{2,4}|[!！。…]+)", lines[-1]) is not None
-            and support(lines[:-1], caption) == proof)
+    if len(lines) >= 2 and re.fullmatch(r"(?:[嗯哦]{2,3}|[👍]{1,2})", lines[-1]):
+        lines, speakers = lines[:-1], speakers[:-1]
+    current = support(lines, caption, speakers)
+    # Scrolling the oldest lines out of view is fine. A changed speaker
+    # or conflicting previous question still in view invalidates the reply.
+    common = min(len(proof), len(current))
+    return common > 0 and proof[-common:] == current[-common:]
 
 
-def retry_terms(lines: list[str], previous: object) -> list[str]:
-    """Derive optional constraints from the visible turn, never a topic catalog."""
-    latest = "\n".join(lines[-2:])
-    clue = previous.get("evidence") if isinstance(previous, dict) else ""
-    if (isinstance(clue, str) and re.fullmatch(r"[一-鿿]{2,4}", clue)
-            and clue in latest and not _WEAK.fullmatch(clue) and not _PERSON.search(clue) and not sensitive(clue)):
-        return [clue]
-    # The reader occasionally paraphrases its evidence. Let it choose a literal
-    # span from the recent message on the second attempt.
-    options = []
-    for line in reversed(lines[-2:]):
-        if sensitive(line) or _PERSON.search(line):
-            continue
-        for fragment in re.findall(r"(?=([一-鿿]{2}))", line):
-            if (fragment not in options and not _WEAK.fullmatch(fragment)
-                    and not re.search(r"[你他她我的是着在和这那了就把吗啊呢也很]|(.)\1", fragment)):
-                options.append(fragment)
-    return options[:80]
+_EMPTY_COMMENT = re.compile(
+    r"^(?:哇|哎|嗯|诶|哈+|嘿|确实|原来如此|加油|真好|好耶|太棒了|我懂|辛苦了|替你开心|有点意思|"
+    r"真不容易|好奇|真好奇|看着就|我也觉得|太有意思了|真有趣|感觉不错|我也一样|说得对|挺好的|是这样|"
+    r"真让人期待|我也想知道|有道理|[呢吧呀啊啦哦嘛哇嗯~…!?，。,\s])+$")
+_INAPPROPRIATE = re.compile(r"哈哈|笑死|好耶|太好笑|活该|可喜可贺|恭喜|庆祝|好玩|小丑|真有趣|幸灾乐祸")
+_CANNED = re.compile(
+    r"听起来你|我能理解你的|我理解你的|建议你|希望你能|不妨试试|记得要|作为一个|真是个|"
+    r"你一定[很是]|我猜你|你现在一定|要不要我帮|我来帮|你可以尝试|我随时都在|你的感受|"
+    r"值得[你我]去|这说明了|祝你|请问|让我们一起|简直就像|真让人好奇|这可真是|这是怎么回事呢")
 
 
-def statement_schema(lines: list[str]) -> dict:
-    """Constrain spelling to the current passage, never predefined subjects."""
-    spans = retry_terms(lines, {})
-    if not spans:
-        return SCHEMA
-    # Retain longer terms as well as bigrams, without sending a second prompt.
-    fragments = set(spans)
-    longer = [token for part in reversed(lines[-2:]) for size in (3, 4)
-              for token in re.findall(r"(?=([一-鿿]{" + str(size) + r"}))", part)
-              if token[:2] in fragments and token[-2:] in fragments and not _PERSON.search(token)]
-    choices = list(dict.fromkeys(spans + longer))[:128]
-    return {**SCHEMA, "properties": {**SCHEMA["properties"],
-                                     "evidence": {"type": "string", "enum": choices + [""]}}}
-
-
-def validate(value: object, lines: list[str], *, private: bool) -> Decision:
-    """Test the model's evidence against the actual last utterance, regardless of topic."""
-    if not isinstance(value, dict) or not lines:
-        return Decision("invalid")
-    if value.get("action") == "安静" or value.get("mood") == "安静" or value.get("reply") == "":
-        return Decision("quiet")
-    if value.get("action", "接话") != "接话" or not all(isinstance(value.get(k), str) for k in ("evidence", "reply", "mood")):
-        return Decision("invalid")
-    key, reply, mood = (unicodedata.normalize("NFKC", value[k]).strip() for k in ("evidence", "reply", "mood"))
-    if mood not in MOODS or not 6 <= len(reply) <= 46 or not 2 <= len(key) <= 10:
-        return Decision("invalid")
-    if (sensitive(reply) or sensitive(key) or _PERSON.search(reply) or _NO_REPLY.search(reply)
-            or re.search(r"[\r\n]", reply) or not re.search(r"[一-鿿]{3}", reply)):
-        return Decision("unsafe")
-    # A pronoun or a question can refer to the preceding turn. Keep the
-    # neighboring sentence, without silently reaching back to older topics.
-    latest = "\n".join(lines[-2:])
-    if _WEAK.fullmatch(key) or not re.search(r"[\u3400-\u9fff]{2}", key):
-        return Decision("unsupported")
-    if key not in latest or key not in reply:
-        # The model may paraphrase its evidence field. A neighboring noun in
-        # the same turn or two independent literal anchors can still support it.
-        linked = False
-        for part in lines[-2:]:
-            common = _common_fragments(reply, part)
-            if ((key in part and common)
-                    or any(a != b and a[-1] != b[0] and b[-1] != a[0] for a in common for b in common)):
-                linked = True
-                break
-        if not linked:
-            return Decision("unsupported")
-    normalized = _NONSEMANTIC.sub("", reply)
+def _safe_reply(raw: str, lines: list[str], private: bool) -> tuple[str, str]:
+    reply = unicodedata.normalize("NFKC", raw).strip()
+    if (sensitive(reply) or _PERSON.search(reply) or _NO_REPLY.search(reply)
+            or re.search(r"[\r\n]", reply)):
+        return "", "unsafe"
+    words = _NONSEMANTIC.sub("", reply)
+    if not 4 <= len(words) <= 32 or not re.search(r"[一-鿿]{2}", words):
+        return "", "invalid"
+    if _CANNED.search(reply) or _EMPTY_COMMENT.fullmatch(reply):
+        return "", "generic"
     for original in lines:
         text = _NONSEMANTIC.sub("", original)
-        longest = SequenceMatcher(None, text, normalized, autojunk=False).find_longest_match().size
-        if (normalized in text or longest >= (5 if private else 9)
-                or (len(text) >= 6 and text in normalized)):
-            return Decision("copied")
-    if reply[-1] not in "？?！!。…~～":
+        matching = SequenceMatcher(None, text, words, autojunk=False)
+        if (words in text or matching.find_longest_match().size >= (5 if private else 9)
+                or (len(text) >= 6 and text in words)
+                or (len(text) >= 5 and matching.ratio() >= .73)):
+            return "", "copied"
+    if reply[-1] not in "?!。…~":
         if reply[-1] in "，、,和的就却有":
-            return Decision("invalid")
+            return "", "invalid"
         reply += "。"
-    reply = reply.replace("?", "？").replace("!", "！").replace(",", "，")
-    return Decision("speak", reactions.Reaction(reply, MOODS[mood]))
+    return reply.replace("?", "？").replace("!", "！").replace(",", "，"), ""
+
+
+def is_safe_against(option: reactions.Reaction, lines: list[str], private: bool) -> bool:
+    return not _safe_reply(option.text, lines, private)[1]
+
+
+def candidates(value: object, lines: list[str], *, private: bool) -> tuple[list[reactions.Reaction], str]:
+    """Check safety and expression separately from semantic review. A shared word earns no credit."""
+    if not isinstance(value, dict) or not lines:
+        return [], "invalid"
+    if value.get("intent") == "略过" or value.get("mood") == "安静":
+        return [], "quiet"
+    if not all(isinstance(value.get(k), str) for k in SCHEMA["required"]):
+        return [], "invalid"
+    if value["intent"] not in INTENTS or value["feeling"] not in FEELINGS or value["mood"] not in MOODS:
+        return [], "invalid"
+    feeling = value["feeling"]
+    mood = MOODS[value["mood"]]
+    if feeling in DISTRESS or (feeling == "无奈" and value["intent"] == "倾诉"):
+        mood = "comfort"
+    elif feeling == "释然" and mood in {"amused", "proud"}:
+        mood = "happy"
+    options = []
+    reason = "quiet"
+    for raw in (value["reply"], value["alternative"]):
+        if not raw.strip():
+            continue
+        line, issue = _safe_reply(raw, lines, private)
+        if issue == "unsafe":
+            return [], issue
+        if issue:
+            reason = issue
+            continue
+        if mood == "comfort" and _INAPPROPRIATE.search(line):
+            reason = "mismatch"
+            continue
+        if any(SequenceMatcher(None, line, other.text, autojunk=False).ratio() > .76 for other in options):
+            continue
+        options.append(reactions.Reaction(line, mood))
+    return options, "draft" if options else reason
+
+
+def reviewed(options: list[reactions.Reaction], verdict: object) -> Decision:
+    """A separate pass sees only the actual scene and safe candidate captions."""
+    if not isinstance(verdict, dict) or not 1 <= len(options) <= 2:
+        return Decision("invalid")
+    fields = review_schema(len(options))["required"]
+    if set(verdict) != set(fields) or any(verdict[k] not in VERDICTS for k in fields):
+        return Decision("invalid")
+    event("verdict", *(VERDICTS.index(verdict[k]) for k in fields))
+    for key, option in zip(fields, options):
+        if verdict[key] == "合适":
+            return Decision("speak", option)
+    return Decision("mismatch")

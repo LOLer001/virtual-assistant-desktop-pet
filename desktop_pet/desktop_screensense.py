@@ -535,7 +535,7 @@ def _chat_lane(frame: Image.Image, box: tuple[int, int, int, int]) -> str:
     pixels = [frame.getpixel((x, y)) for x, y in points if 0 <= x < w and 0 <= y < h]
     green = sum(g - r >= 15 and g - b >= 13 for r, g, b in pixels)
     blue = sum(b - r >= 20 and b - g >= 5 and g - r >= 8 for r, g, b in pixels)
-    if mid_x > w * .40 and (green >= 2 or blue >= 3):
+    if right >= w * .65 and mid_x > w * .40 and (green >= 2 or blue >= 3):
         return "outgoing"
     outer_y = max(0, top - (bottom - top) * 2)
     inside = [r for r, g, b in pixels if max(r, g, b) - min(r, g, b) <= 7]
@@ -635,6 +635,10 @@ def _chat_bubble_boxes(frame: Image.Image):
                     density = band.histogram()[255] / (bw * bh)
                     if max(24, w // 35) <= bw <= w * .58 and density >= .47 and bw >= bh * .75:
                         box = (x0 + left, y0 + start + top, x0 + right, y0 + start + bottom)
+                        # A colored icon or notification in the middle of a
+                        # thread is not proof that the desktop user sent it.
+                        if lane == "outgoing" and box[2] < w * .65:
+                            continue
                         if not any(_box_intersection(box, old) for old, _, _ in boxes):
                             boxes.append((box, lane, color))
                 start = None
@@ -650,7 +654,9 @@ def _chat_bubble_lines(frame: Image.Image) -> tuple[VisualLine, ...]:
     rendered = []
     for box, lane, (r, g, b) in boxes:
         left, top, right, bottom = box
-        inset = max(2, (bottom - top) // 10)
+        # A tall multiline bubble still has the same thin padding as a
+        # one-line message. Cropping by total height can eat its first word.
+        inset = min(5, max(2, (bottom - top) // 10))
         tile = frame.crop((left + inset, top + inset, right - inset, bottom - 1)).convert("L")
         background = round(.299 * r + .587 * g + .114 * b)
         if background < 115:
@@ -668,7 +674,7 @@ def _chat_bubble_lines(frame: Image.Image) -> tuple[VisualLine, ...]:
         montage.paste(tile, (10, y))
         slots.append((y, y + tile.height, box, lane))
         y += tile.height + 36
-    analyzed = _recognize_visual(montage)
+    analyzed = sorted(_recognize_visual(montage), key=lambda line: (line.y, line.x))
     new_lines = []
     for y0, y1, (left, top, right, bottom), lane in slots:
         fragments = [line.text for line in analyzed if y0 <= (line.y + line.height / 2) * montage.height < y1]
