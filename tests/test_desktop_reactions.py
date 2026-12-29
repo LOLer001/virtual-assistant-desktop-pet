@@ -50,6 +50,13 @@ class CurrentWindowTests(unittest.TestCase):
         visible[1].lane = "outgoing"
         self.assertEqual(dialogue.visible_item(SimpleNamespace(visual_lines=visible), []), result)
         self.assertEqual(dialogue.visible_item(SimpleNamespace(visual_lines=visible[::-1]), []), result)
+        ref = dialogue.fingerprint(result[0])
+        visible[2].text = "一排小风车在大门外的草地上转个不停。"
+        self.assertNotEqual(dialogue.visible_item(SimpleNamespace(visual_lines=visible), []), result)
+        self.assertEqual(dialogue.visible_item(SimpleNamespace(visual_lines=visible), [], reference=ref), result)
+        visible[1].y = .91
+        self.assertFalse(dialogue.visible_item(SimpleNamespace(visual_lines=visible), [], reference=ref))
+        visible[1].y = .46
         visible[2].text = "验证码"
         self.assertFalse(dialogue.visible_item(SimpleNamespace(visual_lines=visible), []))
 
@@ -59,9 +66,11 @@ class CurrentWindowTests(unittest.TestCase):
         self.assertEqual(dialogue.excerpt(["联系人", "返回", "发送", "已读"], private=False), [])
         self.assertLessEqual(len(dialogue.excerpt(["纸船漂到" + x for x in "东西南北"], private=False)), 3)
 
-    def test_one_detail_does_not_require_copying_it_into_the_caption(self):
+    def test_visible_subject_is_recognisable_without_echoing_a_message(self):
         sample = ["小猫窝在窗边晒太阳。"]
-        result = dialogue.observation(self.result("小猫", "那块暖洋洋的位置我也想躺。"), sample, private=True)
+        vague = dialogue.observation(self.result("小猫", "那块暖洋洋的位置我也想躺。"), sample, private=True)
+        self.assertIsNone(vague.reaction)
+        result = dialogue.observation(self.result("小猫", "窗边那块暖和的位置我也想躺。"), sample, private=True)
         self.assertIsNotNone(result.reaction)
         self.assertNotIn("小猫", result.reaction.text)
         for bad in ("", "猫", "外星人", "密码"):

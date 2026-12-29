@@ -116,9 +116,11 @@ def _detail(raw: str, *, private: bool) -> str:
     return text
 
 
-def excerpt(lines: list[str], *, private: bool) -> list[str]:
+def excerpt(lines: list[str], *, private: bool, reference: bytes = b"") -> list[str]:
     """Select visible facts only. Never concatenate separate chat messages."""
     usable = list(dict.fromkeys(v for line in lines if (v := _detail(line, private=private))))
+    if reference:
+        return [line for line in usable if fingerprint(line) == reference][:1]
     if not usable:
         return []
     if private:
@@ -127,11 +129,11 @@ def excerpt(lines: list[str], *, private: bool) -> list[str]:
     return [usable[i] for i in sorted(ranked[:3])]
 
 
-def visible_item(window, rows: list[dict]) -> list[str]:
+def visible_item(window, rows: list[dict], *, reference: bytes = b"") -> list[str]:
     """Use one prominent visible object in a messaging client, without a sender or timeline."""
     visual = getattr(window, "visual_lines", ())
     if not visual:
-        return excerpt([row["文字"] for row in rows if "位置" in row], private=True)
+        return excerpt([row["文字"] for row in rows if "位置" in row], private=True, reference=reference)
     boxes = [v for v in visual if v.lane in {"outgoing", "incoming"} and .12 <= v.y < .83
              and v.x < .94 and v.x + v.width / 2 > .24]
     if not boxes:
@@ -141,6 +143,10 @@ def visible_item(window, rows: list[dict]) -> list[str]:
         return []
     # Rank by position and size rather than who wrote it or when it arrived.
     items = [(v, t) for v in boxes if (t := _detail(v.text, private=True))]
+    if reference:
+        # Checking visibility must not choose a new subject. Even when a bigger
+        # element appears, the original object can still be clearly on screen.
+        return [text for _, text in items if fingerprint(text) == reference][:1]
     if not items:
         return []
     _, chosen = max(items, key=lambda pair: min(28, len(pair[1])) - 20 * abs(.5 - pair[0].y))
@@ -228,4 +234,12 @@ def observation(result: object, lines: list[str], *, private: bool) -> Decision:
         return Decision(reason)
     if re.search(r"上一句|接着说|你刚才说|你刚刚说|上次聊|你俩|对方|你们俩|上回说|还记得|我记得你", caption):
         return Decision("invalid")
+    # In a messaging pane there is just one short object to react to. A
+    # pronoun alone gives the user no way to recognise what caught the eye.
+    if private and re.search(r"[一-鿿]{2}", source):
+        visible = _NONSEMANTIC.sub("", source)
+        terms = re.findall(r"(?=([一-鿿]{2}))", visible)
+        if not any(term in caption and not re.search(r"[我你他她它这那的是了也就都还吗吧啊呢呀]", term)
+                   for term in terms):
+            return Decision("unsupported")
     return Decision("speak", reactions.Reaction(caption, MOODS[result["mood"]]), fingerprint(source))

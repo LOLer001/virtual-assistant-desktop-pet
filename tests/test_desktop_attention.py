@@ -384,11 +384,20 @@ class AmbientCycleTests(unittest.TestCase):
         self.match.return_value = None
         with patch.object(desk, "_snapshot_lines", return_value=["公园", "雪地里有一排脚印。"]) as read:
             self.assertTrue(self.controller.confirm(note))
+            self.assertEqual(read.call_args.kwargs["reference"], reference)
             read.return_value = ["雪地里有一排脚印。", "画笔", "画布尺寸"]
             self.assertTrue(self.controller.confirm(note))
             read.return_value = ["窗外有一只大雁。", "画笔", "画布尺寸"]
             self.assertFalse(self.controller.confirm(note))
             self.assertNotIn("雪地", repr(note))
+
+    def test_rechecking_a_detail_does_not_reselect_the_top_three(self):
+        first = "一只山雀在窗边。"
+        visible = [first, "果园里到处是盛开的花朵。", "远处有一棵特别高的松树。", "草地上开满了黄色小花。"]
+        reference = desk.dialogue.fingerprint(first)
+        self.assertNotIn(first, desk.dialogue.excerpt(visible, private=False))
+        self.assertEqual(desk.dialogue.excerpt(visible, private=False, reference=reference), [first])
+        self.assertFalse(desk.dialogue.excerpt(visible[1:], private=False, reference=reference))
 
     def test_gui_validates_the_reviewed_paragraph_once_and_ignores_unrelated_controls(self):
         self.controller._wait_for_display = True

@@ -163,15 +163,15 @@ def _chat_material(window, rows: list[dict[str, str]]) -> list[str]:
     return reactions.chat_excerpt([{"位置": "正文", "文字": value} for value in lines[-2:]])
 
 
-def _snapshot_lines(window, rows) -> list[str]:
+def _snapshot_lines(window, rows, *, reference: bytes = b"") -> list[str]:
     app = window.app.casefold()
     if reactions.is_chat(app, window.title) and not lively.workbench(app):
-        return dialogue.visible_item(window, rows)
+        return dialogue.visible_item(window, rows, reference=reference)
     if lively.workbench(app) and window.text_origin == "ocr" and getattr(window, "visual_lines", ()):
         lines = [line for line in dialogue.work_lines(window.visual_lines) if not _PRIVATE.search(line)]
     else:
         lines = _reading_area(window, rows, False).splitlines()
-    return dialogue.excerpt(lines, private=False)
+    return dialogue.excerpt(lines, private=False, reference=reference)
 
 
 def _can_remember(window, caption: str, *, private: bool) -> bool:
@@ -488,7 +488,7 @@ class DesktopInteraction:
             return False
         rows = _visible_reading(again)
         if reference:
-            return dialogue.source_visible(reference, _snapshot_lines(again, rows))
+            return dialogue.source_visible(reference, _snapshot_lines(again, rows, reference=reference))
         if reactions.is_chat(again.app.casefold(), again.title):
             return False
         fresh = _reading_area(again, rows, False)
@@ -787,7 +787,8 @@ class DesktopInteraction:
                         return True
                     dialogue.event("newer_text")
                 elif nudge.semantic:
-                    if dialogue.source_visible(nudge.reference, _snapshot_lines(fresh, rows)):
+                    visible = _snapshot_lines(fresh, rows, reference=nudge.reference)
+                    if dialogue.source_visible(nudge.reference, visible):
                         return True
                     dialogue.event("newer_text")
                 elif _anchor(fresh, rows, chat) == nudge.anchor:
