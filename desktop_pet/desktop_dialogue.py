@@ -338,16 +338,22 @@ _SHAPE_SUBJECT = re.compile(
     r"文字|字符|[几个俩两串]字|数[字据值码]|小数[点位]|参数|符号|指标|表头|列名|栏名|栏目|标签|代码|屏幕|满屏|一屏|字母|字像|这(?:一)?串[字数码]|这些行")
 _SHAPE_ONLY = re.compile(
     r"(?:挤|堆|塞|糊|混|揉|拌|凑|摞|叠|排)(?:得|在|到|成|了|一|满|着|进|出来)|"
+    r"(?:摆|铺|放|列|占|装|塞|叠|堆|挤|排).{0,4}(?:屏|页|行|列|一块|一起)|"
+    r"(?:一|半|整|满|这)屏|(?:脑袋|头|脑瓜).{0,3}(?:大了|晕|疼|转不过来)|"
     r"密密|密麻|眼(?:睛|神|珠)?.{0,5}(?:花|忙|累|晕|打结|打架|不够|加班)|看(?:得|着).{0,4}(?:花|晕|累)|"
     r"一大?[堆片屏团把袋坨串排].{0,6}(?:像|猜|拼|认|瞅|慢慢看)|(?:像|仿佛).{0,6}一[把袋桌盘锅堆]|"
     r"(?:俩|两个?|几个|这几个?)字.{0,5}(?:吊|猜|悬念|没看懂)")
 _LAYOUT_EVENT = re.compile(
     r"字距|行距|排版|字[体号]|换行|另起|对齐|缩进|重叠|遮[挡住]|溢出|乱码|裁[剪切]|列宽|挤[出到]|"
     r"密密麻麻|眼花|看不清|不够宽|行高|自动折行|截断|分栏|占[了满].{0,3}行")
+_TEXT_AS_SUBJECT = re.compile(
+    r"(?:这|那|就|光|只)(?:一|两|几|俩|几个)?(?:个|行|串|排|堆|屏|段)(?:文字|字母|字符|数字|符号|字(?!体|号|典))")
+_WORDING_EVENT = re.compile(r"读音|发音|绕口|措辞|拼写|生僻|谐音|错别字|多音字|字数|练字|打字|文案|标点")
 _FILLER = re.compile(
     r"(?:先|得|要|让[我人]).{0,3}(?:看|读|瞧|搞|弄|捋|研究)(?:个|一|弄|看)?(?:懂|明白|清楚|仔细|清|完)"
     r"(?:了)?(?:再说|才行|一下|再看|再聊)|"
-    r"没(?:能)?看出.{0,5}(?:名堂|门道|意思)|(?:不知道|看不[出懂]|猜不[出到]).{0,4}(?:想|要|究竟|到底|这是).{0,5}(?:啥|什么|哪|怎么)")
+    r"(?:没(?:能)?(?:看|瞧|猜|读)出|(?:看|瞧|猜|读)不出).{0,5}(?:名堂|门道|意思|所以然|头绪)|"
+    r"(?:不知道|看不[出懂]|猜不[出到]).{0,4}(?:想|要|究竟|到底|这是).{0,5}(?:啥|什么|哪|怎么)")
 
 
 # Don't promote uncertainty about a plan into an accusation against a person.
@@ -376,6 +382,8 @@ def display_filler(caption: str, supported: str) -> bool:
         return True
     if _LAYOUT_EVENT.search(supported):
         return False
+    if _TEXT_AS_SUBJECT.search(caption) and not _WORDING_EVENT.search(supported):
+        return True
     return bool((_SHAPE_SUBJECT.search(caption) and _SHAPE_ONLY.search(caption))
                 or (_CELL_NOUN.search(caption) and _PLACEMENT.search(caption)))
 
@@ -630,6 +638,52 @@ def quick_choice(result: object, lines: list[str], *, private: bool) -> Decision
     candidate = {"scene": result["事件"], "caption": result[chosen], "mood": result["心情"]}
     verdict = {k: result[k] for k in ("事件", "依据", "贴切", "表达")}
     return observation(candidate, lines, private=private, assessment=verdict, direct=True)
+
+
+def _review_text(text: str, lines: list[str]) -> str:
+    """Use only generated prose; mask copied spans even across punctuation and case changes."""
+    if sensitive(text) or protected(text) or _PERSON.search(text):
+        return ""
+    clean = unicodedata.normalize("NFKC", text).strip()
+    pos = [i for i, char in enumerate(clean) if not _NONSEMANTIC.match(char)]
+    words = "".join(clean[i] for i in pos)
+    hide = set()
+    for line in lines:
+        raw = _NONSEMANTIC.sub("", unicodedata.normalize("NFKC", line))
+        if not raw:
+            continue
+        size = min(3, len(raw))
+        folded = raw.casefold()
+        for i in range(len(words) - size + 1):
+            if words[i:i + size].casefold() in folded:
+                hide.update(range(pos[i], pos[i + size - 1] + 1))
+    masked = "".join("…" if i in hide or char.isdigit() else char for i, char in enumerate(clean))
+    return re.sub("…+", "…", masked) if len(_NONSEMANTIC.sub("", masked)) >= 3 else ""
+
+
+def private_review(result: dict, lines: list[str]) -> dict:
+    """Build an editor brief after the first choice passed, with no source rows or original votes."""
+    event = _review_text(result["事件"], lines)
+    if not event:
+        return {}
+    options = {}
+    for key in ("甲", "乙"):
+        choice = quick_choice({**result, "选择": key}, lines, private=True)
+        if choice.reaction:
+            clean = _review_text(choice.reaction.text, lines)
+            if clean and clean not in options.values():
+                options[key] = clean
+    return {"小事": event, "短评": options} if options else {}
+
+
+def edited_choice(result: dict, lines: list[str], brief: dict, review: object) -> Decision:
+    """The editor may choose a vetted line, never add text, new facts, or an action."""
+    if (not isinstance(review, dict) or set(review) != {"选择", "贴切", "自然", "心情", "表达"}
+            or any(not isinstance(v, str) for v in review.values())):
+        return Decision("invalid")
+    if (review["选择"] not in brief.get("短评", {}) or review["贴切"] != "是" or review["自然"] != "是"):
+        return Decision("mismatch")
+    return quick_choice({**result, **{k: review[k] for k in ("选择", "心情", "表达")}}, lines, private=True)
 
 
 def current_support(lines: list[str], reference: bytes, support: tuple[bytes, ...]) -> bool:

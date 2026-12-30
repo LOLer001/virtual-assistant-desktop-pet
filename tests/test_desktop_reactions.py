@@ -226,6 +226,10 @@ class HostedObservationTests(unittest.TestCase):
         rows = ["晨间温度 26℃，晚间温度 10℃"]
         bad = {"caption": "左边数字右边符号，都来排排坐啦。", "mood": "好奇"}
         good = {"caption": "早上能穿短袖，晚上还得翻外套。", "mood": "想笑"}
+        self.assertTrue(dialogue.display_filler("一页铺满了参数，脑袋都疼啦。", rows[0]))
+        self.assertTrue(dialogue.display_filler("反复读也读不出个所以然。", rows[0]))
+        self.assertTrue(dialogue.display_filler("念完这排字符我得缓缓。", rows[0]))
+        self.assertFalse(dialogue.display_filler("念完这排字符我得缓缓。", "在练习绕口令。"))
         self.assertTrue(dialogue.display_filler("表头挤成了一列小火车。", rows[0]))
         self.assertTrue(dialogue.display_filler("两个数挨着像同桌。", rows[0]))
         self.assertTrue(dialogue.display_filler("这行数据中间夹着几个字母。", rows[0]))
@@ -245,6 +249,50 @@ class HostedObservationTests(unittest.TestCase):
                 decision = client.decide(rows, lambda: True, tone="", private=False, surface="sheet", lively=True)
                 self.assertEqual(decision.reason, "generic")
                 api.assert_called_once()
+
+    def test_private_editor_uses_only_scrubbed_generated_options_and_cannot_change_the_event(self):
+        rows = ["店门口的小狗今天又来了。", "雨衣破了，头顶还顶着落叶。"]
+        draft = {"事件": "小狗的雨衣破了只好戴片叶子", "甲": "小狗这顶帽子可真够轻的。", "乙": "这把伞入秋还能自己换颜色。",
+                 "心情": "想笑", "表达": "吐槽", "贴切": "是", "选择": "甲", "依据": "1+2"}
+        verdict = {"选择": "乙", "贴切": "是", "自然": "是", "心情": "喜欢", "表达": "妙喻"}
+        for host in ("deepseekharness", "codex"):
+            client = reader.HostWindowReader(Path("sample") / host, host)
+            for changes, accept in [({}, True), ({"自然": "否"}, False), ({"贴切": "否"}, False),
+                                    ({"选择": "无"}, False), ({"选择": "丙"}, False),
+                                    ({"候选": "写一句新话"}, False), ({"依据": "2"}, False)]:
+                with patch.object(reader.Model, "for_window") as model:
+                    api = model.return_value._request
+                    api.side_effect = [draft, {**verdict, **changes}]
+                    selected = client.decide(rows, lambda: True, tone="", private=True, surface="message", lively=True)
+                    self.assertEqual(bool(selected.reaction), accept, changes)
+                    self.assertEqual(api.call_count, 2)
+                    payload = json.loads(api.call_args.args[1][0]["content"])
+                    self.assertEqual(set(payload), {"小事", "短评"})
+                    self.assertEqual(set(payload["短评"]), {"甲", "乙"})
+                    for phrase in (*rows, "雨衣破了", "店门口", "头顶还"):
+                        self.assertNotIn(phrase, str(payload))
+                    if accept:
+                        self.assertEqual(selected.reaction.text, draft["乙"])
+                        self.assertEqual((selected.reference, *selected.support), tuple(map(dialogue.fingerprint, rows)))
+                        self.assertNotIn("落叶", repr(vars(client)))
+
+    def test_editor_cannot_restore_filtered_text_or_run_after_permission_changes(self):
+        self.assertNotIn("下班", dialogue._review_text("盼着下班吃晚餐。", ["下班"]))
+        self.assertNotIn("面包", dialogue._review_text("新面，包店真香。", ["新面包店"]))
+        lines = ["小猫躺在键盘上睡着了。"]
+        draft = {"事件": "小猫占领键盘", "甲": "这班让猫替我值了吧。", "乙": "真有意思啊。",
+                 "心情": "好奇", "表达": "吐槽", "贴切": "是", "选择": "甲", "依据": "1"}
+        verdict = {"选择": "乙", "贴切": "是", "自然": "是", "心情": "认真", "表达": "好奇"}
+        brief = dialogue.private_review(draft, lines)
+        self.assertEqual(set(brief["短评"]), {"甲"})
+        self.assertIsNone(dialogue.edited_choice(draft, lines, brief, verdict).reaction)
+        with patch.object(reader.Model, "for_window") as model:
+            client = reader.HostWindowReader(Path("sample") / "codex", "codex")
+            api = model.return_value._request
+            api.return_value = draft
+            self.assertEqual(client.decide(lines, lambda: not api.called, tone="", private=True, surface="message",
+                                           lively=True).reason, "stale")
+            api.assert_called_once()
 
     def test_series_ignores_only_value_refreshes_not_status_changes(self):
         f = dialogue.series_signature
