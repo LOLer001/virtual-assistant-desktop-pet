@@ -294,6 +294,13 @@ class HostedObservationTests(unittest.TestCase):
                                            lively=True).reason, "stale")
             api.assert_called_once()
 
+    def test_reading_strain_requires_relevant_material_not_a_table_keyword(self):
+        for line in ("这份说明还没完，眼皮就罢工了。", "读完我脑袋先喊累。", "看一眼就犯困啦。"):
+            self.assertTrue(dialogue.display_filler(line, "小猫把花盆推到了窗边。"))
+        for source in ("最近总是用眼疲劳。", "表格的字号又缩了一档。"):
+            self.assertFalse(dialogue.display_filler("眼睛又得加班了啊。", source))
+        self.assertFalse(dialogue.display_filler("刚冒头的小草又挨了场雨。", "雨水落在嫩芽上。"))
+
     def test_series_ignores_only_value_refreshes_not_status_changes(self):
         f = dialogue.series_signature
         first = f(["甲组 20.3 22.2 21.8"])

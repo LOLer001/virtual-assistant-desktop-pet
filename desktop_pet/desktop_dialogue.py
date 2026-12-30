@@ -367,6 +367,12 @@ _SPELLED_VALUE = re.compile(
     r"[零〇一两二三四五六七八九十百千万亿]{2,}(?:元|块钱|美元|股|万元|亿元)")
 
 
+_READING_STRAIN = re.compile(
+    r"(?:眼(?:睛|神|珠|皮)?|脑[袋子瓜]|脑回路).{0,6}(?:累|疼|花了|晕|冒星|打结|罢工|加班|忙不过来)|"
+    r"(?:看|读|盯|扫).{0,6}(?:头[大晕疼]|费眼|眼花|犯困|看晕|晕了|累了|歇会儿)")
+_STRAIN_SOURCE = re.compile(r"视力|眼[睛疲干疼酸花]|护眼|近视|疲[劳惫]|看累|头[疼晕痛]|用眼|看不清|费眼|眩晕|眼镜")
+
+
 _CELL_NOUN = re.compile(
     r"(?:这|那|两|几|一|俩)[几俩两一排行串个组列项条对份堆格]*数(?:字|据|值)?|"
     r"百分[比号]|小数点|数字|数值|符号|字母")
@@ -382,6 +388,8 @@ def display_filler(caption: str, supported: str) -> bool:
         return True
     if _LAYOUT_EVENT.search(supported):
         return False
+    if _READING_STRAIN.search(caption) and not _STRAIN_SOURCE.search(supported):
+        return True
     if _TEXT_AS_SUBJECT.search(caption) and not _WORDING_EVENT.search(supported):
         return True
     return bool((_SHAPE_SUBJECT.search(caption) and _SHAPE_ONLY.search(caption))
