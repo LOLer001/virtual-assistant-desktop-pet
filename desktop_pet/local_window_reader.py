@@ -324,7 +324,7 @@ class HostWindowReader:
                  '"乙":{"caption":"短评","mood":"表情"}}。'
                  "读清眼前正在做什么，谁遇到了什么，结果和原意差在哪，别把侧栏、菜单或旧记录当主角。"
                  "平常的小事也可以说一句具体的感想，不需要有戏剧性的转折。"
-                 "给同一件事写两种不同角度的短评。甲抓住最生动的细节，把它的直接后果夸张半步。"
+                 "两句不能都写排列和形状。找材料中跟一件具体小事有关的细节。甲抓住最生动的细节，把它的直接后果夸张半步。"
                  "乙像一个在旁边看着的朋友，说出一个贴着这个动作或结果的感受，平实一点也可以。"
                  "避免照搬原句，不要用引号或带上人名。只有客套回复、隐私或看不懂就不说。"
                  "短句，像朋友在身旁随口一说，不复述总结，不给建议，不训人，不硬凑网络梗。"
@@ -380,6 +380,9 @@ class HostWindowReader:
                     return dialogue.Decision("invalid")
                 draft = {**proposed, "scene": result["scene"]}
                 candidate = dialogue.draft(draft, lines, private=private)
+                if candidate.reaction and dialogue.display_filler(candidate.reaction.text, "\n".join(lines)):
+                    reasons.append("generic")
+                    continue
                 reasons.append(candidate.reason)
                 if candidate.reaction and candidate.reaction.text not in clean.values():
                     options[name] = draft

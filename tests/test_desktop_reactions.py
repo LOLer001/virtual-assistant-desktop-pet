@@ -222,6 +222,30 @@ class HostedObservationTests(unittest.TestCase):
                 self.assertEqual(selected.reaction.text, drafts["甲"]["caption"])
                 self.assertEqual(selected.reference, dialogue.fingerprint(rows[0]))
 
+    def test_remove_table_layout_filler_before_review_without_losing_the_other_candidate(self):
+        rows = ["晨间温度 26℃，晚间温度 10℃"]
+        bad = {"caption": "左边数字右边符号，都来排排坐啦。", "mood": "好奇"}
+        good = {"caption": "早上能穿短袖，晚上还得翻外套。", "mood": "想笑"}
+        self.assertTrue(dialogue.display_filler("表头挤成了一列小火车。", rows[0]))
+        self.assertTrue(dialogue.display_filler("两个数挨着像同桌。", rows[0]))
+        self.assertTrue(dialogue.display_filler("这行数据中间夹着几个字母。", rows[0]))
+        self.assertFalse(dialogue.display_filler("这些字母只能挨着坐啦。", "调完标题字距后重叠了。"))
+        self.assertFalse(dialogue.display_filler("小猫挨着小狗睡着了。", "一对小动物蜷在毯子上。"))
+        for host in ("deepseekharness", "codex"):
+            client = reader.HostWindowReader(Path("sample") / host, host)
+            with patch.object(reader.Model, "for_window") as model:
+                api = model.return_value._request
+                api.side_effect = [{"scene": "早晚温差大", "甲": bad, "乙": good},
+                                   {"选择": "乙", "事件": "早上暖和夜里冷", "表达": "吐槽", "贴切": "是", "依据": "1"}]
+                decision = client.decide(rows, lambda: True, tone="", private=False, surface="sheet", lively=True)
+                self.assertEqual(decision.reaction.text, good["caption"])
+                self.assertEqual(json.loads(api.call_args.args[1][0]["content"])["候选"], {"乙": good["caption"]})
+                api.reset_mock()
+                api.side_effect = [{"scene": "早晚温差大", "甲": bad, "乙": bad}]
+                decision = client.decide(rows, lambda: True, tone="", private=False, surface="sheet", lively=True)
+                self.assertEqual(decision.reason, "generic")
+                api.assert_called_once()
+
     def test_series_ignores_only_value_refreshes_not_status_changes(self):
         f = dialogue.series_signature
         first = f(["甲组 20.3 22.2 21.8"])

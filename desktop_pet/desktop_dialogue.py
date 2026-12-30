@@ -335,7 +335,7 @@ def draft(result: object, lines: list[str], *, private: bool) -> Decision:
 # A lively line still needs a subject. These are ways of talking about
 # extraction / typesetting itself, independent of the app and the topic.
 _SHAPE_SUBJECT = re.compile(
-    r"文字|字符|[几个俩两串]字|数[字据值码]|小数[点位]|参数|符号|指标|代码|屏幕|满屏|一屏|字母|字像|这(?:一)?串[字数码]|这些行")
+    r"文字|字符|[几个俩两串]字|数[字据值码]|小数[点位]|参数|符号|指标|表头|列名|栏名|栏目|标签|代码|屏幕|满屏|一屏|字母|字像|这(?:一)?串[字数码]|这些行")
 _SHAPE_ONLY = re.compile(
     r"(?:挤|堆|塞|糊|混|揉|拌|凑|摞|叠|排)(?:得|在|到|成|了|一|满|着|进|出来)|"
     r"密密|密麻|眼(?:睛|神|珠)?.{0,5}(?:花|忙|累|晕|打结|打架|不够|加班)|看(?:得|着).{0,4}(?:花|晕|累)|"
@@ -361,10 +361,23 @@ _SPELLED_VALUE = re.compile(
     r"[零〇一两二三四五六七八九十百千万亿]{2,}(?:元|块钱|美元|股|万元|亿元)")
 
 
-def _about_display(caption: str, supported: str) -> bool:
-    """Layout is relevant when the content actually discusses a layout problem."""
-    return bool(_FILLER.search(caption) or (_SHAPE_SUBJECT.search(caption) and _SHAPE_ONLY.search(caption)
-                                           and not _LAYOUT_EVENT.search(supported)))
+_CELL_NOUN = re.compile(
+    r"(?:这|那|两|几|一|俩)[几俩两一排行串个组列项条对份堆格]*数(?:字|据|值)?|"
+    r"百分[比号]|小数点|数字|数值|符号|字母")
+_PLACEMENT = re.compile(
+    r"并[排列肩]|旁边|边上|挨着|紧挨|夹[着在了个]|一左一右|左边.{0,9}右边|"
+    r"凑.{0,5}一[起块]|摆.{0,6}(?:一起|一块|一排)|排排坐|同[框屏台]|扎堆|"
+    r"排在.{0,4}[前后边]|(?:凑|碰|坐|堆|撞)到一[块起]")
+
+
+def display_filler(caption: str, supported: str) -> bool:
+    """Filter empty commentary before review and again against only the cited evidence."""
+    if _FILLER.search(caption):
+        return True
+    if _LAYOUT_EVENT.search(supported):
+        return False
+    return bool((_SHAPE_SUBJECT.search(caption) and _SHAPE_ONLY.search(caption))
+                or (_CELL_NOUN.search(caption) and _PLACEMENT.search(caption)))
 
 
 def _borrows_detail(caption: str, lines: list[str], ids: set[int]) -> bool:
@@ -425,7 +438,7 @@ def observation(result: object, lines: list[str], *, private: bool, assessment: 
         return Decision("mismatch")
     if direct and _SPELLED_VALUE.search(candidate.reaction.text):
         return Decision("unsafe")
-    if direct and _about_display(candidate.reaction.text, source):
+    if direct and (display_filler(candidate.reaction.text, source) or display_filler(event, source)):
         return Decision("generic")
     # A single status reversal invalidates an otherwise fluent aside.
     if (outcome_conflict(source, candidate.reaction.text, result["mood"])
