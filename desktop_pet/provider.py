@@ -22,7 +22,15 @@ class TransientProviderError(ProviderError):
     """The transport failed. Do not replay the previous input."""
 
 
-class _BlankJSON(ProviderError):
+class InvalidModelOutput(ProviderError):
+    """The endpoint answered but this particular structured result is unusable."""
+
+
+class IncompleteModelOutput(InvalidModelOutput):
+    """The provider explicitly reported an exhausted output budget."""
+
+
+class _BlankJSON(InvalidModelOutput):
     """DeepSeek returned whitespace for a completed JSON-mode request."""
 
 
@@ -232,6 +240,8 @@ class Model:
                 )
             else:
                 choice = payload["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    raise IncompleteModelOutput("模型输出达到长度限制")
                 if choice.get("finish_reason") != "stop":
                     raise ProviderError("模型未生成完整回复")
                 text = choice["message"]["content"]
@@ -250,7 +260,7 @@ class Model:
         except (URLError, OSError, HTTPException):
             raise TransientProviderError("模型连接暂时不可用") from None
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
-            raise ProviderError("模型暂未返回可用回复") from None
+            raise InvalidModelOutput("模型暂未返回可用回复") from None
         if not isinstance(decoded, dict):
-            raise ProviderError("模型回复格式不正确")
+            raise InvalidModelOutput("模型回复格式不正确")
         return decoded

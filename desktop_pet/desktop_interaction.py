@@ -536,22 +536,24 @@ class DesktopInteraction:
             return ""
 
     def _api_decision(self, window, lines, still_current, *, private: bool, automatic: bool,
-                      pace: str) -> dialogue.Decision:
+                      pace: str, scene: dialogue.Scene | None = None) -> dialogue.Decision:
         def allowed():
             options = self.settings()
             return (self.window_api(options) and (not automatic or options["enabled"])
                     and desktop_screensense.user_present() and still_current())
         return self.host_reader.decide(lines, allowed, tone=self._tone(), private=private,
-                                       surface=_surface(window.app.casefold(), private=private), lively=pace == "lively")
+                                       surface=_surface(window.app.casefold(), private=private), lively=pace == "lively",
+                                       scene=scene)
 
     def _manual(self, window, rows, still_current, local: bool) -> DesktopNudge:
         if self.window_api() and self.host_reader.available():
             app = window.app.casefold()
             private = reactions.is_chat(app, window.title) and not lively.workbench(app)
-            lines = dialogue.current_text(window, messages=private)
+            scene = dialogue.current_scene(window, messages=private)
+            lines = list(scene.lines)
             if lines:
                 result = self._api_decision(window, lines, still_current, private=private, automatic=False,
-                                            pace=self.settings()["interaction_rate"])
+                                            pace=self.settings()["interaction_rate"], scene=scene)
                 if result.reaction and still_current():
                     return DesktopNudge(result.reaction.text)
                 if result.reason != "unavailable":
@@ -599,7 +601,8 @@ class DesktopInteraction:
         return all(line in fresh for line in lines) or lively.still_readable(lines, fresh, reply)
 
     def _observe_detail(self, window, rows, target, still_current, pace: str, now: float, page: bytes,
-                        stamp: bytes, *, private: bool, direct: list[str] | None = None) -> DesktopNudge | None:
+                        stamp: bytes, *, private: bool, direct: list[str] | None = None,
+                        scene: dialogue.Scene | None = None) -> DesktopNudge | None:
         hosted = direct is not None
         lines = direct if hosted else _snapshot_lines(window, rows)
         if not still_current():
@@ -621,6 +624,7 @@ class DesktopInteraction:
         covered = self._attention.take_second_look(page, key, now) if pace == "lively" else ()
         if covered:
             lines = dialogue.another_detail(lines, covered)
+            scene = dialogue.Scene("正文", tuple(lines))
             if not lines:
                 return None
             dialogue.event("return_visit")
@@ -636,7 +640,8 @@ class DesktopInteraction:
         dialogue.event("sample", int(private), len(lines))
         try:
             if hosted:
-                decision = self._api_decision(window, lines, finishing, private=private, automatic=True, pace=pace)
+                decision = self._api_decision(window, lines, finishing, private=private, automatic=True,
+                                              pace=pace, scene=scene)
             else:
                 decision = self.reader.decide(lines, finishing, host=self.host, tone=self._tone(),
                                               private=private, lively=pace == "lively",
@@ -674,7 +679,8 @@ class DesktopInteraction:
         if not self.settings()["enabled"] or not finishing():
             return None
         facts = (decision.reference, *decision.support)
-        can_revisit = bool(pace == "lively" and not covered and dialogue.another_detail(lines, facts))
+        can_revisit = bool(pace == "lively" and not covered and (not scene or scene.kind not in {"表格", "指标"})
+                           and dialogue.another_detail(lines, facts))
         note = Impression(key, stamp, frozenset(), None, followable=can_revisit, used_facts=facts)
         nudge = DesktopNudge(reply.text, source_window=window.window_id, created_at=time.monotonic(),
                              reaction=reply, page=page, rate=pace, impression=note, anchor=key, semantic=True,
@@ -760,10 +766,11 @@ class DesktopInteraction:
             focus = frozenset()
             if extras and not private and not dialogue.protected(window.text):
                 focus = self._attention.active_rows(page, dialogue.visible_signatures(window))
-            direct = dialogue.current_text(window, messages=private, focus=focus)
+            scene = dialogue.current_scene(window, messages=private, focus=focus)
+            direct = list(scene.lines)
             if direct:
                 return self._observe_detail(window, rows, target, still_current, pace, now, page, stamp,
-                                            private=private, direct=direct)
+                                            private=private, direct=direct, scene=scene)
             dialogue.event("api_blocked")
         if local and not cue and not pane:
             # Short UI fragments and an unfamiliar app deserve the same chance
@@ -916,8 +923,8 @@ class DesktopInteraction:
     def _current_api_support(self, window, reference: bytes, support: tuple[bytes, ...]) -> bool:
         app = window.app.casefold()
         private = reactions.is_chat(app, window.title) and not lively.workbench(app)
-        lines = dialogue.current_text(window, messages=private, focus=frozenset((reference, *support)))
-        return self.window_api() and dialogue.current_support(lines, reference, support)
+        return self.window_api() and dialogue.visible_support(window, messages=private, reference=reference,
+                                                            support=support)
 
     def confirm(self, nudge: DesktopNudge) -> bool:
         """Revalidate during the peek, on the worker. No old frames or text are held."""

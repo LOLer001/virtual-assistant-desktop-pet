@@ -276,6 +276,55 @@ class ScreenSenseTests(unittest.TestCase):
             observed = screensense.observe_window(self.target)
         self.assertEqual((observed.title, observed.text), ("Fixture", ""))
 
+    def test_dense_ocr_keeps_late_rows_and_splits_real_gutters(self):
+        import json
+        words = [{"words": [{"text": "正文", "x": 14, "y": 8, "w": 26, "h": 15}]} for _ in range(190)]
+        words.append({"words": [{"text": "左区", "x": 20, "y": 60, "w": 28, "h": 13},
+                                {"text": "右区", "x": 113, "y": 60, "w": 28, "h": 13}]})
+        observed = screensense._ocr_lines(json.dumps(words), Image.new("RGB", (1600, 900)), chat=False)
+        self.assertEqual(len(observed), 192)
+        self.assertEqual([row.text for row in observed[-2:]], ["左区", "右区"])
+
+    def test_shorter_bubble_crop_cannot_cut_off_the_last_wrapped_line(self):
+        row = screensense.VisualLine
+        source = (row("第一场演出", .43, .31, .20, .024), row("临时取消了", .43, .35, .21, .024),
+                  row("旁边的正文", .74, .30, .16, .035))
+        box = row("第一场演出", .40, .28, .33, .13, "incoming")
+        with (patch.object(screensense, "_recognize_visual", return_value=source),
+              patch.object(screensense, "_chat_bubble_lines", return_value=(box,))):
+            result = screensense._read_visual_frame(Image.new("RGB", (200, 100)), chat=True)
+        self.assertEqual([v.text for v in result], ["第一场演出\n临时取消了", "旁边的正文"])
+        self.assertEqual(result[0].lane, "incoming")
+
+    def test_multi_scale_recheck_is_limited_to_small_message_body(self):
+        row = screensense.VisualLine
+        centre = row("中间有一行比较小的字", .35, .4, .33, .014)
+        lines = (centre, row("左侧栏中不合格的小字", .06, .4, .2, .015),
+                 row("输入区尚未发送的一行", .4, .9, .23, .016),
+                 row("有颜色的气泡已经重读", .64, .5, .21, .016, "outgoing"))
+        frame = Image.new("RGB", (1500, 1000))
+        with patch.object(screensense, "check_passage", return_value=[centre.text]) as verify:
+            result = screensense._refine_small_rows(frame, lines, None, chat=True)
+        self.assertEqual(result, lines)
+        verify.assert_called_once_with(frame, (centre,), [centre.text])
+
+    def test_pointer_read_is_scoped_to_verified_foreground_client(self):
+        from contextlib import nullcontext
+        p = SimpleNamespace(GetForegroundWindow=lambda: 12, GetCursorPos=lambda: (350, 280),
+                            WindowFromPoint=lambda _: 17, GetAncestor=lambda h, mode: 12)
+        pid = Mock()
+        with (patch.object(screensense, "_physical_coordinates", return_value=nullcontext()),
+              patch.object(screensense, "_client_box", return_value=(100, 30, 600, 530)),
+              patch.object(screensense, "win32gui", p, create=True),
+              patch.object(screensense, "win32con", SimpleNamespace(GA_ROOT=2), create=True),
+              patch.object(screensense, "win32process", pid, create=True)):
+            pid.GetWindowThreadProcessId.return_value = (1, self.target.pid)
+            self.assertEqual(screensense._pointer_position(self.target), (.5, .5))
+            pid.GetWindowThreadProcessId.return_value = (1, self.target.pid + 1)
+            self.assertIsNone(screensense._pointer_position(self.target))
+            p.GetForegroundWindow = lambda: 19
+            self.assertIsNone(screensense._pointer_position(self.target))
+
     def test_ocr_keeps_a_sidebar_across_a_large_gutter_separate_from_the_editor(self):
         payload = '[{"words":[{"x":6,"y":120,"w":38,"h":10,"text":"左栏"},' \
                   '{"x":195,"y":120,"w":57,"h":10,"text":"改到第二版了"}]}]'

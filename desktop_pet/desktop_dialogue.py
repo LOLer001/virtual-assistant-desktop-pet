@@ -17,6 +17,7 @@ import unicodedata
 
 from . import desktop_reactions as reactions
 from .desktop_attention import digest
+from .window_scene import Scene, conversation, measurements
 from .workflows import private_input
 
 
@@ -545,7 +546,7 @@ def visible_signatures(window) -> frozenset[bytes]:
     """Ignore decorative timers and controls when looking for a changed line."""
     visual = getattr(window, "visual_lines", ())
     words = work_lines(visual) if visual else window.text.splitlines()
-    return frozenset(fingerprint(text) for raw in words[:180]
+    return frozenset(fingerprint(text) for raw in words[:360]
                      if (text := _visible_text(raw)) and len(re.findall(r"[一-鿿a-zA-Z]", text)) >= 5)
 
 
@@ -561,40 +562,65 @@ def _sentences(lines: list[str]) -> list[str]:
     return sections
 
 
-def current_text(window, *, messages: bool, focus: frozenset[bytes] = frozenset()) -> list[str]:
-    """Return a bounded excerpt from one visible region, never a saved chat or a title."""
+def current_scene(window, *, messages: bool, focus: frozenset[bytes] = frozenset()) -> Scene:
+    """Select one coherent cluster. No titles, saved messages or image bytes enter the scene."""
     visual = getattr(window, "visual_lines", ())
     if (window.text_origin not in {"ocr", "uia"} or protected(window.title) or protected(window.text)
             or any(protected(row.text) for row in visual)):
-        return []
+        return Scene()
     if messages:
-        # Only the central message area. Avoid the contact rail, header and composer.
-        bubbles = [v for v in visual if v.lane in {"outgoing", "incoming"} and .12 <= v.y
-                   and v.y + v.height <= .84 and v.x + v.width * .5 > .24 and v.x < .94]
-        # Sparse chat clients often recognise a single coloured bubble and
-        # miss the neutral message next to it. Recover only central body rows.
-        if len(bubbles) < 2:
-            anchor = bubbles[0] if bubbles else None
-            for v in visual:
-                if (v.lane or not .16 <= v.y or v.y + v.height >= .76 or not .32 <= v.x < .82
-                        or v.width < .095 or len(v.text) < 6 or _NAME.search(v.text)):
-                    continue
-                if anchor and (len(_NONSEMANTIC.sub("", v.text)) < 7 or abs(v.y - anchor.y) > .26):
-                    continue
-                if not any(abs(v.y - b.y) < .01 and (v.text in b.text or b.text in v.text) for b in bubbles):
-                    bubbles.append(v)
-        rows = [_visible_text(v.text) for v in sorted(bubbles, key=lambda row: (row.y, row.x))]
-        return _sentences([v for v in rows if v][-5:])
+        return conversation(visual, _visible_text, _NAME)
     if visual:
-        return _sentences(scene_lines(visual, getattr(window, "caret", None), direct=True, focus=focus))
+        caret = getattr(window, "caret", None)
+        pointer = getattr(window, "pointer", None)
+        point = caret or pointer
+        # Detect tables before work_lines intentionally removes rows of adjacent controls.
+        table = measurements(visual, lambda text: _visible_text(text) and not sensitive(text)
+                             and not _PERSON.search(text), point, focus)
+        if table.lines and any(fingerprint(s) in focus for s in table.lines):
+            return table
+        main = []
+        prose = scene_lines(visual, caret, direct=True, focus=focus, pointer=pointer, primary=main)
+        has_body = any(len(re.findall(r"[一-鿿]", s)) >= 10 and re.search(r"[，。！？；]|[\u4e00-\u9fff]{12}", s)
+                       for s in prose)
+        pointed_text = point and any(v.x <= point[0] <= v.x + v.width
+                                     and v.y - .01 <= point[1] <= v.y + v.height + .01
+                                     and v.text in prose and _readability(v.text) >= 0 for v in visual)
+        if table.lines and not (caret or pointed_text or has_body or any(fingerprint(s) in focus for s in prose)):
+            return table
+        if not prose:
+            return table
+        lines = tuple(_sentences(prose))
+        primary = lines.index(main[0]) if main and main[0] in lines else len(lines) - 1
+        return Scene("编辑区" if caret else "正文", lines, primary=primary)
+
     lines = [text for line in window.text.splitlines() if (text := _visible_text(line))]
     if not lines:
-        return []
+        return Scene()
     center = max(range(len(lines)), key=lambda i: (
         fingerprint(lines[i]) in focus and _readability(lines[i]) >= 0, bool(_CONCRETE.search(lines[i])),
         _readability(lines[i]), min(52, len(lines[i])), i))
     start = max(0, min(center - 2, len(lines) - 5))
-    return _sentences(lines[start:start + 5])
+    selection = tuple(_sentences(lines[start:start + 5]))
+    return Scene("正文", selection, primary=center - start if len(lines) > 1 else len(selection) - 1)
+
+
+def current_text(window, *, messages: bool, focus: frozenset[bytes] = frozenset()) -> list[str]:
+    return list(current_scene(window, messages=messages, focus=focus).lines)
+
+
+def visible_support(window, *, messages: bool, reference: bytes, support: tuple[bytes, ...]) -> bool:
+    """Verify the actual cited region, independently of the next prompt's five-row budget."""
+    lines = current_text(window, messages=messages, focus=frozenset((reference, *support)))
+    if current_support(lines, reference, support):
+        return True
+    if not messages or not lines:
+        return False
+    # current_text already rejected protected frames. Never expand the capture,
+    # send these comparison rows to a model, or compare against a stored chat.
+    body = conversation(window.visual_lines, _visible_text, _NAME, verify_visible=True)
+    visible = {fingerprint(row) for row in body.lines}
+    return bool(reference and all(ref in visible for ref in (reference, *support)))
 
 
 def another_detail(lines: list[str], covered: tuple[bytes, ...]) -> list[str]:
@@ -694,6 +720,69 @@ def edited_choice(result: dict, lines: list[str], brief: dict, review: object) -
     return quick_choice({**result, **{k: review[k] for k in ("选择", "心情", "表达")}}, lines, private=True)
 
 
+@dataclass(frozen=True, slots=True)
+class ObservationFact:
+    category: str
+    fact: str = field(repr=False)
+    basis: str = field(repr=False)
+    indices: tuple[int, ...] = field(repr=False)
+    detail: str = field(default="", repr=False)
+
+    def writing_material(self, lines: list[str], *, private: bool) -> dict:
+        # Send both the main event and its qualifier, never the conversation again.
+        text = _review_text(self.fact, lines) if private else self.fact
+        if not text:
+            return {}
+        brief = {"性质": self.category, "小事": text}
+        detail = _review_text(self.detail, lines) if private and self.detail else self.detail
+        if detail and detail != text:
+            brief["细节"] = detail
+        if not private:
+            brief["依据"] = {str(i + 1): lines[i] for i in self.indices}
+        return brief
+
+
+def read_fact(raw: object, lines: list[str]) -> ObservationFact | None:
+    """Accept a claim about the original observation, never a tool call or an inferred action."""
+    if not isinstance(raw, dict) or set(raw) - {"细节"} != {"性质", "依据", "事件"}:
+        return None
+    category, fact = raw["性质"], raw["事件"]
+    if not isinstance(category, str) or category not in {"实况", "提及", "对比", "计划", "结果", "疑问"}:
+        return None
+    if (not isinstance(fact, str) or not 4 <= len(fact.strip()) <= 24 or "\n" in fact
+            or protected(fact) or sensitive(fact) or _PERSON.search(fact)):
+        return None
+    basis = evidence_ids(raw["依据"], len(lines))
+    if basis == "无" or basis not in check_schema(len(lines), direct=True)["properties"]["依据"]["enum"]:
+        return None
+    indices = tuple(int(i) - 1 for i in basis.split("+"))
+    material = "\n".join(lines[i] for i in indices)
+    if outcome_conflict(material, fact, "") or _borrows_detail(fact, lines, set(indices)):
+        return None
+    detail = raw.get("细节", "")
+    if not isinstance(detail, str):
+        return None
+    detail = detail.strip()
+    if detail and (not 3 <= len(detail) <= 24 or "\n" in detail or protected(detail) or sensitive(detail)
+                   or _PERSON.search(detail) or _borrows_detail(detail, lines, set(indices))
+                   or outcome_conflict(material, detail, "")):
+        return None
+    return ObservationFact(category, fact.strip(), basis, indices, detail)
+
+
+def express_fact(fact: ObservationFact, response: object, lines: list[str], *, private: bool) -> Decision:
+    # The writer cannot add evidence, substitute another event or approve an action.
+    if not isinstance(response, dict) or set(response) != {"短评", "心情", "表达", "贴切"}:
+        return Decision("invalid")
+    if not all(isinstance(v, str) for v in response.values()):
+        return Decision("invalid")
+    if not response["短评"].strip() or response["心情"] == "安静":
+        return Decision("quiet")
+    draft_line = {"scene": fact.fact, "caption": response["短评"], "mood": response["心情"]}
+    verdict = {"事件": fact.fact, "贴切": response["贴切"], "依据": fact.basis, "表达": response["表达"]}
+    return observation(draft_line, lines, private=private, assessment=verdict, direct=True)
+
+
 def current_support(lines: list[str], reference: bytes, support: tuple[bytes, ...]) -> bool:
     """Keep both premises. Ignore line breaks but never ignore changed words, numbers or negatives."""
     if not reference or not lines:
@@ -704,6 +793,7 @@ def current_support(lines: list[str], reference: bytes, support: tuple[bytes, ..
 
 
 def scene_lines(visible, caret=None, *, reference: bytes = b"", direct: bool = False,
+                pointer=None, primary=None,
                 focus: frozenset[bytes] = frozenset()) -> list[str]:
     """Pick one active region and adjacent lines. Never combine different columns."""
     allowed = set(work_lines(visible))
@@ -734,9 +824,14 @@ def scene_lines(visible, caret=None, *, reference: bytes = b"", direct: bool = F
         if caret:
             dx = max(0, row.x - caret[0], caret[0] - row.x - row.width)
             score += max(0, 42 - abs(mid - caret[1]) * 230 - dx * 75)
+        elif direct and pointer and _readability(text) >= 0:
+            dx = max(0, row.x - pointer[0], pointer[0] - row.x - row.width)
+            score += max(0, 20 - abs(mid - pointer[1]) * 170 - dx * 85)
         return score
 
     main, text = max(entries, key=interest)
+    if primary is not None:
+        primary.append(text)
     nearby = []
     for row, other in entries:
         if row is main or text == other:

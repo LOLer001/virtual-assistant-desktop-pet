@@ -67,6 +67,8 @@ _PRIVATE_APPS = {"lockapp.exe", "logonui.exe", "consent.exe", "credentialuibroke
 _OWN_TITLES = {"虚拟助手桌宠", "大肥鱼桌宠", "白龙娘桌宠"}
 _HAN_SPACES = re.compile(r"(?<=[\u3400-\u9fff，。！？、：]) +(?=[\u3400-\u9fff，。！？、：])")
 _OCR_LIMIT = 1400
+_MAX_OCR_ROWS = 360
+_MAX_OCR_RESULT = 512_000
 _CHAT_APPS = {"weixin.exe", "wechat.exe", "wechatappex.exe", "qq.exe", "qqnt.exe", "tim.exe"}
 _CHANGE_THRESHOLD = 6
 _LOCK = threading.Lock()
@@ -106,6 +108,7 @@ class WindowObservation:
     image: bytes | None = field(default=None, repr=False)
     stamp: bytes = field(default=b"", repr=False)
     caret: tuple[float, float] | None = field(default=None, repr=False)
+    pointer: tuple[float, float] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,7 +447,7 @@ function Read-OcrFrame([string]$EncodedFrame) {
         $bitmap = Read-Result ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         try {
             $result = Read-Result ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-            $lines = @(foreach ($line in ($result.Lines | Select-Object -First 180)) {
+            $lines = @(foreach ($line in ($result.Lines | Select-Object -First 360)) {
                 $words = @(foreach ($word in ($line.Words | Select-Object -First 80)) {
                     $rect = $word.BoundingRect
                     [pscustomobject]@{ text = $word.Text; x = $rect.X; y = $rect.Y; w = $rect.Width; h = $rect.Height }
@@ -605,7 +608,7 @@ def _ocr_lines(payload: str, frame: Image.Image, *, chat: bool) -> tuple[VisualL
     if chat and frame.mode != "RGB":
         frame = frame.convert("RGB")
     lines = []
-    for record in records[:180]:
+    for record in records[:_MAX_OCR_ROWS]:
         if not isinstance(record, dict) or not isinstance(record.get("words"), list):
             continue
         words = []
@@ -625,7 +628,7 @@ def _ocr_lines(payload: str, frame: Image.Image, *, chat: bool) -> tuple[VisualL
                 prior = fragments[-1][-1]
                 height = max(word[4], prior[4])
                 # Word spacing is not a column boundary. A large blank gutter is.
-                gap = 1.35 * height if chat else max(.09 * w, 5 * height)
+                gap = 1.35 * height if chat else max(.018 * w, 2.25 * height)
                 if word[1] - prior[1] - prior[3] > gap:
                     fragments.append([])
             if not fragments:
@@ -706,7 +709,7 @@ class _OcrPipe:
                 try:
                     process.stdin.write(base64.b64encode(png) + b"\n")
                     process.stdin.flush()
-                    answer.append(process.stdout.readline(256_002))
+                    answer.append(process.stdout.readline(_MAX_OCR_RESULT + 2))
                 except (OSError, ValueError):
                     pass
 
@@ -714,7 +717,7 @@ class _OcrPipe:
             worker.start()
             worker.join(timeout)
             if (worker.is_alive() or not answer or not answer[0].endswith(b"\n")
-                    or len(answer[0]) > 256_000 or answer[0].strip() == b"!"):
+                    or len(answer[0]) > _MAX_OCR_RESULT or answer[0].strip() == b"!"):
                 self._stop()
                 return None
             self.expiry = threading.Timer(45, self._expire)
@@ -819,6 +822,11 @@ def _chat_bubble_lines(frame: Image.Image) -> tuple[VisualLine, ...]:
     return tuple(new_lines)
 
 
+def _overlap_fraction(short: str, long: str) -> float:
+    same = SequenceMatcher(None, short, long, autojunk=False)
+    return sum(block.size for block in same.get_matching_blocks()) / max(1, len(short))
+
+
 def _read_visual_frame(frame: Image.Image, *, chat: bool) -> tuple[VisualLine, ...]:
     lines = _recognize_visual(frame, chat=chat)
     if not chat:
@@ -830,8 +838,22 @@ def _read_visual_frame(frame: Image.Image, *, chat: bool) -> tuple[VisualLine, .
     def bounds(line: VisualLine):
         return line.x, line.y, line.x + line.width, line.y + line.height
 
-    rest = [line for line in lines if not any(_box_intersection(bounds(line), bounds(bubble)) for bubble in bubbles)]
-    return tuple(sorted([*rest, *bubbles], key=lambda line: (line.y, line.x)))
+    # A high-resolution bubble crop may lose an edge, a wrapped line or a
+    # qualifier. Only replace text whose centre actually belongs to the box.
+    rest = list(lines)
+    merged = []
+    for bubble in bubbles:
+        left, top, right, bottom = bounds(bubble)
+        inside = [row for row in rest if left <= row.x + row.width / 2 <= right
+                  and top <= row.y + row.height / 2 <= bottom]
+        rest = [row for row in rest if row not in inside]
+        original = "\n".join(row.text for row in sorted(inside, key=lambda v: (v.y, v.x)))
+        first, second = (re.sub(r"[\W_]", "", s) for s in (original, bubble.text))
+        if first and second and (second in first and len(first) > len(second)
+                                 or len(second) < .72 * len(first) and _overlap_fraction(second, first) >= .8):
+            bubble = replace(bubble, text=original)
+        merged.append(bubble)
+    return tuple(sorted([*rest, *merged], key=lambda line: (line.y, line.x)))
 
 
 def _recognized_text(lines: tuple[VisualLine, ...]) -> str:
@@ -1050,6 +1072,51 @@ def check_passage(frame: Image.Image, rows: tuple[VisualLine, ...], passage: lis
     return [_consensus(line, other) for line, other in zip(passage, alternatives)]
 
 
+def _refine_small_rows(frame: Image.Image, rows: tuple[VisualLine, ...], point, *, chat: bool = False) -> tuple[VisualLine, ...]:
+    """Read a small area of the same frame again; no extra capture or image in the request."""
+    if not rows or sys.platform != "win32":
+        return rows
+    x, y = point or (.5, .48)
+    eligible = tuple(v for v in rows if not v.lane and .32 <= v.x < .82 and .16 <= v.y and v.y + v.height < .76) if chat else rows
+    candidates = [v for v in eligible if .10 < v.y < .89 and v.x + v.width > .25
+                  and 7 <= v.height * frame.height <= 18 and .07 <= v.width <= .86
+                  and len(re.findall(r"[一-鿿]", v.text)) >= 6]
+    if not candidates:
+        return rows
+
+    def distance(row):
+        dx = max(row.x - x, x - row.x - row.width, 0)
+        return abs(row.y + row.height * .5 - y) + .4 * dx
+
+    selected = sorted(candidates, key=distance)[:3]
+    source = [v.text for v in selected]
+    checked = check_passage(frame, eligible, source)
+    substitutions = {id(row): new for row, new in zip(selected, checked) if new != row.text}
+    return tuple(replace(row, text=substitutions[id(row)]) if id(row) in substitutions else row for row in rows)
+
+
+def _pointer_position(target: WindowTarget) -> tuple[float, float] | None:
+    """One relative point in the currently visible client. Never track the path or send coordinates."""
+    if sys.platform != "win32":
+        return None
+    try:
+        with _physical_coordinates():
+            if win32gui.GetForegroundWindow() != target.window:
+                return None
+            point = win32gui.GetCursorPos()
+            hit = win32gui.WindowFromPoint(point)
+            if (not hit or win32gui.GetAncestor(hit, win32con.GA_ROOT) != target.window
+                    or win32process.GetWindowThreadProcessId(hit)[1] != target.pid):
+                return None
+            x, y = point
+            left, top, right, bottom = _client_box(target.window)
+            if left < x < right and top < y < bottom:
+                return (x - left) / (right - left), (y - top) / (bottom - top)
+    except (OSError, AttributeError, ValueError, pywintypes.error):
+        pass
+    return None
+
+
 def _edit_position(target: WindowTarget) -> tuple[float, float] | None:
     """Relative insertion point inside this editor, never input events or text."""
     if sys.platform != "win32" or target.app not in {
@@ -1125,6 +1192,7 @@ def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> Window
         return None
     chat = target.app in _CHAT_APPS
     caret = _edit_position(target)
+    pointer = _pointer_position(target) if not chat and not caret else None
     text = ""
     # Visible text ranges preserve punctuation and checkbox markers in native editors.
     native = target.app in {"notepad.exe", "wordpad.exe", "winword.exe", "windowsterminal.exe"}
@@ -1138,18 +1206,20 @@ def _ambient_read(target: WindowTarget, still_current, skip_unchanged) -> Window
             return None
         if lines:
             display = lines if chat else _response_lines(frame, lines)
+            if still_current():
+                display = _refine_small_rows(frame, display, caret or pointer, chat=chat)
             if not chat and caret is None and skip_unchanged is not None:
                 display = _seal_rows(frame, display)
             if not still_current():
                 return None
             return replace(_text_observation(target, _recognized_text(lines), "ocr", _mean_hash(frame), display),
-                           stamp=stamp, caret=caret)
+                           stamp=stamp, caret=caret, pointer=pointer)
     if not text and (not native or caret) and not chat:
         text = _read_window_text(target, pinned=False) or ""
     if not still_current() or not (text or frame is not None or target.title):
         return None
     return replace(_text_observation(target, text, "uia" if text else "title",
-                                     _mean_hash(frame) if frame is not None else ""), stamp=stamp, caret=caret)
+                                     _mean_hash(frame) if frame is not None else ""), stamp=stamp, caret=caret, pointer=pointer)
 
 
 def matching_frame(target: WindowTarget, stamp: bytes, *, bands: tuple[Strip, ...] = ()) -> Image.Image | None:
