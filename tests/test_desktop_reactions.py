@@ -109,6 +109,129 @@ class HostedObservationTests(unittest.TestCase):
             item = dialogue.quick_choice({**result, "依据": basis}, ["圆圈靠着画布边缘。"], private=False)
             self.assertIsNone(item.reaction)
 
+    def test_ranked_comments_keep_every_premise_including_the_third_row(self):
+        rows = ["球门边是个小纸箱。", "守门员是只猫。", "球过去了，猫还窝在箱里。"]
+        choice = {"事件": "守门的猫只顾守纸箱", "甲": "球门可以丢，纸箱必须保住。",
+                  "乙": "", "选择": "甲", "心情": "想笑", "表达": "吐槽", "贴切": "是"}
+        for basis in ("1+2+3", "3、2、1", [3, 1, 2]):
+            hit = dialogue.quick_choice({**choice, "依据": basis}, rows, private=False)
+            self.assertEqual((hit.reference, *hit.support), tuple(map(dialogue.fingerprint, rows)))
+            for i in range(3):
+                self.assertFalse(dialogue.current_support(rows[:i] + rows[i+1:], hit.reference, hit.support))
+        for basis in ("1+1+2", "1,2,4", [True, 2, 3], "1/2/3", "1+2+3+1", "0+2+3"):
+            self.assertIsNone(dialogue.quick_choice({**choice, "依据": basis}, rows, private=False).reaction)
+
+    def test_focus_on_a_refreshing_readout_does_not_bury_nearby_prose(self):
+        feed = "温室甲区 21.2 21.5 21.7 21.6"
+        story = "窗边的小番茄只红了向阳那半边。"
+        rows = [SimpleNamespace(text=text, x=.35, y=y, width=.44, height=.035)
+                for text, y in [(feed, .34), (story, .74)]]
+        focus = frozenset([dialogue.fingerprint(feed)])
+        self.assertEqual(dialogue.scene_lines(rows, direct=True, focus=focus), [story])
+        self.assertEqual(dialogue.scene_lines(rows, caret=(.42, .36), direct=True, focus=focus), [feed])
+
+    def test_skip_commentary_about_extraction_without_banning_real_layout_problems(self):
+        item = {"事件": "两盆花的花期错开", "甲": "", "乙": "它们连开花都排了班。",
+                "选择": "甲", "心情": "好奇", "依据": "1", "表达": "吐槽", "贴切": "是"}
+        lines = ["左边花苞还没开，右边的花都谢了。"]
+        for bland in ("字母挤成一排开会啦。", "这组参数得看清楚再说。", "光这几个字就够吊胃口了。"):
+            rejected = dialogue.quick_choice({**item, "甲": bland}, lines, private=False)
+            self.assertEqual(rejected.reason, "generic", bland)
+            self.assertIsNone(rejected.reaction)  # Never promote the unselected draft.
+        other = dialogue.quick_choice({**item, "选择": "乙"}, lines, private=False)
+        self.assertEqual(other.reaction.text, item["乙"])
+        layout = {**item, "事件": "字距缩短后字母重叠", "甲": "字母挤成一排开会啦。"}
+        self.assertIsNotNone(dialogue.quick_choice(layout, ["调完字距后标题都粘住了。"], private=False).reaction)
+
+    def test_mixed_data_get_independent_review_without_turning_labels_into_actions(self):
+        rows = ["候车区 14 15", "开往山顶 16:30", "末班车已开走。"]
+        proposal = {"scene": "末班车离站", "甲": {"caption": "车跑了，只剩椅子肯等人。", "mood": "心疼"},
+                    "乙": {"caption": "看了半天没看出什么名堂。", "mood": "好奇"}}
+        decision = {"事件": "末班车已经离开", "选择": "甲", "依据": [3, 1, 2], "表达": "吐槽", "贴切": "是"}
+        for host in ("codex", "deepseekharness"):
+            item = reader.HostWindowReader(Path("sample") / host, host)
+            for choice, ok in (("甲", True), ("乙", False), ("无", False)):
+                with patch.object(reader.Model, "for_window") as model:
+                    service = model.return_value._request
+                    service.side_effect = [proposal, {**decision, "选择": choice}]
+                    result = item.decide(rows, lambda: True, tone="", private=False, surface="web", lively=True)
+                    self.assertEqual(bool(result.reaction), ok, choice)
+                    self.assertEqual(service.call_count, 2)
+                    review = json.loads(service.call_args.args[1][0]["content"])
+                    self.assertNotIn("scene", review)
+                    self.assertEqual(list(review["材料"].values()), rows)
+                    if ok:
+                        self.assertEqual(len(result.support), 2)
+
+    def test_ambiguous_fragments_stay_quiet_without_penalizing_short_results_or_messages(self):
+        for host in ("codex", "deepseekharness"):
+            item = reader.HostWindowReader(Path("sample") / host, host)
+            with patch.object(reader.Model, "for_window") as model:
+                api = model.return_value._request
+                for rows in (["打印。"], ["入", "站！"], ["aB"], ["3.52 4.11 3.87"]):
+                    result = item.decide(rows, lambda: True, tone="", private=False, surface="sheet", lively=True)
+                    self.assertEqual(result.reason, "unsafe" if dialogue.only_controls(rows[0]) else "quiet", rows)
+                api.assert_not_called()
+                api.return_value = {}
+                for i, (rows, private) in enumerate(((["暂停"], False), (["失败"], False), (["停雨了"], False),
+                                                      (["好呀", "公园 12 13 14"], True)), 1):
+                    item.decide(rows, lambda: True, tone="", private=private, surface="web", lively=True)
+                    self.assertEqual(api.call_count, i)
+
+    def test_spelling_out_sensitive_measurements_does_not_evade_the_no_numbers_rule(self):
+        rows = ["风扇降速之后耗电反而更高。"]
+        result = {"事件": "风扇变慢却更费电", "乙": "", "选择": "甲", "心情": "惊讶",
+                  "表达": "吐槽", "贴切": "是", "依据": "1"}
+        for text in ("省电省出了百分之七的反向增幅。", "反而多吃三点五度电。", "这风白吹了二十块钱。"):
+            self.assertIsNone(dialogue.quick_choice({**result, "甲": text}, rows, private=False).reaction)
+        self.assertIsNotNone(dialogue.quick_choice({**result, "甲": "风小了，胃口倒大了一点。"},
+                                                   rows, private=False).reaction)
+
+    def test_uncited_rows_cannot_supply_the_punchline_but_no_matching_words_are_required(self):
+        rows = ["摄影展览还有一周。", "一只小鸟叼走了整片面包。"]
+        result = {"事件": "小鸟搬走整份早餐", "甲": "摄影展览也得给它让路啦。", "乙": "这外卖是直接空运啊。",
+                  "选择": "甲", "心情": "想笑", "依据": "2", "表达": "妙喻", "贴切": "是"}
+        for private in (True, False):
+            mixed = dialogue.quick_choice(result, rows, private=private)
+            self.assertEqual(mixed.reason, "mismatch")
+            clean = dialogue.quick_choice({**result, "选择": "乙"}, rows, private=private)
+            self.assertEqual(clean.reaction.text, result["乙"])
+            self.assertEqual(clean.reference, dialogue.fingerprint(rows[1]))
+
+    def test_a_tentative_plan_is_not_evidence_of_bad_faith(self):
+        reply = {"事件": "开放日期仍在商量", "甲": "等半天又是在画饼啊。", "乙": "日历还得先留个铅笔印。",
+                 "选择": "甲", "心情": "好奇", "依据": "2", "表达": "吐槽", "贴切": "是"}
+        rows = ["画饼教程里撒了芝麻。", "新展览的时间还没定下来。"]
+        for private in (True, False):
+            self.assertEqual(dialogue.quick_choice(reply, rows, private=private).reason, "mismatch")
+            self.assertIsNotNone(dialogue.quick_choice({**reply, "选择": "乙"}, rows, private=private).reaction)
+
+    def test_same_row_measurements_get_an_independent_review(self):
+        self.assertTrue(dialogue.needs_review(["园艺展厅"]))
+        for host in ("codex", "deepseekharness"):
+            item = reader.HostWindowReader(Path("sample") / host, host)
+            rows = ["白天 27℃，夜里 12℃"]
+            drafts = {"scene": "昼夜温差大", "甲": {"caption": "白天短袖，晚上棉被得补个班。", "mood": "惊讶"},
+                      "乙": {"caption": "这差距看着不小啊。", "mood": "好奇"}}
+            verdict = {"事件": "白天暖夜里凉", "选择": "甲", "依据": "1", "表达": "吐槽", "贴切": "是"}
+            with patch.object(reader.Model, "for_window") as model:
+                api = model.return_value._request
+                api.side_effect = [drafts, verdict]
+                selected = item.decide(rows, lambda: True, tone="", private=False, surface="web", lively=True)
+                self.assertEqual(api.call_count, 2)
+                self.assertEqual(selected.reaction.text, drafts["甲"]["caption"])
+                self.assertEqual(selected.reference, dialogue.fingerprint(rows[0]))
+
+    def test_series_ignores_only_value_refreshes_not_status_changes(self):
+        f = dialogue.series_signature
+        first = f(["甲组 20.3 22.2 21.8"])
+        self.assertTrue(first)
+        self.assertEqual(first, f(["甲组 20.4 22.1 21.5"]))
+        for changed in ("乙组 20.3 22.2 21.8", "甲组 20.3 -22.2 21.8", "甲组 20.3 22.2 21.8 ↑"):
+            self.assertNotEqual(first, f([changed]))
+        for special in ("剩余 3 份共 25 项 88%", "共 30 个 通过 12 失败 18", "甲组 1 2 3 告警", "321"):
+            self.assertFalse(f([special]))
+
     def test_second_look_can_use_an_independent_sentence_from_a_single_ocr_paragraph(self):
         a, b = "排到队头才发现门关了。", "屋檐上有只猫在睡大觉。"
         block = SimpleNamespace(text_origin="uia", title="内容", text=a + b, visual_lines=())

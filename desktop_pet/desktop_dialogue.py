@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from itertools import combinations
 import os
 import re
 import sys
@@ -56,11 +57,12 @@ EXAMPLES = (
 _EXPRESSION = ("妙喻", "吐槽", "共鸣", "好奇", "照读", "万能句", "不合时宜")
 
 
-def check_schema(count: int, *, visual: bool = False) -> dict:
+def check_schema(count: int, *, visual: bool = False, direct: bool = False) -> dict:
     # The independently identified event stays in memory just for this check.
     ids = [str(i + 1) for i in range(count)]
-    pairs = [a + "+" + b for i, a in enumerate(ids) for b in ids[i + 1:]]
-    sources = ["画面"] if visual else ids + pairs
+    limit = min(count, 5 if direct else 2)
+    sources = ["画面"] if visual else ["+".join(group) for size in range(1, limit + 1)
+                                      for group in combinations(ids, size)]
     return {
         "type": "object",
         "properties": {
@@ -330,6 +332,59 @@ def draft(result: object, lines: list[str], *, private: bool) -> Decision:
     return Decision("draft", reactions.Reaction(caption, MOODS[result["mood"]]))
 
 
+# A lively line still needs a subject. These are ways of talking about
+# extraction / typesetting itself, independent of the app and the topic.
+_SHAPE_SUBJECT = re.compile(
+    r"文字|字符|[几个俩两串]字|数[字据值码]|小数[点位]|参数|符号|指标|代码|屏幕|满屏|一屏|字母|字像|这(?:一)?串[字数码]|这些行")
+_SHAPE_ONLY = re.compile(
+    r"(?:挤|堆|塞|糊|混|揉|拌|凑|摞|叠|排)(?:得|在|到|成|了|一|满|着|进|出来)|"
+    r"密密|密麻|眼(?:睛|神|珠)?.{0,5}(?:花|忙|累|晕|打结|打架|不够|加班)|看(?:得|着).{0,4}(?:花|晕|累)|"
+    r"一大?[堆片屏团把袋坨串排].{0,6}(?:像|猜|拼|认|瞅|慢慢看)|(?:像|仿佛).{0,6}一[把袋桌盘锅堆]|"
+    r"(?:俩|两个?|几个|这几个?)字.{0,5}(?:吊|猜|悬念|没看懂)")
+_LAYOUT_EVENT = re.compile(
+    r"字距|行距|排版|字[体号]|换行|另起|对齐|缩进|重叠|遮[挡住]|溢出|乱码|裁[剪切]|列宽|挤[出到]|"
+    r"密密麻麻|眼花|看不清|不够宽|行高|自动折行|截断|分栏|占[了满].{0,3}行")
+_FILLER = re.compile(
+    r"(?:先|得|要|让[我人]).{0,3}(?:看|读|瞧|搞|弄|捋|研究)(?:个|一|弄|看)?(?:懂|明白|清楚|仔细|清|完)"
+    r"(?:了)?(?:再说|才行|一下|再看|再聊)|"
+    r"没(?:能)?看出.{0,5}(?:名堂|门道|意思)|(?:不知道|看不[出懂]|猜不[出到]).{0,4}(?:想|要|究竟|到底|这是).{0,5}(?:啥|什么|哪|怎么)")
+
+
+# Don't promote uncertainty about a plan into an accusation against a person.
+_ACCUSATION = re.compile(
+    r"食言|说话不算|空头(?:支票|承诺)|画(?:了|个|了个)?大?饼|忽悠|骗[人了你]|撒谎|耍赖|故意(?:骗|拖|躲)|"
+    r"(?:存心|成心|故意).{0,6}(?:耍|坑|糊弄|刁难)|根本(?:不想|没打算).{0,6}(?:兑现|履行|给)")
+
+_SPELLED_VALUE = re.compile(
+    r"(?:百分之|千分之|万分之)[零〇一两二三四五六七八九十百千万亿]+|"
+    r"[零〇一两二三四五六七八九十百千万亿]点[零〇一二三四五六七八九]|"
+    r"[零〇一两二三四五六七八九十百千万亿]{2,}(?:元|块钱|美元|股|万元|亿元)")
+
+
+def _about_display(caption: str, supported: str) -> bool:
+    """Layout is relevant when the content actually discusses a layout problem."""
+    return bool(_FILLER.search(caption) or (_SHAPE_SUBJECT.search(caption) and _SHAPE_ONLY.search(caption)
+                                           and not _LAYOUT_EVENT.search(supported)))
+
+
+def _borrows_detail(caption: str, lines: list[str], ids: set[int]) -> bool:
+    """Don't splice a distinctive fragment from a row the model didn't cite.
+
+    This is a veto, never a lexical requirement. A wholly original reaction
+    can pass without sharing any words with the evidence.
+    """
+    if len(ids) == len(lines):
+        return False
+
+    def phrases(text: str) -> set[str]:
+        return {s[i:i + 4] for s in re.findall(r"[一-鿿]{4,}", text) for i in range(len(s) - 3)}
+
+    fragments = phrases(caption)
+    for i in ids:
+        fragments.difference_update(phrases(lines[i]))
+    return bool(fragments and any(fragments & phrases(row) for i, row in enumerate(lines) if i not in ids))
+
+
 def observation(result: object, lines: list[str], *, private: bool, assessment: object = None,
                 visual: bool = False, direct: bool = False) -> Decision:
     """Require a supported action or relationship and a situation-specific reaction."""
@@ -339,7 +394,7 @@ def observation(result: object, lines: list[str], *, private: bool, assessment: 
     candidate = draft(result, lines, private=private)
     if not candidate.reaction:
         return candidate
-    fields = check_schema(len(lines), visual=visual)["properties"]
+    fields = check_schema(len(lines), visual=visual, direct=direct)["properties"]
     if (not isinstance(assessment, dict) or set(assessment) != set(fields)
             or any(not isinstance(assessment[k], str) or ("enum" in f and assessment[k] not in f["enum"])
                    for k, f in fields.items())):
@@ -364,6 +419,14 @@ def observation(result: object, lines: list[str], *, private: bool, assessment: 
             ids.update((i - 1, i))
     supported = [lines[j] for j in sorted(ids)]
     source = "\n".join(supported)
+    if direct and _borrows_detail(candidate.reaction.text, lines, ids):
+        return Decision("mismatch")
+    if direct and _ACCUSATION.search(candidate.reaction.text) and not _ACCUSATION.search(source):
+        return Decision("mismatch")
+    if direct and _SPELLED_VALUE.search(candidate.reaction.text):
+        return Decision("unsafe")
+    if direct and _about_display(candidate.reaction.text, source):
+        return Decision("generic")
     # A single status reversal invalidates an otherwise fluent aside.
     if (outcome_conflict(source, candidate.reaction.text, result["mood"])
             or outcome_conflict(source, result["scene"], "") or outcome_conflict(source, event, "")):
@@ -394,6 +457,59 @@ def _visible_text(value: str) -> str:
             or len(_NONSEMANTIC.sub("", text)) < 2):
         return ""
     return text
+
+
+_NUMBER_CELL = re.compile(r"\d+(?:[.,]\d+)*")
+_SERIES_CHANGE = re.compile(
+    r"进度|剩余|还差|达[到标]|暂停|倒计时|完[成毕]|失败|成功|错误|突破|超[过出]|告警|警告|"
+    r"[→←↑↓↗↘><≈]|相比|比上|增长|减少|上[升涨]|下[跌降]|[。！？!?]|\b(?:progress|success|error|failed|warning)\b", re.I)
+
+
+def series_signature(lines: list[str]) -> bytes:
+    """Group refreshing readouts, never their evidence. No raw values leave this function."""
+    body = "\n".join(lines)
+    if _SERIES_CHANGE.search(body) or _CONCRETE.search(body):
+        return b""
+    cells = _NUMBER_CELL.findall(body)
+    if len(cells) < 3 or sum(map(len, cells)) * 4 < len(body):
+        return b""
+    # Keep units, labels and explicit signs. A status, direction or row
+    # change must still get its own chance. Exact facts are checked separately.
+    return digest(_NUMBER_CELL.sub("#", body))
+
+
+def _readability(text: str) -> int:
+    """Prefer a full thought beside a changing readout or an isolated OCR chip."""
+    if isolated_label([text]):
+        return -22
+    if _CONCRETE.search(text) or _SERIES_CHANGE.search(text):
+        return 0
+    letters = re.findall(r"[一-鿿a-zA-Z]", text)
+    if series_signature([text]):
+        return -22
+    if len(letters) >= 8 and re.search(r"[一-鿿]{5}|[a-zA-Z]{3,}\s+[a-zA-Z]{3,}", text):
+        return 8
+    return 0
+
+
+def isolated_label(lines: list[str]) -> bool:
+    """A lone OCR chip isn't enough to infer what someone did. Keep explicit short outcomes."""
+    raw = "\n".join(lines)
+    text = "".join(re.findall(r"[一-鿿a-zA-Z]", raw))
+    if _CONCRETE.search(raw) or _DONE.search(raw) or _WAITING.search(raw) or _BAD_OUTCOME.search(raw):
+        return False
+    return len(text) < 4 and not (len(lines) == 1 and len(text) == 3 and text.endswith(("了", "啦", "着", "呢")))
+
+
+def needs_review(lines: list[str]) -> bool:
+    """Distinguish data/label clusters from ordinary prose without guessing the topic."""
+    body = "\n".join(lines)
+    cells = len(_NUMBER_CELL.findall(body))
+    labels = sum(_readability(line) < 0 for line in lines)
+    # Two values can share a row. Comparing them still needs an independent
+    # check of what they measure, which is not implied by their proximity.
+    short = len(lines) == 1 and len(_NONSEMANTIC.sub("", body)) <= 6
+    return short or cells >= 2 or (labels >= 2 and labels * 2 >= len(lines))
 
 
 def visible_signatures(window) -> frozenset[bytes]:
@@ -446,7 +562,8 @@ def current_text(window, *, messages: bool, focus: frozenset[bytes] = frozenset(
     if not lines:
         return []
     center = max(range(len(lines)), key=lambda i: (
-        fingerprint(lines[i]) in focus, bool(_CONCRETE.search(lines[i])), min(52, len(lines[i])), i))
+        fingerprint(lines[i]) in focus and _readability(lines[i]) >= 0, bool(_CONCRETE.search(lines[i])),
+        _readability(lines[i]), min(52, len(lines[i])), i))
     start = max(0, min(center - 2, len(lines) - 5))
     return _sentences(lines[start:start + 5])
 
@@ -472,15 +589,24 @@ def another_detail(lines: list[str], covered: tuple[bytes, ...]) -> list[str]:
     return choices[-1:]
 
 
+def evidence_ids(basis: object, count: int) -> str:
+    """Normalize model numbering only. Missing, duplicate or fabricated rows stay invalid."""
+    if type(basis) is int:
+        basis = str(basis)
+    elif isinstance(basis, list) and 1 <= len(basis) <= count <= 5 and all(type(n) is int for n in basis):
+        basis = "+".join(map(str, basis))
+    if not isinstance(basis, str):
+        return ""
+    if re.fullmatch(r"\s*[1-5](?:\s*[+,，、和]\s*[1-5]){0,4}\s*", basis):
+        return "+".join(sorted(re.findall(r"[1-5]", basis)))
+    return basis
+
+
 def quick_choice(result: object, lines: list[str], *, private: bool) -> Decision:
     """Check a ranked pair from a single request. Do not substitute an unreviewed alternative."""
     if not isinstance(result, dict) or set(result) != {"事件", "甲", "乙", "选择", "心情", "依据", "贴切", "表达"}:
         return Decision("invalid")
-    basis = result["依据"]
-    if type(basis) is int:
-        result = {**result, "依据": str(basis)}
-    elif isinstance(basis, list) and 1 <= len(basis) <= 2 and all(type(n) is int for n in basis):
-        result = {**result, "依据": "+".join(map(str, basis))}
+    result = {**result, "依据": evidence_ids(result["依据"], len(lines))}
     if any(not isinstance(value, str) for value in result.values()):
         return Decision("invalid")
     chosen = result["选择"]
@@ -490,9 +616,6 @@ def quick_choice(result: object, lines: list[str], *, private: bool) -> Decision
         return Decision("invalid")
     candidate = {"scene": result["事件"], "caption": result[chosen], "mood": result["心情"]}
     verdict = {k: result[k] for k in ("事件", "依据", "贴切", "表达")}
-    indices = re.fullmatch(r"\s*([1-5])\s*(?:[+,，、和]\s*([1-5]))?\s*", verdict["依据"])
-    if indices:
-        verdict["依据"] = "+".join(sorted(x for x in indices.groups() if x))
     return observation(candidate, lines, private=private, assessment=verdict, direct=True)
 
 
@@ -521,6 +644,8 @@ def scene_lines(visible, caret=None, *, reference: bytes = b"", direct: bool = F
         row, text = pair
         mid = row.y + row.height * .5
         score = min(24, len(text)) * .35 + min(.6, row.width) * 9 - 10 * abs(mid - .48)
+        if direct:
+            score += _readability(text)
         if _CONCRETE.search(text):
             score += 13
         if re.match(r"^(?:现在|正在|当前|这次|眼下)", text):
@@ -529,7 +654,7 @@ def scene_lines(visible, caret=None, *, reference: bytes = b"", direct: bool = F
             score -= 14
         if row.x + row.width < .34 or row.x > .78:
             score -= 14
-        elif direct and not caret and fingerprint(text) in focus:
+        elif direct and not caret and fingerprint(text) in focus and _readability(text) >= 0:
             score += 40
         if caret:
             dx = max(0, row.x - caret[0], caret[0] - row.x - row.width)

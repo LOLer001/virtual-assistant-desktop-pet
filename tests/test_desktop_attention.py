@@ -689,6 +689,37 @@ class AmbientCycleTests(unittest.TestCase):
         self.assertFalse(fish.settings()["auto_launch"])
         self.assertEqual(dragon.settings()["interaction_rate"], "lively")
 
+    def test_numeric_refresh_is_cooled_only_after_display_and_only_on_the_same_page(self):
+        c = self.controller
+        c.configure(window_api=True, interaction_rate="lively")
+        c._wait_for_display = True
+        window = self.capture(ready=lambda w: True)
+
+        def sample(value, page=b"a", private=False):
+            return c._observe_detail(window, [], self.target, lambda: True, "lively", self.now, page,
+                                     b"", private=private, direct=[value])
+
+        def respond(window, lines, *args, **kwargs):
+            return desk.dialogue.Decision("speak", Reaction("温度还挺会挑座位。", "curious"),
+                                          desk.dialogue.fingerprint(lines[0]))
+
+        with patch.object(c, "_api_decision", side_effect=respond) as generate:
+            first = sample("苗圃 11.5 13.2 15.8")
+            self.assertTrue(first.series)
+            self.assertIsNotNone(sample("苗圃 11.6 13.3 15.9"))
+            c.presented(first)
+            self.assertIsNone(sample("苗圃 11.7 13.4 15.9"))
+            self.assertEqual(generate.call_count, 2)
+            # An unrelated page and private messages get independent decisions.
+            sample("苗圃 11.9 13.4 15.6", page=b"b")
+            sample("苗圃 11.9 13.4 15.6", private=True)
+            sample("苗圃 12.7 13.4 15.3 告警")
+            self.assertEqual(generate.call_count, 5)
+            self.now += 100
+            sample("苗圃 12.6 13.4 15.3")
+            self.assertEqual(generate.call_count, 6)
+            self.assertNotIn("苗圃", repr(vars(c._attention)))
+
     def test_visible_raw_text_preserves_punctuation_without_the_contact_list_title_or_draft(self):
         chat = sense.WindowObservation("weixin.exe", "不发送这个标题", "窗口主体", 7, "fp", "ocr", (
             sense.VisualLine("左栏联系人", .02, .3, .12, .04),

@@ -97,6 +97,7 @@ class DesktopNudge:
     hosted: bool = False
     keep_on_switch: bool = False
     bands: tuple[desktop_screensense.Strip, ...] = field(default=(), repr=False)
+    series: bytes = field(default=b"", repr=False)
 
 
 def _settings_values(value: dict) -> dict:
@@ -613,6 +614,10 @@ class DesktopInteraction:
                 self._attention.remember(page + stamp, now, 18)
             return None
         key = digest("\n".join(lines))
+        series = dialogue.series_signature(lines) if hosted and not private else b""
+        if series and self._attention.seen(b"series/" + page + series, now):
+            dialogue.event("dedup")
+            return None
         covered = self._attention.take_second_look(page, key, now) if pace == "lively" else ()
         if covered:
             lines = dialogue.another_detail(lines, covered)
@@ -675,7 +680,7 @@ class DesktopInteraction:
                              reaction=reply, page=page, rate=pace, impression=note, anchor=key, semantic=True,
                              reference=decision.reference, support=decision.support, hosted=hosted,
                              keep_on_switch=self._wait_for_display and target is not None,
-                             bands=_proof_bands(window, facts) if hosted else (),
+                             bands=_proof_bands(window, facts) if hosted else (), series=series,
                              remember_caption=_can_remember(window, reply.text, private=private))
         dialogue.event("ready", int(private), len(reply.text), round((end - now) * 1000))
         if not self._wait_for_display:
@@ -975,6 +980,8 @@ class DesktopInteraction:
         if nudge.impression is not None:
             now = time.monotonic()
             self._attention.delivered(nudge.page, nudge.impression, nudge.text, nudge.rate, now)
+            if nudge.series:
+                self._attention.remember(b"series/" + nudge.page + nudge.series, now, 95)
 
     def observe(self, force: bool = False, target: desktop_screensense.WindowTarget | None = None) -> DesktopNudge | None:
         revision = self._revision
